@@ -1,0 +1,191 @@
+namespace bosmo
+
+priv fn short_time(t:f64) -> str {
+    let n=std.f64.round(t*10.0).to_u64()
+    "${n/10}.${n%10}s"
+}
+
+priv fn step_row(mut v:ui.View<Control>,name:str,label:str,minus:Control,plus:Control) {
+    v.row(name,ui.Box {gap:6.0,align:.Center}) { v =>
+        v.text("label",label,face(mut v,13.0,0xd6dce6,ui.FACE_MEDIUM))
+        v.space()
+        tool(mut v,"minus","−",32.0,false,minus)
+        tool(mut v,"plus","+",32.0,false,plus)
+    }
+}
+
+priv fn cut_tools(s:Studio,mut v:ui.View<Control>,hint:ui.StyleId) {
+    let (i,_)=cursor(s)
+    let shot=s.timeline.clips[i]
+    let out=s.timeline.output
+    let edit=Edit { start:0,end:1,size:out.size,format:out.format }
+    let (w,h)=edit.dimensions(false)
+    v.text("delivery","EXPORT    $w × $h    ·    HEVC",hint)
+    v.row("size",ui.Box {gap:6.0}) { v =>
+        let ids:Vec<u64>=[0,1,3,2]
+        for id in ids {
+            let dims=Edit { start:0,end:1,size:id,format:out.format }
+            let (x,y)=dims.dimensions(false)
+            tool(mut v,"sz$id","${std.num.min(x,y)}",54.0,id==out.size,.Resolution {id})
+        }
+    }
+    let ramped=!shot.curve.is_empty()
+    let motion=if ramped { "RAMP    ·    ${shot.curve.len()} POINTS" } else { "CONSTANT SPEED" }
+    v.text("speed",motion,hint)
+    v.row("rate",ui.Box {gap:6.0}) { v =>
+        let speeds:Vec<f64>=[0.5,1.0,2.0,4.0]
+        let labels:Vec<str>=["½×","1×","2×","4×"]
+        for j in 0..4 {
+            tool(mut v,"r$j",labels[j],54.0,!ramped && speeds[j]==shot.speed,.Speed {value:speeds[j]})
+        }
+    }
+    let presets:Vec<str>=["Ramp up","Down","Highlight","Rush","Montage","Pulse"]
+    for row in 0..2 {
+        v.row("ramp$row",ui.Box {gap:6.0}) { v =>
+            for j in row*3..(row+1)*3 {
+                tool(mut v,"ramp$j",presets[j],74.0,false,.Ramp {id:j})
+            }
+        }
+    }
+    let blur=shot.project.edit.blur
+    v.row("blur",ui.Box {gap:6.0,align:.Center}) { v =>
+        v.text("label","MOTION BLUR",hint)
+        v.space()
+        for j in 0..4 { tool(mut v,"b$j","$j",30.0,j==blur,.Blur {id:j}) }
+    }
+    if i+1<s.spans.len() {
+        let span=s.spans[i]
+        let limit=join_limit(s.spans,i)
+        let n=if span.overlap>0 { span.overlap } else { std.num.min(limit,std.f64.round(s.timeline.rate.value()*0.4).to_u64()) }
+        v.text("transition","TRANSITION    ${i+1}   →   ${i+2}",hint)
+        if span.kind>0 {
+            step_row(mut v,"length","$n frames",.JoinShot {id:span.kind,frames:if n>1 {n-1} else {1}},.JoinShot {id:span.kind,frames:n+1})
+        }
+        let labels:Vec<str>=["Cut","Dissolve","Wipe","To black","To white","Slide L","Slide R","Iris","Wipe R","Wipe D",
+            "Split","Diagonal","Whip L","Whip R","Spin L","Spin R","Zoom in","Zoom out","Planet","Tunnel"]
+        let count:u64=if out.format==3 { 12 } else { 20 }
+        for row in 0..((count+2)/3) {
+            v.row("trans$row",ui.Box {gap:6.0}) { v =>
+                for j in row*3..std.num.min(count,row*3+3) {
+                    tool(mut v,"tr$j",labels[j],74.0,j==span.kind,.JoinShot {id:j,frames:n})
+                }
+            }
+        }
+    } else { v.text("last","Add another shot for a transition.",hint) }
+    tool(mut v,"relink","Relink recording…",234.0,false,.Asset {kind:.Recording})
+}
+
+priv fn sound_tools(s:Studio,mut v:ui.View<Control>,hint:ui.StyleId) {
+    let (i,_)=cursor(s)
+    let gain=s.timeline.clips[i].volume
+    let audible=s.timeline.output.audio
+    tool(mut v,"sound",if audible { "Export with audio" } else { "Silent export" },234.0,audible,.MixOutput)
+    if s.timeline.clips[i].has_audio {
+        step_row(mut v,"gain","Camera    ${gain.to_u64()}%",.Gain {value:gain-5.0},.Gain {value:gain+5.0})
+    } else { v.text("noMic","No camera audio",hint) }
+    let tracks=s.timeline.music
+    let n=tracks.len()
+    if n<32 { tool(mut v,"addSong","Add audio at playhead…",234.0,false,.Asset {kind:.Music}) }
+    if n==0 { return }
+    let j=s.lane
+    let m=tracks[j]
+    let name=std.path.file_name(m.path) ?? "Music"
+    v.row("lane",ui.Box {gap:6.0,align:.Center}) { v =>
+        tool(mut v,"prev","‹",36.0,false,.Lane {id:(j+n-1)%n})
+        v.space()
+        v.text("n","TRACK   ${j+1}   /   $n",hint)
+        v.space()
+        tool(mut v,"next","›",36.0,false,.Lane {id:(j+1)%n})
+    }
+    v.text("song",brief(name,27),face(mut v,14.0,0xe5eaf1,ui.FACE_SEMIBOLD))
+    v.row("role",ui.Box {gap:6.0}) { v =>
+        tool(mut v,"bed","Music",74.0,bed(m),.Music {action:.Bed})
+        tool(mut v,"voice","Voice",74.0,m.role=="voice",.Music {action:.Voice})
+        tool(mut v,"keep","Bypass",74.0,m.role=="keep",.Music {action:.Keep})
+    }
+    duck_controls(s,mut v,hint)
+    v.text("range","${short_time(m.start)}   —   ${short_time(m.start+m.duration)}    ·    IN  ${short_time(m.offset)}",hint)
+    step_row(mut v,"musicGain","Volume    ${m.volume.to_u64()}%",.Music {action:.Volume,value:m.volume-5.0},.Music {action:.Volume,value:m.volume+5.0})
+    step_row(mut v,"in","Fade in    ${short_time(m.fade_in)}",.Music {action:.FadeIn,value:m.fade_in-0.5},.Music {action:.FadeIn,value:m.fade_in+0.5})
+    step_row(mut v,"out","Fade out    ${short_time(m.fade_out)}",.Music {action:.FadeOut,value:m.fade_out-0.5},.Music {action:.FadeOut,value:m.fade_out+0.5})
+    v.row("position",ui.Box {gap:6.0}) { v =>
+        tool(mut v,"at","Start here",114.0,false,.Music {action:.Place})
+        tool(mut v,"split","Split here",114.0,false,.Music {action:.Split})
+    }
+    v.row("trim",ui.Box {gap:6.0}) { v =>
+        tool(mut v,"left","Trim start",114.0,false,.Music {action:.TrimStart})
+        tool(mut v,"right","Trim end",114.0,false,.Music {action:.TrimEnd})
+    }
+    v.row("mix",ui.Box {gap:6.0}) { v =>
+        tool(mut v,"mute",if m.muted {"Unmute"} else {"Mute"},114.0,m.muted,.Music {action:.Mute})
+        tool(mut v,"remove","Remove",114.0,false,.Music {action:.Remove})
+    }
+}
+
+priv fn title_tools(s:Studio,mut v:ui.View<Control>,hint:ui.StyleId) {
+    let t=s.timeline
+    if t.output.format==3 {
+        v.text("disabled","Titles need a reframed output.",hint)
+        return
+    }
+    let visible=!t.hide_captions
+    let active=cue_at(t.captions,s.frame)
+    v.row("titles",ui.Box {gap:6.0}) { v =>
+        tool(mut v,"add",if active.is_none() {"Add title…"} else {"Edit text…"},114.0,true,.Title)
+        tool(mut v,"srt","Import SRT…",114.0,false,.Asset {kind:.Captions})
+    }
+    v.text("summary","${t.captions.len()} CAPTIONS    ·    ${code_time(s.frame,t.rate)}",hint)
+    if t.captions.is_empty() { return }
+    v.row("navigator",ui.Box {gap:6.0}) { v =>
+        tool(mut v,"back","‹   Prev",74.0,false,.JumpCue {forward:false})
+        tool(mut v,"ahead","Next   ›",74.0,false,.JumpCue {forward:true})
+        tool(mut v,"show",if visible {"Hide all"} else {"Show all"},74.0,!visible,.Cue {action:.Visibility})
+    }
+    let .Some(i)=active else { return }
+    let cue=t.captions[i]
+    let style=cue.style
+    v.text("text",brief(cue.text.lines()[0],25),face(mut v,14.0,0xf3f4f7,ui.FACE_SEMIBOLD))
+    v.text("range","${code_time(cue.start,t.rate)}    —    ${code_time(cue.end,t.rate)}",hint)
+    let looks=title_looks()
+    for row in 0..2 {
+        v.row("style$row",ui.Box {gap:6.0}) { v =>
+            for j in row*3..std.num.min(looks.len(),row*3+3) {
+                tool(mut v,"look$j",looks[j],74.0,looks[j]==style.look,.Cue {action:.Look,value:j})
+            }
+        }
+    }
+    step_row(mut v,"size","Size    ${style.size}%",.Cue {action:.Size,value:std.num.max(3,style.size-1)},.Cue {action:.Size,value:std.num.min(12,style.size+1)})
+    step_row(mut v,"position","Position    ${style.y}%",.Cue {action:.Position,value:std.num.max(5,style.y-5)},.Cue {action:.Position,value:std.num.min(95,style.y+5)})
+    tool(mut v,"all","Apply style to all",234.0,false,.Cue {action:.ApplyStyle})
+    v.row("rangeEdit",ui.Box {gap:6.0}) { v =>
+        tool(mut v,"left","Trim start",114.0,false,.Cue {action:.TrimStart})
+        tool(mut v,"right","Trim end",114.0,false,.Cue {action:.TrimEnd})
+    }
+    v.row("actions",ui.Box {gap:6.0}) { v =>
+        tool(mut v,"split","Split here",114.0,false,.Cue {action:.Split})
+        tool(mut v,"remove","Remove",114.0,false,.Cue {action:.Remove})
+    }
+}
+
+priv fn edit_panel(s:Studio,mut v:ui.View<Control>) {
+    let (i,_)=cursor(s)
+    let hint=face(mut v,11.0,0xa5afbc,ui.FACE_SEMIBOLD)
+    v.col("editor",ui.Box { w:.Fixed {pt:280.0},h:.Fill,pad:ui.Insets.all(20.0),gap:14.0,style:panel(mut v,0x1a1d22,8.0) }) { v =>
+        v.row("heading",ui.Box {align:.Center,justify:.SpaceBetween}) { v =>
+            v.text("label","Edit",face(mut v,18.0,0xf1f3f6,ui.FACE_USER))
+            v.text("index","SHOT   ${pad(i+1,2)}",hint)
+        }
+        v.row("tabs",ui.Box {gap:6.0}) { v =>
+            tool(mut v,"cut","Cut",55.0,s.section==0,.Section {id:0})
+            tool(mut v,"sound","Sound",61.0,s.section==1,.Section {id:1})
+            tool(mut v,"titles","Titles",59.0,s.section==2,.Section {id:2})
+            tool(mut v,"fx","FX",41.0,s.section==3,.Section {id:3})
+        }
+        v.scroll("section${s.section}",ui.Box {h:.Fill,gap:if s.section==1 { 8.0 } else { 10.0 }}) { v =>
+            if s.section==0 { cut_tools(s,mut v,hint) }
+            else if s.section==1 { sound_tools(s,mut v,hint) }
+            else if s.section==3 { fx_tools(s,mut v,hint) }
+            else { title_tools(s,mut v,hint) }
+        }
+    }
+}

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>com.nommyt.bosmo</string>
+<key>CFBundleExecutable</key><string>bosmo</string>
+<key>CFBundleName</key><string>Bosmo</string>
+<key>CFBundleDisplayName</key><string>Bosmo</string>
+<key>CFBundleIconFile</key><string>bosmo.icns</string>
+<key>CFBundleShortVersionString</key><string>0.2.7</string>
+<key>CFBundleVersion</key><string>9</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>NSHighResolutionCapable</key><true/>
+<key>NSMoviesFolderUsageDescription</key><string>Open your camera recordings and save edited videos in your project.</string>
+<key>NSDocumentsFolderUsageDescription</key><string>Create and open Bosmo project directories and save your edits.</string>
+</dict></plist>

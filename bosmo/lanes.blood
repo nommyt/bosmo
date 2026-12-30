@@ -1,0 +1,67 @@
+namespace bosmo
+
+/// Prefer audio stream duration. Some containers supply only a file duration.
+priv fn audio_duration(path: str) -> f64 needs { std.sys.Process,std.sys.Fs } fails { std.sys.IoError,Issue } {
+    let probe = media_tool("ffprobe")
+    probe.args = ["-v","error","-select_streams","a:0","-show_entries","stream=index,duration:format=duration",
+        "-of","default=noprint_wrappers=1","-i",path.clone()]
+    let result = std.sys.Process.run_status(probe)?
+    if result.status!=std.sys.Exit.Code(0) { fail .Sample }
+    let audio = false
+    for line in result.stdout.lines() {
+        if line.starts_with("index=") { audio=true }
+        if audio && line.starts_with("duration=") {
+            let value = std.num.parse_f64(line[9..line.len()].trim()) ?? 0.0
+            if value>0.0 { return value }
+        }
+    }
+    fail .Sample
+}
+
+priv fn update_voice(mut m: Song,c: std.json.Cursor)
+    needs { std.sys.Process,std.sys.Fs } fails { std.sys.IoError,Issue,std.json.Bad } {
+    m.start = c.f64_or("start",m.start)?
+    m.offset = c.f64_or("offset",m.offset)?
+    m.duration = c.f64_or("duration",m.duration)?
+    m.volume = c.f64_or("volume",m.volume)?
+    m.fade_in = c.f64_or("fade_in",m.fade_in)?
+    m.fade_out = c.f64_or("fade_out",m.fade_out)?
+    m.muted = c.bool_or("muted",m.muted)?
+    if c.opt_field("role")? is .Some(role) { m.role=role.as_str()?.clone() }
+    if m.duration==0.0 || c.opt_field("offset")?.is_some() || c.opt_field("duration")?.is_some() {
+        let available = audio_duration(m.path)?-m.offset
+        if m.duration==0.0 { m.duration=available }
+        if available<0.001 || m.duration>available+0.000001 { fail .Timing }
+    }
+}
+
+priv fn split_voice(mut t: Timeline,lane: u64,frame: u64) fails { Issue } {
+    if lane>=t.music.len() || frame>=total(t.plan()?) { fail .Frame }
+    let at = frame.to_f64()/t.rate.value()
+    let right = t.music[lane].clone()
+    let length = at-right.start
+    right.duration-=length
+    if length<0.001 || right.duration<0.001 || length<right.fade_in || right.duration<right.fade_out {
+        fail .Timing
+    }
+    right.offset+=length
+    right.start=at
+    right.fade_in=0.0
+    t.music[lane].duration=length
+    t.music[lane].fade_out=0.0
+    t.music.push(right)
+}
+
+test "audio blade preserves offset, outside fades and sample clock" {
+    let m = Song { path:"slope.wav",start:0.13,offset:1.25,duration:4.0,fade_in:0.45,fade_out:0.62 }
+    let t = Timeline { clips:[demo_shot()],music:[m] }
+    assert (try split_voice(mut t,0,12)).is_err()
+    assert (try split_voice(mut t,0,117)).is_err()
+    split_voice(mut t,0,53)?
+    let a = t.music[0]
+    let b = t.music[1]
+    assert a.fade_out==0.0 && b.fade_in==0.0 && b.fade_out==0.62 && a.fade_in==0.45
+    assert sample_count(a.start+a.duration)==at_sample(t.rate,53)
+    assert sample_count(a.offset+a.duration)==sample_count(b.offset)
+    assert sample_count(b.start+b.duration)==sample_count(4.13)
+}

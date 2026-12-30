@@ -1,0 +1,350 @@
+namespace bosmo
+
+/// Ring layout is shared with the final projection. Passes are serial with
+/// independent rows within each pass. No invocation reads a neighbor's writes
+/// until the next encoder. The field persists for one contiguous render only.
+pub fn flow_source() -> str {
+    """
+    constant float step_y=0.002f;
+    constant float step_a=6.283185307f/1024.f;
+    struct Ring {
+        float4 field[2048];
+        float4 match[1024];
+        float4 depth[1024];
+        float4 cut[2048];
+        float2 strip[1024*65];
+        float scores[1024][37];
+    };
+    inline float3 azimuth(uint i) {
+        float a=float(i)*step_a;
+        return float3(cos(a),0.f,sin(a));
+    }
+    inline float luma(SENSORS src,constant float4 *p,float3 b,uint j) {
+        float3 d=basis(p+5+3*j)*b;
+        float r=length(d.xy);
+        float2 uv=lens_uv(p+11+3*j,d,r,atan2(r,d.z));
+        #ifdef NATIVE
+        constexpr sampler bilinear(coord::normalized,address::clamp_to_edge,filter::linear);
+        return (src[2*j].sample(bilinear,uv).x*(65535.f/64.f)-64.f)/876.f;
+        #else
+        return dot(sample10(src,uv,j,uint(p[0].z)),float3(0.2126f,0.7152f,0.0722f));
+        #endif
+    }
+    kernel void strip_luma(
+        #ifdef NATIVE
+        SENSORS src [[texture(0)]],
+        #else
+        SENSORS src [[buffer(0)]],
+        #endif
+        constant float4 *p [[buffer(2)]],device Ring *ring [[buffer(4)]],uint i [[thread_position_in_grid]]) {
+        float3 b=azimuth(i/65);
+        b.y=(float(i%65)-32.f)*step_y;
+        ring->strip[i]=float2(luma(src,p,b,0),luma(src,p,b,1));
+    }
+    inline float minimum_at(threadgroup const float *cost,int lo,int hi) {
+        int k=lo;
+        for(int i=lo+1;i<=hi;++i) if(cost[i]<cost[k]) k=i;
+        if(k==lo || k==hi) return float(k);
+        float l=cost[k-1],r=cost[k+1];
+        return float(k)+clamp(0.5f*(l-r)/max(1e-6f,l+r-2.f*cost[k]),-0.5f,0.5f);
+    }
+    // The 37 symmetric offsets span -22 to +14 cells, matching the
+    // Osmo overlap. Clipping keeps a nearby occluder from driving a row.
+    kernel void match_ring(device Ring *ring [[buffer(4)]],
+            uint i [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) {
+        threadgroup float2 tile[325];
+        for(uint j=lane;j<325;j+=37)
+            tile[j]=ring->strip[((i+j/65-2)&1023)*65+j%65];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        {
+            int d=int(lane)-22;
+            float error=0.f,texture=0.f;
+            for(int y=0;y<5;++y) for(int x=26;x<=38;++x) {
+                int a=y*65+x-d, b=y*65+x+d;
+                float da=tile[a+1].x-tile[a-1].x,db=tile[b+1].y-tile[b-1].y;
+                texture+=min(min(abs(da),abs(db)),0.1f);
+                error+=min(abs(tile[a].x-tile[b].y),0.16f)+0.35f*min(abs(da-db),0.12f);
+            }
+            ring->scores[i][lane]=min(error,5.f)+0.012f*abs(float(d))+0.004f*float(d*d)/(1.f+3.f*texture);
+        }
+    }
+    // Bidirectional dynamic programming within one SIMD group. Store
+    // the two directions in xy. Two hypotheses per lane keep even the
+    // 37-state search within one Apple GPU SIMD group of 32 lanes.
+    inline float2 neighbors(device const Ring *ring,uint i,uint k,uint h) {
+        return float2(ring->scores[(i-k)&1023][h],ring->scores[(i+k)&1023][h]);
+    }
+    kernel void trace_depth(device Ring *ring [[buffer(4)]],
+            uint i [[threadgroup_position_in_grid]],uint lane [[thread_index_in_threadgroup]]) {
+        threadgroup float costs[37];
+        uint a=lane*2,b=min(a+1,36u);
+        float2 ca=0.f,cb=0.f;
+        for(uint k=28;k>0;--k) {
+            float2 va=ca+neighbors(ring,i,k,a),vb=cb+neighbors(ring,i,k,b);
+            float2 left=simd_shuffle(vb,ushort(lane==0?0:lane-1));
+            float2 right=simd_shuffle(va,ushort(min(lane+1,18u)));
+            ca=min(va,1.25f+min(left,vb));
+            cb=lane==18?ca:min(vb,1.25f+min(va,right));
+        }
+        costs[a]=ring->scores[i][a]+ca.x+ca.y;
+        if(b!=a) costs[b]=ring->scores[i][b]+cb.x+cb.y;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if(lane==0) {
+            float d=minimum_at(costs,0,36);
+            ring->match[i]=float4(d-22.f,1.f,0.f,0.f);
+        }
+    }
+    inline float2 pair_at(device const Ring *ring,int i,float x,float d) {
+        float2 pos=clamp(32.f+x+float2(-d,d),0.f,63.999f);
+        device const float2 *row=ring->strip+65*(i&1023);
+        uint2 a=uint2(pos);
+        return mix(float2(row[a.x].x,row[a.y].y),float2(row[a.x+1].x,row[a.y+1].y),fract(pos));
+    }
+    inline float delta(float2 v) { return v.x-v.y; }
+    kernel void fit_depth(device Ring *ring [[buffer(4)]],constant float4 *p [[buffer(2)]],
+            constant float& history [[buffer(5)]],uint i [[threadgroup_position_in_grid]],
+            uint lane [[thread_index_in_threadgroup]]) {
+        threadgroup float cost[13];
+        float2 v=0.f;
+        for(int k=-6;k<=6;++k) {
+            float2 a=ring->match[(i+k)&1023].xy;
+            v+=float2(a.x,1.f)*a.y*(7.f-abs(float(k)));
+        }
+        float d=v.x/v.y;
+        if(lane<13) {
+            float t=0.5f*(float(lane)-6.f);
+            float e=0.014f*t*t;
+            for(int j=-1;j<=1;++j) for(int x=-3;x<=3;++x)
+                e+=min(abs(delta(pair_at(ring,int(i)+j,float(x),d+t))),0.13f)*(1.f-0.15f*abs(float(x)));
+            cost[lane]=e;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if(lane==0) {
+            float shift=clamp(d+0.5f*(minimum_at(cost,0,12)-6.f),-22.f,14.f)*step_y;
+            float4 old=0.f;
+            float trust=0.f;
+            if(history>0.f) {
+                float3 b=basis(p+23)*azimuth(i);
+                old=lookup_ring(ring->field,b);
+                trust=saturate(1.f-b.y*b.y/(0.035f*0.035f));
+                float diff=old.x-shift;
+                // Crossings can leave a completely different surface
+                // at this azimuth. Stop pulling toward the old depth
+                // between four and eight cells of disagreement.
+                float decay=diff*diff/0.000064f;
+                float retain=1.f-smoothstep(4.f,8.f,abs(diff)/step_y);
+                shift+=0.85f*trust*retain*diff/(1.f+decay);
+            }
+            ring->depth[i]=float4(shift,old.y,old.z,trust);
+        }
+    }
+    inline float2 aligned(device const Ring *ring,int i,float x,float d,float tangent) {
+        float2 c=pair_at(ring,i,x,d);
+        float2 a=pair_at(ring,i-1,x,d),b=pair_at(ring,i+1,x,d);
+        return mix(c,tangent<0.f?float2(b.x,a.y):float2(a.x,b.y),abs(tangent));
+    }
+    // Choose the cut independently from depth. Look at a three-sample
+    // envelope as well as the center so a thin branch casts a penalty.
+    kernel void score_cut(device Ring *ring [[buffer(4)]],uint i [[threadgroup_position_in_grid]],
+            uint lane [[thread_index_in_threadgroup]]) {
+        float4 v=ring->depth[i];
+        float d=(ring->depth[(i-1)&1023].x+2.f*v.x+ring->depth[(i+1)&1023].x)/(4.f*step_y);
+        if(lane<15) {
+            float x=float(lane)-7.f;
+            float2 a=pair_at(ring,i,x-1.f,d),b=pair_at(ring,i,x,d),c=pair_at(ring,i,x+1.f,d);
+            float2 range=max(max(a,b),c)-min(min(a,b),c);
+            float e=0.9f*min(range.x+range.y,0.4f)+0.003f*abs(x);
+            e+=0.007f*v.w*min(4.f,abs(x-v.y/step_y));
+            for(int j=-2;j<=2;++j) {
+                float weight=j==0?2.4f:(abs(j)==1?1.f:0.3f);
+                e+=weight*min(0.18f,abs(delta(pair_at(ring,i,x+float(j),d))));
+            }
+            ring->scores[i][lane]=e;
+        }
+    }
+    kernel void route_cut(device Ring *ring [[buffer(4)]],uint i [[threadgroup_position_in_grid]],
+            uint lane [[thread_index_in_threadgroup]]) {
+        threadgroup float cost[22];
+        threadgroup float seam;
+        float4 v=ring->depth[i];
+        float d=(ring->depth[(i-1)&1023].x+2.f*v.x+ring->depth[(i+1)&1023].x)/(4.f*step_y);
+        float2 prior=0.f;
+        for(uint k=18;k>0;--k) {
+            float2 path=prior+neighbors(ring,i,k,lane);
+            float2 left=simd_shuffle(path,ushort(lane==0?0:lane-1));
+            float2 right=simd_shuffle(path,ushort(min(14u,lane+1)));
+            prior=min(path,0.075f+min(left,right));
+        }
+        cost[lane]=ring->scores[i][lane]+prior.x+prior.y;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if(lane==0) seam=minimum_at(cost,0,14)-7.f;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if(lane<7) {
+            float t=0.25f*(float(lane)-3.f);
+            float e=0.24f*t*t;
+            for(int j=-2;j<=2;++j) for(int k=-2;k<=2;++k)
+                e+=min(abs(delta(aligned(ring,int(i)+j,seam+float(k),d,t))),0.12f);
+            cost[15+lane]=e;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if(lane==0) {
+            float t=clamp(0.25f*(minimum_at(cost,15,21)-18.f),-0.625f,0.625f);
+            float diff=v.z/step_a-t;
+            t+=v.w*0.62f*diff/(1.f+16.f*diff*diff);
+            float bias=0.f;
+            for(int k=-2;k<=2;++k)
+                bias+=clamp(delta(aligned(ring,i,seam+float(k),d,t)),-0.048f,0.048f)*0.1f;
+            ring->cut[i]=float4(d*step_y,seam*step_y,t*step_a,bias);
+        }
+    }
+    inline float4 coarse_node(device const Ring *ring,uint i) {
+        i&=1023;
+        float4 dv=(ring->match[(i-1)&1023]+2.f*ring->match[i]+ring->match[(i+1)&1023])*0.25f;
+        return ring->depth[i]+dv;
+    }
+    inline float4 fine_prior(device const Ring *ring,uint i) {
+        float4 c=coarse_node(ring,i>>1);
+        return (i&1)?mix(c,coarse_node(ring,(i>>1)+1),0.5f):c;
+    }
+    // Sample the actual sensors again inside the blend. The strip is too
+    // coarse to resolve branches that fall between adjacent azimuths.
+    // Damped Lucas-Kanade on an 8 by 4 patch. The fine pass reads only
+    // the coarse solution, so it can use the old cut buffer for residuals.
+    kernel void refine_ring(
+        #ifdef NATIVE
+        SENSORS src [[texture(0)]],
+        #else
+        SENSORS src [[buffer(0)]],
+        #endif
+        constant float4 *p [[buffer(2)]],device Ring *ring [[buffer(4)]],
+        constant float& level [[buffer(5)]],
+        uint i [[threadgroup_position_in_grid]],uint lane [[thread_index_in_threadgroup]]) {
+        bool fine=level>0.f;
+        float4 base;
+        if(fine) {
+            base=fine_prior(ring,i);
+        } else {
+            float k=abs(float(lane)-10.f);
+            float4 w=max(float4(3,5,5,11)-k,0.f);
+            base=simd_sum(ring->cut[(i+lane-10)&1023]*w)/float4(9,25,25,121);
+        }
+        // At fine resolution, use the transported estimate only once.
+        // Re-sample a narrower patch centered on the resulting warp so
+        // live detail can correct the prior, even on a fast crossing.
+        float4 start=base;
+        for(uint pass=0;pass<(fine?2u:1u);++pass) {
+            uint x=lane%8,y=lane/8;
+            float da=step_a*(fine?0.5f:1.f),dy=step_y*(fine?0.625f:1.f);
+            if(pass>0) dy=step_y*0.375f;
+            float a=(float(i)+(float(y)-1.5f)*0.25f)*da;
+            float3 b=float3(cos(a),base.y+(float(x)-3.5f)*dy,sin(a));
+            float3 shift=float3(-b.z*base.z,base.x,b.x*base.z);
+            float2 pair=float2(luma(src,p,b-shift,0),luma(src,p,b+shift,1));
+            float2 dn=(simd_shuffle(pair,ushort(lane+uint(x<7)))-simd_shuffle(pair,ushort(lane-uint(x>0))))*(x==0||x==7?1.f:0.5f);
+            float2 dt=(simd_shuffle(pair,ushort(lane+8*uint(y<3)))-simd_shuffle(pair,ushort(lane-8*uint(y>0))))*(y==0||y==3?1.f:0.5f);
+            float2 g=float2(dn.x+dn.y,dt.x+dt.y);
+            float e=delta(pair)-2.f*base.w;
+            float w=1.f/(1.f+400.f*e*e);
+            float4 h=simd_sum(w*float4(g.x*g.x,g.x*g.y,g.y*g.y,1.f));
+            float3 rhs=simd_sum(w*e*float3(g,1.f));
+            float2 slope=simd_sum(w*g);
+            float4 update=0.f;
+            if(lane==0) {
+                float2 r=rhs.xy;
+                float bias=rhs.z;
+                float ridge=fine?0.01f:0.025f;
+                h.xz+=ridge;
+                if(fine) {
+                    // Marginalize a damped brightness offset so exposure
+                    // differences on snow do not become spurious motion.
+                    float inv=1.f/(h.w+6.f);
+                    h.xyz-=slope.xxy*slope.xyy*inv;
+                    r-=slope*(bias*inv);
+                }
+                float2 v=(h.zx*r-h.y*r.yx)/max(ridge*ridge,h.x*h.z-h.y*h.y);
+                v*=rsqrt(1.f+dot(v,v));
+                if(fine) bias-=dot(slope,v);
+                float limit=fine?0.02f:0.04f;
+                float4 dv=float4(v.x*dy,0.f,v.y*da*0.25f,0.5f*clamp(bias/max(8.f,h.w),-limit,limit));
+                if(fine) {
+                    // Transport the previous cut in camera coordinates. Fast
+                    // crossings and a change of depth release the prior.
+                    if(pass==0 && level>1.f) {
+                        float theta=float(i)*da;
+                        float3 past=basis(p+23)*float3(cos(theta),base.y,sin(theta));
+                        float4 old=lookup_ring(ring->field,past);
+                        float gap=past.y-old.y;
+                        float4 diff=old-base-dv;
+                        float trust=saturate(1.f-gap*gap/0.0025f)/(1.f+diff.x*diff.x/0.000025f);
+                        // A flat patch has no new geometric evidence. Keep
+                        // only the coarse pass's history on featureless snow.
+                        float support=saturate((h.x+h.z-2.f*ridge)*800.f);
+                        dv.x+=0.825f*support*trust*diff.x;
+                        dv.z+=0.68f*support*trust*diff.z/(1.f+diff.z*diff.z/0.00000225f);
+                        dv.w+=0.5f*trust*diff.w/(1.f+diff.w*diff.w/0.000144f);
+                    }
+                    if(pass==0) update=dv;
+                    else ring->cut[i]=(base-start)+dv;
+                }
+                else { ring->depth[i]=base; ring->match[i]=dv; }
+            }
+            if(fine && pass==0) base+=simd_broadcast_first(update);
+        }
+    }
+    kernel void finish_ring(device Ring *ring [[buffer(4)]],uint i [[thread_position_in_grid]]) {
+        float4 dv=(ring->cut[(i-1)&2047]+2.f*ring->cut[i]+ring->cut[(i+1)&2047])*0.25f;
+        float4 v=fine_prior(ring,i)+dv;
+        v.w=clamp(v.w,-0.044f,0.044f);
+        ring->field[i]=v;
+    }
+    """
+}
+
+
+@target(os: "macos")
+@tag("metal")
+test "GPU flow recovers signed disparity, wraps, and releases cuts on flat snow" {
+    provide { Metal, Av } {
+        // Replace only the producer and consumer. Execute the real matching,
+        // refinement, seam and temporal passes and read every azimuth back.
+        let source = "#define strip_luma sensor_strip\n#define stitch render_stitch\n"
+        source.push(projection_source(true,false))
+        source.push("\n")
+        source.push("""
+        #undef strip_luma
+        #undef stitch
+        kernel void strip_luma(device Ring *ring [[buffer(4)]],constant float4 *p [[buffer(2)]],
+                               uint i [[thread_position_in_grid]]) {
+            float x=float(i%65)-32.f;
+            float2 v=x+float2(1.f,-1.f)*p[0].x;
+            ring->strip[i]=0.5f+p[0].y*(sin(v*0.47f)+cos(v*0.81f));
+        }
+        kernel void stitch(device const Ring *ring [[buffer(4)]],device uchar2* out [[buffer(1)]],
+                           uint i [[thread_position_in_grid]]) {
+            float2 v=ring->field[i].xy;
+            out[i]=uchar2(round(128.f+v*(4.f/step_y)));
+        }
+        """)
+        let g = gpu(source,96,4096,[0.0],true,[])?
+        defer Gpu.close(move g)
+        let out = Vec.filled<u8>(4096,0)
+        let args = Vec.filled<f32>(104,0.0)
+        for i in 0..3 { args[92+i*5] = 1.0 }
+        for d in [-7.0f32,5.0,0.0] {
+            args[0] = d
+            args[1] = if d == 0.0 { 0.0 } else { 0.18 }
+            // Uniform sensor tiles isolate the coarse synthetic strip.
+            args[2]=4.0
+            for j in 0..2 {
+                for k in 0..3 { args[20+j*12+5*k]=1.0 }
+                args[46+j*12]=0.5
+                args[47+j*12]=0.5
+            }
+            g.draw(Vec.filled<u8>(96,0),mut out.view_of_mut(),args,2048,1)?
+            for i in 0..2048 {
+                assert std.f32.abs(out[i*2].to_f32()-128.0-4.0*d) <= 6.0
+                assert std.f32.abs(out[i*2+1].to_f32()-128.0) <= 28.0
+            }
+        }
+    }
+}

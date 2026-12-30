@@ -1,0 +1,954 @@
+namespace bosmo
+
+@derive(Copy)
+priv enum MusicAction { Volume, Place, Mute, FadeIn, FadeOut, Split, Remove, TrimEnd, TrimStart, Bed, Voice, Keep }
+
+@derive(Copy)
+priv enum CueAction { Visibility, Look, Size, Position, TrimStart, TrimEnd, Split, Remove, ApplyStyle }
+
+@derive(Copy)
+priv enum AssetAction { Default, Music, Captions, Recording, Reference, Seam }
+
+@derive(Copy)
+priv enum Control {
+    Pane { id: u64 }
+    Section { id:u64 }
+    Lane { id:u64 }
+    Asset { kind:AssetAction }
+    Title
+    JumpCue { forward:bool }
+    Speed { value:f64 }
+    Ramp { id:u64 }
+    JoinShot { id:u64,frames:u64 }
+    Blur { id:u64 }
+    Fx { action:FxAction }
+    Resolution { id:u64 }
+    MixOutput
+    Duck { config:Ducking }
+    Gain { value:f64 }
+    Music { action:MusicAction,value:f64=0.0 }
+    Cue { action:CueAction,value:u64=0 }
+    Page { id: u64 }
+    OpenFolder { create: bool }
+    RecentFolder { index: u64 }
+    Link
+    Rescan
+    Insert { media: u64,at: u64 }
+    Hover { at: Option<u64> }
+    Remove
+    Duplicate
+    Toggle
+    Mute
+    Step { forward: bool }
+    Seek { ratio: f32 }
+    Slide { part:Part,finish:bool }
+    DeleteKey
+    Cut { forward: bool }
+    Split
+    Mark
+    Visit { forward:bool }
+    Inspect { mode:u64 }
+    Detail
+    Key
+    StartTrack
+    StartRange
+    Target
+    StopTrack
+    NextGap
+    Region { box:Selection,finish:bool }
+    Follow { kind:u64 }
+    Trim { left: bool }
+    Shift { right: bool }
+    Level {id:u64}
+    Flow
+    Ratio
+    Undo
+    Redo
+    Adjust { axis: u64,value: f32,finish: bool }
+    FileLook { save:bool }
+    FileView { save:bool,motion:bool }
+    MatchSeam
+    RememberSeam
+    ClearTrims
+    ClearHeading
+    MarkTilt
+    Lens
+    CommitLens
+    Band { id:u64 }
+    Chart { id:u64 }
+    ScopeArea
+    Profile { id:u64 }
+    Transfer
+    Neutral
+    ClearLut
+    CommitColor
+    Grab { x: f32,y: f32 }
+    Pan { x: f32,y: f32,finish: bool }
+    Zoom { amount: f32 }
+    Cancel
+    Export
+    StopExport
+    Exit
+}
+
+@derive(Copy)
+priv struct Grip { x: f32,y: f32,view: Camera, inspection:Inspection }
+
+priv struct Studio {
+    name: str
+    folder: Folder = Folder { root:"" }
+    recent: Vec<Recent> = []
+    pane: u64=0
+    section:u64=0
+    lane:u64=0
+    offline:bool=false
+    ghost:Option<Part> = .None
+    page: u64=0
+    covers: u32=0
+    next_cover: u64=0
+    reset_covers: bool=true
+    drop_at: Option<u64> = .None
+    timeline: Timeline
+    spans: Vec<Span>
+    pins: Vec<Pin>
+    sections: Vec<FollowSpan> = []
+    frame: u64
+    playing: bool=false
+    muted: bool=false
+    remix: bool=true
+    live_mix: bool=false
+    mixing: bool=false
+    reduction: Vec<u8>=[]
+    suggested: Option<i64> = .None
+    has_audio: bool=false
+    jump: bool=true
+    notice: str=""
+    exporting: Option<u64> = .None
+    progress:u64=0
+    stopping:bool=false
+    pending: Option<Control> = .None
+    preview: Option<Camera> = .None
+    tweak: Option<Adjustment> = .None
+    band:u64=0
+    chart:u64=0
+    area:u64=0
+    meter:Option<Photometry> = .None
+    model:str=""
+    selection:Option<Selection> = .None
+    range_start:Option<RangeStart> = .None
+    picking_range:bool=false
+    show_target:bool=true
+    target:Option<TargetMark> = .None
+    analysis:Option<Analysis> = .None
+    selecting:bool=false
+    grip: Option<Grip> = .None
+    menu: bool=false
+    inspection:Inspection = Inspection {}
+    repaint: bool=false
+    zoom_deadline: u64=0
+}
+
+priv fn shot_at(spans: [Span],f: u64) -> u64 {
+    let i: u64=0
+    while i+1<spans.len() && f>=spans[i+1].start { i+=1 }
+    i
+}
+
+priv fn cursor(s: Studio) -> (u64,u64) {
+    let i=shot_at(s.spans,s.frame)
+    (i,s.timeline.clips[i].sample(s.frame-s.spans[i].start,s.timeline.rate))
+}
+
+priv fn reset_gesture(mut s: Studio) {
+    s.ghost=.None
+    s.selection=.None
+    s.selecting=false
+    s.picking_range=false
+    s.grip=.None
+    s.zoom_deadline=0
+    s.menu=false
+    s.preview=.None
+    s.tweak=.None
+    s.repaint=true
+}
+
+priv fn seek(mut s: Studio,f: u64) {
+    s.frame=std.num.min(total(s.spans)-1,f)
+    s.jump=true
+    reset_gesture(mut s)
+}
+
+priv fn current_view(s: Studio) -> Camera {
+    let (i,f)=cursor(s)
+    s.preview ?? s.timeline.clips[i].project.edit.at(f)
+}
+
+priv fn studio_on(mut s: Studio,move msg: Control,move commands: ui.Cmds<Control>) -> ui.Cmds<Control> {
+    let n=total(s.spans)
+    if msg is .Exit { commands.quit();return commands }
+    if msg is .StopExport { s.pending=.Some(msg);return commands }
+    if msg is .Section {id} { s.section=id;return commands }
+    if msg is .Lane {id} { s.lane=id;return commands }
+    if msg is .JumpCue {forward} {
+        let target:Option<u64> = .None
+        for cue in s.timeline.captions {
+            if cue.start>=n { break }
+            if forward && cue.start>s.frame { target=.Some(cue.start);break }
+            if !forward && cue.start<s.frame { target=.Some(cue.start) }
+        }
+        if target is .Some(at) { seek(mut s,at) }
+        return commands
+    }
+    if msg is .Pane { id } {
+        if id==3 || s.pane==3 || s.inspection.mode!=0 || s.inspection.detail { s.repaint=true }
+        if id!=0 { s.inspection=Inspection {} }
+        s.pane=id
+        if id!=0 && s.range_start.is_some() { s.range_start=.None;reset_gesture(mut s) }
+        if s.selecting || s.tweak.is_some() { reset_gesture(mut s) }
+        return commands
+    }
+    if msg is .Chart {id} { s.chart=id;s.repaint=true;return commands }
+    if msg is .ScopeArea { s.area=(s.area+1)%3;s.repaint=true;return commands }
+    if msg is .Band {id} { s.band=id;return commands }
+    if msg is .Page { id } { s.page=id;s.reset_covers=true;return commands }
+    if msg is .Hover { at } { s.drop_at=at;return commands }
+    s.drop_at=.None
+    if msg is .OpenFolder || msg is .RecentFolder || msg is .Link || msg is .Rescan || msg is .Insert {
+        s.notice=""
+        s.pending=.Some(msg)
+        return commands
+    }
+    if msg is .StopTrack { s.pending=.Some(msg);return commands }
+    if n==0 {
+        if msg is .Redo { s.pending=.Some(.Redo) }
+        if msg is .Undo && s.timeline.revision>0 { s.pending=.Some(.Undo) }
+        return commands
+    }
+    s.notice=""
+    s.menu=false
+    if s.inspection.mode==UNGRADED && (msg is .Profile || msg is .Transfer || msg is .ClearLut ||
+        msg is .Neutral || msg is .FileLook {save:false}) {
+        s.inspection.mode=0
+        s.repaint=true
+    }
+    match msg {
+        .Mute => s.muted=!s.muted
+        .Target => { s.show_target=!s.show_target;s.repaint=true }
+        .Cancel => {
+            s.range_start=.None
+            s.inspection=Inspection {}
+            reset_gesture(mut s)
+        }
+        .Visit {forward} => visit_mark(mut s,forward)
+        .Level {id} => {
+            let (i,_)=cursor(s)
+            if s.timeline.clips[i].project.edit.level!=id { s.pending=.Some(msg) }
+        }
+        .Inspect {mode} => {
+            if (s.pane==0 || (s.pane==3 && mode==UNGRADED)) && !s.selecting {
+                s.inspection.mode=if s.inspection.mode==mode { 0 } else { mode }
+                s.repaint=true
+            }
+        }
+        .Detail => {
+            if s.pane==0 && !s.selecting {
+                s.inspection.detail=!s.inspection.detail
+                s.repaint=true
+            }
+        }
+        .NextGap => {
+            let (index,_)=cursor(s)
+            let first:Option<u64> = .None
+            for span in s.sections {
+                if span.index!=index || !span.gap { continue }
+                if first.is_none() { first=.Some(span.start) }
+                if span.start>s.frame { first=.Some(span.start);break }
+            }
+            if first is .Some(start) { seek(mut s,start) }
+            else { s.notice="No estimated spans in this shot" }
+        }
+        .Region { box,finish } => {
+            if s.selecting {
+                s.selection=.Some(box)
+                if finish {
+                    if box.right-box.left<0.003 || box.bottom-box.top<0.005 { s.notice="Draw a larger box" }
+                    else { s.pending=.Some(msg) }
+                }
+            }
+        }
+        .Grab { x,y } => {
+            s.zoom_deadline=0
+            s.grip=.Some(Grip { x,y,view:current_view(s),inspection:s.inspection })
+        }
+        .Pan { x,y,finish } => {
+            if s.grip is .Some(start) {
+                let dx=x-start.x
+                let dy=y-start.y
+                let view=start.view
+                let dims=Edit {start:0,end:1,format:s.timeline.output.format}
+                let (w,h)=dims.dimensions(true)
+                let aspect=w.to_f32()/h.to_f32()
+                if start.inspection.detail {
+                    if dx*dx+dy*dy>0.000009 {
+                        s.inspection.x=std.num.clamp(start.inspection.x-dx/3.0,1.0/6.0,5.0/6.0)
+                        s.inspection.y=std.num.clamp(start.inspection.y-dy*aspect/3.0,1.0/6.0,5.0/6.0)
+                        s.repaint=true
+                    } else if finish { s.menu=true }
+                    if finish { s.grip=.None }
+                    return commands
+                }
+                if dx*dx+dy*dy>0.000009 || s.preview.is_some() {
+                    view.yaw=angle(view.yaw-dx*view.fov)
+                    view.pitch=std.num.clamp(view.pitch+dy*view.fov,-90.0,90.0)
+                    s.preview=.Some(view)
+                    s.repaint=true
+                    if finish && !s.selecting && s.range_start.is_none() { s.pending=.Some(.Key) }
+                } else if finish && !s.selecting {
+                    s.inspection.x=std.num.clamp(x,1.0/6.0,5.0/6.0)
+                    s.inspection.y=std.num.clamp(y*aspect,1.0/6.0,5.0/6.0)
+                    s.menu=true
+                }
+                if finish { s.grip=.None }
+            }
+        }
+        .Zoom { amount } => {
+            if s.inspection.detail { return commands }
+            let view=current_view(s)
+            view.fov=std.num.clamp(view.fov+amount,5.0,175.0)
+            s.preview=.Some(view)
+            s.repaint=true
+            if !s.selecting && s.range_start.is_none() { s.zoom_deadline=std.perf.now_ns()+200000000 }
+        }
+        .Toggle => {
+            if s.selecting { reset_gesture(mut s) }
+            if !s.playing && s.frame+1>=n { seek(mut s,0) }
+            s.playing = !s.playing
+            s.jump=true
+        }
+        .Step { forward } => {
+            let f=if forward { s.frame+1 } else { s.frame-std.num.min(1,s.frame) }
+            seek(mut s,f)
+        }
+        .Seek { ratio } => seek(mut s,std.f32.round(ratio*(n-1).to_f32()).to_u64())
+        .Slide {part,finish} => {
+            if finish {
+                s.ghost=.None
+                if part.kind is .Sound { s.lane=part.index }
+                if part.at!=part.origin { s.pending=.Some(msg) }
+                else { seek(mut s,part.at) }
+            } else { s.ghost=.Some(part) }
+        }
+        .Cut { forward } => {
+            let i=shot_at(s.spans,s.frame)
+            let f=if forward { if i+1==s.spans.len() { n-1 } else { s.spans[i+1].start } }
+                else if s.frame>s.spans[i].start || i==0 { s.spans[i].start } else { s.spans[i-1].start }
+            seek(mut s,f)
+        }
+        .Adjust { axis,value,finish } => {
+            if axis>=4 {
+                if axis<39 && s.inspection.mode==UNGRADED {s.inspection.mode=0}
+                let (i,_)=cursor(s)
+                let index=if s.tweak is .Some(a) && a.axis==axis { a.index } else { i }
+                let scale:f32=if axis==4 || axis==41 || axis==42 || axis==43 {100.0} else {1.0}
+                s.tweak=.Some(Adjustment {index,axis,value:std.f32.round(value*scale)/scale})
+                s.repaint=true
+                if finish { s.pending=if axis>=39 { .Some(.CommitLens) } else { .Some(.CommitColor) } }
+                return commands
+            }
+            s.zoom_deadline=0
+            let view=current_view(s)
+            if axis==0 { view.yaw=value }
+            if axis==1 { view.pitch=value }
+            if axis==2 { view.roll=value }
+            if axis==3 { view.fov=value }
+            s.preview=.Some(view)
+            s.repaint=true
+            if finish && !s.selecting && s.range_start.is_none() { s.pending=.Some(.Key) }
+        }
+        _ => s.pending=.Some(msg)
+    }
+    commands
+}
+
+priv fn operation(s: Studio,c: Control) -> str fails { Issue } {
+    if c is .Insert {media,at} {
+        if media>=s.folder.videos.len() || at>s.spans.len() { fail .Frame }
+        let file=s.folder.videos[media]
+        if !file.available || !file.osv { fail .Unsupported }
+        return "{\"op\":\"add\",\"index\":$at,\"source\":${std.json.encode(file.path)}}"
+    }
+    if s.spans.is_empty() { fail .Frame }
+    if c is .CommitLens || c is .Lens { return lens_edit(s,c)? }
+    if c is .Profile || c is .Transfer || c is .Neutral || c is .ClearLut || c is .CommitColor {
+        return color_edit(s,c)?
+    }
+    let (i,f)=cursor(s)
+    let p=s.timeline.clips[i].project
+    let e=p.edit
+    match c {
+        .Slide {part,..} => slide_op(s,part)?
+        .DeleteKey => "{\"op\":\"shot\",\"index\":$i,\"changes\":{\"revision\":${p.revision},\"remove\":[$f]}}"
+        .Split => "{\"op\":\"split\",\"index\":$i,\"frame\":$f}"
+        .Remove => "{\"op\":\"remove\",\"index\":$i}"
+        .Duplicate => "{\"op\":\"duplicate\",\"index\":$i}"
+        .Mark => "{\"op\":\"mark\",\"mark\":{\"frame\":${s.frame},\"color\":\"amber\"}}"
+        .Trim { left } => if left { "{\"op\":\"trim\",\"index\":$i,\"start\":$f}" }
+            else { "{\"op\":\"trim\",\"index\":$i,\"end\":${f+1}}" }
+        .Shift { right } => {
+            if (right && i+1==s.spans.len()) || (!right && i==0) { fail .Frame }
+            let dest=if right { i+1 } else { i-1 }
+            "{\"op\":\"move\",\"index\":$i,\"to\":$dest}"
+        }
+        .Level {id} => "{\"op\":\"stabilize\",\"index\":$i,\"level\":$id}"
+        .RememberSeam => "{\"op\":\"remember_seam\",\"index\":$i}"
+        .ClearTrims => "{\"op\":\"clear_lens_trims\"}"
+        .ClearHeading => "{\"op\":\"shot\",\"index\":$i,\"changes\":{\"revision\":${p.revision},\"heading\":[]}}"
+        .Flow => "{\"op\":\"stabilize\",\"index\":$i,\"flow\":${!e.flow}}"
+        .Follow { kind } => {
+            let .Some(j)=e.subject(f) else { fail .Frame }
+            let value=e.subjects[j].smooth
+            let field=match kind {
+                0 => "\"start\":$f"
+                1 => "\"end\":${f+1}"
+                2 => "\"smooth\":${if value>=100.0 { 0.0 } else { std.num.min(100.0,value+20.0) }}"
+                _ => "\"remove\":true"
+            }
+            "{\"op\":\"shot\",\"index\":$i,\"changes\":{\"revision\":${p.revision},\"follow\":{\"at\":$f,$field}}}"
+        }
+        .Ratio => "{\"op\":\"output\",\"format\":${(s.timeline.output.format+1)%4}}"
+        .Key => {
+            let key=for k in e.keys { if k.frame==f { break k } } else { Key { frame:f,view:e.at(f) } }
+            if s.preview is .Some(camera) { key.view=camera }
+            if e.subject(f) is .Some(j) {
+                let t=e.subjects[j]
+                let v=e.at(f)
+                let manual=e.at_time(f.to_f64())
+                let dx=angle(key.view.yaw-v.yaw)
+                let dy=key.view.pitch-v.pitch
+                let offset=t.offset.clone()
+                if t.mode!="tilt" { offset[0]=angle(offset[0]+dx);key.view.yaw=manual.yaw }
+                if t.mode!="pan" { offset[1]=std.num.clamp(offset[1]+dy,-180.0,180.0);key.view.pitch=manual.pitch }
+                let patch=Changes { revision:p.revision,follow:.Some(FollowEdit { at:.Some(f),offset:.Some(offset) }),keys:[key] }
+                return "{\"op\":\"shot\",\"index\":$i,\"changes\":${std.json.encode(patch)}}"
+            }
+            "{\"op\":\"shot\",\"index\":$i,\"changes\":{\"revision\":${p.revision},\"keys\":[${std.json.encode(key)}]}}"
+        }
+        _ => composition_edit(s,c)?
+    }
+}
+
+priv fn refresh(mut s: Studio,move t: Timeline) fails { Issue } {
+    let spans=t.plan()?
+    s.range_start=.None
+    s.pins=markers(t,spans)
+    s.sections=follow_spans(t,spans)
+    if s.lane>=t.music.len() { s.lane=if t.music.is_empty() { 0 } else { t.music.len()-1 } }
+    s.timeline=t
+    s.spans=spans
+    if s.spans.is_empty() { s.frame=0;s.playing=false;reset_gesture(mut s) }
+    else { let f=s.frame;seek(mut s,f) }
+}
+
+priv fn studio_action(mut s: Studio,root: str,c: Control)
+    needs { std.sys.Fs,std.sys.Process,std.sys.Stdio }
+    fails { std.sys.IoError,Issue,std.json.Bad } {
+    let rev=s.timeline.revision
+    let t=if c is .Undo { save_sequence(root,"undo","$rev")? }
+        else if c is .Redo { save_sequence(root,"redo","$rev")? }
+        else {
+            let op=operation(s,c)?
+            save_sequence(root,"studio","{\"revision\":$rev,\"ops\":[$op]}")?
+        }
+    let frame=if c is .Slide {part,..} { part.at }
+    else if c is .Speed || c is .Ramp || c is .Trim || c is .JoinShot {
+        let (i,f)=cursor(s)
+        let span=t.plan()?[i]
+        let local=local_frame(t.clips[i],f,t.rate)
+        span.start+std.num.min(local,span.end-span.start-span.overlap-1)
+    }
+    else if c is .Insert {at,..} { t.plan()?[at].start }
+    else if c is .Duplicate {
+        let (i,_)=cursor(s)
+        t.plan()?[i+1].start
+    } else if c is .Shift {right} {
+        let (i,_)=cursor(s)
+        let dest=if right { i+1 } else { i-1 }
+        t.plan()?[dest].start
+    } else { s.frame }
+    refresh(mut s,move t)?
+    if c is .RememberSeam { s.notice="Saved yaw and pitch for this camera" }
+    if c is .ClearTrims { s.notice="Cleared project seam defaults" }
+    if c is .Music {action:.Split,..} && !s.timeline.music.is_empty() { s.lane=s.timeline.music.len()-1 }
+    if s.spans.is_empty() { s.pane=1 }
+    if !s.spans.is_empty() { seek(mut s,frame) }
+}
+
+priv fn studio(args: Vec<str>) needs { std.tasks.Tasks, Av,Panels,Metal,ui.WindowHost,ui.MacUnsafeHost,std.sys.Clock,std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Stdio }
+    fails { std.sys.IoError,Issue,std.json.Bad } {
+    let requests=std.sync.Channel.new<DecoderWork>(2)
+    defer drain_work(move requests)
+    let responses=std.sync.Channel.new<Option<Prepared>>(1)
+    defer end_preroll(move responses)
+    if (std.sys.Env.var("BOSMO_PREROLL") ?? "")=="0" {
+        requests.close()
+        return studio_loop(args,requests,responses)?
+    }
+    scope {
+        let task=fork { read_ahead(requests,responses) }
+        defer {requests.close();task.join_ok()}
+        studio_loop(args,requests,responses)?
+    }
+}
+
+priv fn studio_loop(args:Vec<str>,requests:std.sync.Channel<DecoderWork>,responses:std.sync.Channel<Option<Prepared>>)
+    needs {Av,Panels,Metal,ui.WindowHost,ui.MacUnsafeHost,std.sys.Clock,std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Stdio}
+    fails {std.sys.IoError,Issue,std.json.Bad} {
+    let launch=args.len()==1
+    let root=if launch {
+        let base="${home()?}/Documents/Bosmo"
+        std.sys.Fs.make_dir_all(base)?
+        std.sys.Fs.resolve(base)?
+    } else { std.sys.Fs.resolve(args[1])? }
+    let folder=scan_folder(root)?
+    let t=open_sequence("$root/.bosmo/timeline.json")?
+    let spans=t.plan()?
+    let frame=if args.len()>2 && !args[2].starts_with("--") { integer(args[2])? } else { 0 }
+    let offset:u64=if args.len()>2 && !args[2].starts_with("--") { 3 } else { 2 }
+    let grading=args.len()>offset && (args[offset]=="--color" || args[offset]=="--rgb")
+    let rgb=grading && args[offset]=="--rgb"
+    if grading { if spans.is_empty() { fail .Frame };offset+=1 }
+    let editing=!grading && offset<args.len() && (args[offset]=="--cut" || args[offset]=="--sound" || args[offset]=="--titles" || args[offset]=="--fx")
+    let section:u64=if editing { match args[offset] { "--sound"=>1,"--titles"=>2,"--fx"=>3,_=>0 } } else { 0 }
+    if editing { if spans.is_empty() { fail .Frame };offset+=1 }
+    let inspection=Inspection {}
+    if !editing && offset<args.len() && args[offset]=="--before-color" {
+        if spans.is_empty() { fail .Frame }
+        inspection.mode=UNGRADED
+        offset+=1
+    } else if !editing && !grading && offset<args.len() && (args[offset]=="--seam-map" || args[offset]=="--fixed-view" || args[offset]=="--gyro-bypass" || args[offset]=="--before-match") {
+        if spans.is_empty() { fail .Frame }
+        inspection.mode=match args[offset] { "--seam-map"=>1, "--fixed-view"=>2, "--before-match"=>UNMATCHED, _=>3 }
+        offset+=1
+    }
+    if !editing && !grading && offset<args.len() && args[offset]=="--detail" {
+        if spans.is_empty() || offset+2>=args.len() { fail .Usage }
+        let x=integer(args[offset+1])?
+        let y=integer(args[offset+2])?
+        if x>100 || y>100 { fail .Usage }
+        inspection.detail=true
+        inspection.x=std.num.clamp(x.to_f32()/100.0,1.0/6.0,5.0/6.0)
+        inspection.y=std.num.clamp(y.to_f32()/100.0,1.0/6.0,5.0/6.0)
+        offset+=3
+    }
+    let measure:u64=0
+    let realtime=args.len()>offset && args[offset]=="--realtime"
+    if realtime || (args.len()>offset && args[offset]=="--measure") {
+        if args.len()<=offset+2 { fail .Usage }
+        measure=integer(args[offset+1])?
+        if measure<1 || measure>1800 || frame>=total(spans) || measure>total(spans)-frame { fail .Frame }
+        offset+=2
+    }
+    let headless=args.len()>offset
+    if headless {
+        if (args.len()!=offset+2 && args.len()!=offset+4) || args[offset]!="--headless-render" ||
+            (args.len()==offset+4 && (args[offset+2]!="--frames" || args[offset+3]!="1")) { fail .Usage }
+        if !args[offset+1].ends_with(".png") || std.sys.Fs.exists(args[offset+1])? { fail .Output }
+    }
+    if frame>=total(spans) && (frame!=0 || !spans.is_empty()) { fail .Frame }
+    let pins=markers(t,spans)
+    let name=std.path.file_name(root) ?? "Sequence"
+    let pane:u64=if launch { 2 } else if spans.is_empty() { 1 } else if grading { 3 } else if editing { 4 } else { 0 }
+    let recent=if headless { Vec.new<Recent>() }
+        else if launch { recent_projects("recent","",0)? }
+        else { recent_projects("open",root,folder.videos.len())? }
+    let s=Studio { name,frame,timeline:t,spans,pins,pane,folder,recent,inspection,section }
+    if rgb { s.chart=1 }
+    s.sections=follow_spans(s.timeline,s.spans)
+    let sh=ui.Window.open(1344.0,848.0,"Bosmo",ui.tokens.Theme.Dark,ui.SurfaceMode.Standard {})
+    if !sh.is_open() { fail .Surface }
+    defer sh.close()
+    let _=sh.set_min_size(1000.0,680.0)
+    let _=sh.font(ui.FACE_USER,"Avenir Next",3u8)
+    let w=ui.Scene.open<Control>(512,1344.0,848.0)
+    let ev: buf<ui.engine.HostEvent>=std.buf.filled<ui.engine.HostEvent>(64,ui.engine.HostEvent { kind:0u32,mods:0u32,a:0,b:0,t_ns:0u64 })
+    let text=ui.OutlineText { advance:8.5 }
+    let m=monitor(s.timeline)?
+    defer close_monitor(move m)
+    let ahead=Ahead {}
+    let copy=(std.sys.Env.var("BOSMO_COPY_PREVIEW") ?? "")=="1"
+    if measure>0 {
+        ahead.limit=frame+measure
+        m.copy=copy
+        let begin=std.perf.now_ns()
+        let previous=begin
+        let init:u64=0
+        let late:u64=0
+        let times=Vec.with_capacity<u64>(measure)
+        for i in 0..measure {
+            if realtime && i>0 {
+                let due=begin+init+s.timeline.rate.ns(i)?
+                let clock=std.perf.now_ns()
+                if clock<due {std.sys.Clock.sleep(std.time.nanos(due-clock))}
+                previous=std.perf.now_ns()
+            }
+            s.frame=frame+i
+            meter_frame(mut m,mut s,mut sh,mut ahead,requests,responses,true)?
+            let now=std.perf.now_ns()
+            if i==0 { init=now-begin } else { times.push(now-previous) }
+            if realtime && i>0 && now>begin+init+s.timeline.rate.ns(i+1)? {late+=1}
+            previous=now
+        }
+        let stats=sequence_report(m.textures==measure,measure,m.canvas.w,m.canvas.h,begin,init,previous,move times,s.spans,s.timeline.rate,frame,ahead)
+        print_line("{\"textures\":${m.textures},\"realtime\":$realtime,\"late_frames\":$late,\"render\":${std.json.encode(stats)}}")?
+        ahead.limit=0
+        s.jump=false
+    }
+    let job:Option<std.sys.IoChild> = .None
+    let saving=""
+    let log_file=""
+    let last_poll:u64=0
+    defer finish_job(move job)
+    let temp=std.r#test.TempDir.new()?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let tracking:Option<std.sys.IoChild> = .None
+    defer stop_cover(move tracking)
+    let show_mix=headless && section==1 && duck_on(s.timeline)
+    let audio=Listen { warm:!headless || show_mix }
+    defer finish_listen(move audio)
+    let a=Loader { data:std.bytes.Bytes.with_capacity(THUMB_W*THUMB_H*4) }
+    let b=Loader { data:std.bytes.Bytes.with_capacity(THUMB_W*THUMB_H*4) }
+    defer stop_loader(move a)
+    defer stop_loader(move b)
+    let origin=std.perf.now_ns()
+    let first=frame
+    let dirty=measure==0
+    while true {
+        if s.analysis.is_some() && s.pending.is_none() && s.tweak.is_none() && s.grip.is_none() && s.ghost.is_none() && s.preview.is_none() {
+            if poll_job(mut tracking) is .Some(ok) {
+                if s.analysis.take() is .Some(task) {
+                    if ok {
+                        accept_analysis(mut s,task) catch {
+                            Issue.Revision => { s.notice="Timeline changed · retry analysis" }
+                            std.sys.IoError {path,..} => { std.sys.Stdio.eprintln("Analysis write failed at $path");s.notice="Could not save analysis" }
+                            std.json.Bad { .. } => { s.notice="Invalid analysis result" }
+                            e => { std.sys.Stdio.eprintln("Analysis edit failed ($e)");s.notice="Could not save analysis" }
+                        }
+                        sync_slot(mut m.left,s.timeline)
+                        sync_slot(mut m.right,s.timeline)
+                    } else if task.seam { s.notice="No match · check trim, view and motion" }
+                    else { s.notice="Check box, clip and model";s.model="" }
+                    std.sys.Fs.remove(task.output) ?? ()
+                    w.invalidate()
+                }
+            }
+        }
+        if s.exporting.is_some() {
+            if poll_job(mut job) is .Some(ok) {
+                s.notice=if ok { "Saved  $saving" } else if s.stopping { "Export canceled" } else { "Export failed · check media and space" }
+                s.exporting=.None
+                s.stopping=false
+                w.invalidate()
+            } else if std.perf.now_ns()-last_poll>=120000000 {
+                last_poll=std.perf.now_ns()
+                if progress_at(log_file) is .Some(update) && update.percent>s.progress {
+                    s.progress=update.percent
+                    w.invalidate()
+                }
+            }
+        }
+        if s.zoom_deadline!=0 && std.perf.now_ns()>=s.zoom_deadline && s.pending.is_none() {
+            s.zoom_deadline=0
+            s.pending=.Some(.Key)
+        }
+        if s.pending.take() is .Some(c) {
+            if c is .StopExport {
+                if s.exporting.is_some() && !s.stopping {
+                    write_new("$log_file.cancel","cancel") catch {
+                        std.sys.IoError {path,..} => { std.sys.Stdio.eprintln("Cancel $path");s.notice="Could not cancel";w.invalidate();continue }
+                        e => { std.sys.Stdio.eprintln("Cancel $e");s.notice="Could not cancel";w.invalidate();continue }
+                    }
+                    s.stopping=true
+                }
+                w.invalidate()
+                continue
+            }
+            if c is .MatchSeam {
+                if audio.player is .Some(p) { Av.pause(p) }
+                s.playing=false
+                s.jump=true
+                let files=select_files(true,s.folder.root,false,false,false,.Reference) catch {
+                    e => { std.sys.Stdio.eprintln("Choose movie ($e)");s.notice="Choose a reference movie";w.invalidate();continue }
+                }
+                if !files.is_empty() {
+                    let child=start_match(mut s,temp.path(),files[0]) catch {
+                        std.sys.IoError {..} => { s.notice="Could not start seam match";w.invalidate();continue }
+                        Issue.Reference => { s.notice="Use a normal speed shot";w.invalidate();continue }
+                        e => { std.sys.Stdio.eprintln("Seam request ($e)");s.notice="Select an isolated shot";w.invalidate();continue }
+                    }
+                    stop_cover(std.mem.replace(mut tracking,.Some(move child)))
+                }
+                w.invalidate()
+                continue
+            }
+            if c is .Asset || c is .Title {
+                if audio.player is .Some(p) { Av.pause(p) }
+                s.playing=false
+                s.jump=true
+                let changed=edit_file(mut s,c) catch {
+                    Issue.Revision => { s.notice="Project changed · reopen it";false }
+                    Issue.Alignment => { s.notice="Choose a match for this camera";false }
+                    std.sys.IoError {path,..} => { std.sys.Stdio.eprintln("Unavailable at $path");s.notice="Check file and permissions";false }
+                    std.json.Bad {..} => { s.notice="Invalid project data";false }
+                    e => {
+                        std.sys.Stdio.eprintln("Edit file $e")
+                        s.notice=if c is .Title { "Check caption length and timing" }
+                            else if c is .Asset {kind:.Recording} { "Choose matching OSV and frame rate" }
+                            else if c is .Asset {kind:.Captions} { "Check SRT times and overlap" }
+                            else { "Choose a playable audio file" }
+                        false
+                    }
+                }
+                if changed {
+                    if c is .Asset {kind:.Recording} || c is .Asset {kind:.Seam} { close_monitor(std.mem.replace(mut m,monitor(s.timeline)?)) }
+                    if c is .Asset {kind:.Recording} || c is .Asset {kind:.Music} { s.remix=true }
+                    release_title(m.canvas.title.take())
+                }
+                w.invalidate()
+                continue
+            }
+            if c is .MarkTilt {
+                mark_tilt(mut s) catch {
+                    Issue.Revision => { s.notice="Timeline changed. Reopen project" }
+                    std.sys.IoError {..} => { s.notice="Check source and project access" }
+                    std.json.Bad {..} => { s.notice="Invalid project file" }
+                    e => { std.sys.Stdio.eprintln("Tilt review ($e)");s.notice="Check source and project access" }
+                }
+                w.invalidate()
+                continue
+            }
+            if c is .FileView {save,motion} {
+                if !save && audio.player is .Some(p) { Av.pause(p) }
+                let changed=studio_view(mut s,save,motion) catch {
+                    Issue.Revision => { s.notice="Timeline changed. Reopen project";false }
+                    std.sys.IoError {..} => { s.notice=if save {"Check folder or existing view"} else {"Could not read view"};false }
+                    std.json.Bad {..} => { s.notice="Invalid view or project file";false }
+                    e => { std.sys.Stdio.eprintln("Gyro view: $e");s.notice=if motion {"Choose a view with camera motion"} else {"Check gyro view"};false }
+                }
+                if changed { sync_slot(mut m.left,s.timeline);sync_slot(mut m.right,s.timeline) }
+                if !save { s.jump=true }
+                w.invalidate()
+                continue
+            }
+            if c is .FileLook {save} {
+                if !save && audio.player is .Some(p) { Av.pause(p) }
+                let changed=file_look(mut s,save) catch {
+                    Issue.Revision => { s.notice="Timeline changed. Reopen project";false }
+                    std.sys.IoError {..} => { s.notice=if save {"Check folder or existing look"} else {"Could not read look"};false }
+                    std.json.Bad {..} => { s.notice="Invalid preset or project file";false }
+                    e => { std.sys.Stdio.eprintln("Color preset: $e");s.notice="Check color preset or LUT";false }
+                }
+                if changed { close_monitor(std.mem.replace(mut m,monitor(s.timeline)?)) }
+                if !save { s.jump=true }
+                w.invalidate()
+                continue
+            }
+            if c is .StartTrack || c is .StartRange {
+                if can_pick(s) && s.analysis.is_none() {
+                    if c is .StartRange && s.range_start.is_some() && !can_end_range(s) {
+                        s.notice="Choose a later frame in the same shot"
+                        w.invalidate()
+                        continue
+                    }
+                    let view:Option<Camera> = if c is .StartRange && s.range_start.is_some() { s.preview } else { .None }
+                    s.inspection=Inspection {}
+                    s.playing=false
+                    s.jump=true
+                    if audio.player is .Some(p) { Av.pause(p) }
+                    reset_gesture(mut s)
+                    s.preview=view
+                    s.picking_range=c is .StartRange
+                    if s.model.is_empty() {
+                        s.model=select_model(s.folder.root) catch {
+                            std.sys.IoError {path,..} => { std.sys.Stdio.eprintln("No model at $path");"" }
+                            e => { std.sys.Stdio.eprintln("Could not open model ($e)");"" }
+                        }
+                    }
+                    s.selecting=!s.model.is_empty()
+                    s.notice=if s.selecting { "Drag around the subject" } else { "Choose a tracking model" }
+                } else { s.notice="Choose a frame outside a transition" }
+                w.invalidate()
+                continue
+            }
+            if c is .StopTrack {
+                stop_cover(tracking.take())
+                s.notice=if s.analysis is .Some(job) && job.seam { "Match canceled" } else { "Tracking canceled" }
+                s.analysis=.None
+                w.invalidate()
+                continue
+            }
+            if c is .Region {
+                if s.picking_range && s.range_start.is_none() {
+                    pin_range_start(mut s)
+                    w.invalidate()
+                    continue
+                }
+                let child=start_tracking(mut s,temp.path()) catch {
+                    std.sys.IoError {path,..} => { std.sys.Stdio.eprintln("Tracking input failed at $path");s.notice="Check model and clip";w.invalidate();continue }
+                    e => { std.sys.Stdio.eprintln("Tracking request failed ($e)");s.notice="Choose a subject again";w.invalidate();continue }
+                }
+                stop_cover(std.mem.replace(mut tracking,.Some(move child)))
+                w.invalidate()
+                continue
+            }
+            if c is .OpenFolder || c is .RecentFolder || c is .Link || c is .Rescan {
+                if audio.player is .Some(p) { Av.pause(p) }
+                let changed=browse(mut s,c) catch {
+                    std.sys.IoError {path,..} => { std.sys.Stdio.eprintln("Media unavailable at $path");s.notice="Media unavailable";false }
+                    std.json.Bad { .. } => { s.notice="Invalid project file";false }
+                    e => { std.sys.Stdio.eprintln("Folder: $e");s.notice="Check folder or file type";false }
+                }
+                if changed { s.remix=true;close_monitor(std.mem.replace(mut m,monitor(s.timeline)?)) }
+                s.page=0
+                s.reset_covers=true
+                s.jump=true
+                w.invalidate()
+                continue
+            }
+            let root=s.folder.root.clone()
+            if c is .Export {
+                if job.is_none() {
+                    let rev=s.timeline.revision
+                    saving=export_name(root,rev) catch {
+                        std.sys.IoError {path,..} => { std.sys.Stdio.eprintln("Export folder $path");s.notice="Check output folder";w.invalidate();continue }
+                        e => { std.sys.Stdio.eprintln("Export $e");s.notice="No free output name";w.invalidate();continue }
+                    }
+                    log_file="${temp.path()}/export-${std.perf.now_ns()}.jsonl"
+                    let child=start_job(s.timeline,"$root/$saving",log_file) catch {
+                        Issue.Output => { s.notice="Output already exists or invalid";w.invalidate();continue }
+                        std.sys.IoError { path,.. } => { std.sys.Stdio.eprintln("Export failed at $path");s.notice="Could not start export";w.invalidate();continue }
+                        e => { std.sys.Stdio.eprintln("Export: $e");s.notice="Could not start export";w.invalidate();continue }
+                    }
+                    s.exporting=.Some(rev)
+                    s.progress=0
+                    s.stopping=false
+                    finish_job(std.mem.replace(mut job,.Some(move child)))
+                }
+                w.invalidate()
+                continue
+            }
+            let color=c is .CommitColor || c is .Profile || c is .Transfer || c is .Neutral
+            let sound=c is .Gain || c is .Music || c is .Duck || c is .MixOutput
+            let only_sound=sound && !s.jump && !s.repaint && s.preview.is_none() && s.tweak.is_none()
+            let prior=s.timeline.revision
+            let reuse=c is .Key || c is .Mark || c is .Level || c is .Follow || color || c is .CommitLens || c is .Lens ||
+                c is .Cue || sound || c is .Resolution || c is .Blur ||
+                c is .Slide || c is .DeleteKey || c is .Fx || c is .RememberSeam || c is .ClearTrims || c is .ClearHeading
+            studio_action(mut s,root,c) catch {
+                Issue.Revision => {
+                    reuse=false
+                    s.remix=true
+                    refresh(mut s,open_sequence("$root/.bosmo/timeline.json")?)?
+                    s.notice="History unavailable or updated"
+                }
+                std.sys.IoError { path,.. } => { std.sys.Stdio.eprintln("Edit failed at $path");reset_gesture(mut s);s.notice="Could not save changes" }
+                std.json.Bad { .. } => { reset_gesture(mut s);s.notice="Invalid edit document" }
+                Issue.Timing => { reset_gesture(mut s);s.notice="Check duration and overlap" }
+                e => { std.sys.Stdio.eprintln("Edit: $e");reset_gesture(mut s);s.notice="Edit could not be applied" }
+            }
+            if reuse {
+                if c is .Slide {part,..} {
+                    if part.kind is .Title { release_title(m.canvas.title.take()) }
+                    if part.kind is .Sound { s.remix=true }
+                }
+                if c is .Cue { release_title(m.canvas.title.take()) }
+                if sound && prior!=s.timeline.revision {
+                    s.remix=true
+                    s.live_mix=c is .Duck || (c is .Gain {value} && value>0.0) ||
+                        (c is .Music {action:.Volume,value} && value>0.0) ||
+                        c is .Music {action:.FadeIn,..} || c is .Music {action:.FadeOut,..}
+                }
+                if !sound {
+                    sync_slot(mut m.left,s.timeline)
+                    sync_slot(mut m.right,s.timeline)
+                }
+                if s.playing && !(c is .Slide) { s.jump=false }
+            } else {
+                if !(c is .Flow || c is .Ratio || c is .ClearLut) { s.remix=true }
+                close_monitor(std.mem.replace(mut m,monitor(s.timeline)?))
+            }
+            if only_sound && reuse {
+                s.jump=false
+                s.repaint=false
+                w.invalidate()
+            } else { dirty=true }
+        }
+        if s.repaint { dirty=true;s.repaint=false }
+        let jump=s.jump
+        if jump { first=s.frame;origin=std.perf.now_ns();s.jump=false;dirty=true }
+        if s.playing {
+            let elapsed=std.perf.now_ns()-origin
+            let pos=first+(elapsed.to_f64()*s.timeline.rate.value()/1000000000.0).to_u64()
+            let f=std.num.min(total(s.spans)-1,pos)
+            if f!=s.frame { s.frame=f;dirty=true }
+            if pos>=total(s.spans) { s.playing=false;dirty=true }
+        }
+        if dirty {
+            m.copy=copy
+            m.canvas.camera=s.preview
+            m.canvas.tweak=s.tweak
+            if !s.spans.is_empty() {
+                s.offline=false
+                if headless { meter_frame(mut m,mut s,mut sh,mut ahead,requests,responses,false)? }
+                else {
+                    meter_frame(mut m,mut s,mut sh,mut ahead,requests,responses,s.playing) catch {
+                        std.sys.IoError {path,..} => { std.sys.Stdio.eprintln("Unavailable at $path");s.offline=true }
+                        e => { std.sys.Stdio.eprintln("Monitor $e");s.offline=true }
+                    }
+                    if s.offline {
+                        s.meter=.None
+                        s.playing=false
+                        reset_gesture(mut s)
+                        s.repaint=false
+                        close_monitor(std.mem.replace(mut m,monitor(s.timeline)?))
+                    }
+                }
+            }
+            w.invalidate()
+            dirty=false
+        }
+        let mixing=s.mixing
+        let seconds=first.to_f64()/s.timeline.rate.value()+(std.perf.now_ns()-origin).to_f64()/1000000000.0
+        listen(mut audio,mut s,temp.path(),seconds,jump)
+        if show_mix && s.mixing {
+            if std.perf.now_ns()-origin>120000000000 { fail .Codec }
+            std.sys.Clock.sleep(std.time.nanos(10000000))
+            continue
+        }
+        if mixing!=s.mixing { w.invalidate() }
+        if s.reset_covers {
+            s.covers=0
+            s.next_cover=s.page*PAGE
+            stop_cover(a.child.take())
+            stop_cover(b.child.take())
+            s.reset_covers=false
+        }
+        let loading=false
+        if s.pane==1 && !s.playing {
+            let before=s.covers
+            let wait:u64=if headless { 8000000 } else { 0 }
+            let pending_a=cover_step(mut a,mut s,mut sh,wait)
+            let pending_b=cover_step(mut b,mut s,mut sh,wait)
+            loading=pending_a || pending_b
+            if s.covers!=before { w.invalidate() }
+            if headless && loading { continue }
+        }
+        let kind=w.step_host_with(s,mut sh,studio_draw)
+        if !(kind is ui.engine.FrameKind.Idle) { let _=sh.present(mut w,kind,w.wants_frame()) }
+        if headless { break }
+        let open={
+            let into: [ui.engine.HostEvent]=std.buf.slice_mut<ui.engine.HostEvent>(mut ev,0,64)
+            sh.poll_inputs_with(if s.playing { 4 } else if loading { 10 } else { 60 },mut into,mut w,mut s,text,studio_draw,studio_on)
+        }
+        if !open { break }
+    }
+}

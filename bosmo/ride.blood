@@ -1,0 +1,83 @@
+namespace bosmo
+
+// Increment about world gravity. q and -q describe the same attitude.
+// The forward vector may be vertical, but the relative rotation between
+// adjacent IMU measurements still has a well-defined horizontal twist.
+priv fn yaw_step(a:math.Quat,b:math.Quat) -> f32 {
+    let d=b.mul(a.conjugate())
+    if square(d.z)+square(d.w)<0.000001 { return 0.0 }
+    if d.w<0.0 || (d.w==0.0 && d.z<0.0) { return -2.0*std.f32.atan2(-d.z,-d.w) }
+    -2.0*std.f32.atan2(d.z,d.w)
+}
+
+priv fn shortest_turn(x:f32) -> f32 {
+    x-2.0*std.f32.PI*std.f32.floor((x+std.f32.PI)/(2.0*std.f32.PI))
+}
+
+// Interpolate only the disagreement between gyro transport and projected
+// forward. The gyro still describes a deliberate pan during a steep dip.
+// A one-sided interval at the beginning or end uses the available anchor.
+priv fn bridge_poles(raw:[f32],spin:[f32],vertical:[f32]) -> Vec<f32> {
+    let out=Vec.with_capacity<f32>(raw.len())
+    let offset:f32=0.0
+    let i:u64=0
+    while i<raw.len() {
+        if !tilted(vertical[i]) {
+            out.push(raw[i]+offset)
+            i+=1
+            continue
+        }
+        let start=i
+        let steep=false
+        while i<raw.len() && tilted(vertical[i]) {
+            if steep_tilt(vertical[i]) { steep=true }
+            i+=1
+        }
+        if !steep {
+            for j in start..i { out.push(raw[j]+offset) }
+            continue
+        }
+        let left=if start==0 { 0 } else { start-1 }
+        let base=if start==0 && i<raw.len() { raw[i]-spin[i] } else { raw[left]+offset-spin[left] }
+        let error=if start>0 && i<raw.len() { shortest_turn(raw[i]-spin[i]-base) } else { 0.0 }
+        for j in start..i {
+            let t=(j-left).to_f32()/(i-left).to_f32()
+            out.push(base+spin[j]+error*ease(t))
+        }
+        // Avoid turning back a full revolution at the end of a crossing.
+        if i<raw.len() { offset=base+spin[i]+error-raw[i] }
+    }
+    out
+}
+
+priv fn ride_path(poses:[math.Quat],raw:[f32],vertical:[f32],up:[math.Vec3],fps:f32) -> Vec<f32> {
+    let spin=Vec.with_capacity<f32>(poses.len())
+    spin.push(0.0)
+    for i in 1..poses.len() { spin.push(spin[i-1]+yaw_step(poses[i-1],poses[i])) }
+    let path=bridge_poles(raw,spin,vertical)
+    let held=steady(path,fps)
+    if !turns(held) { return held }
+    let weights=Vec.with_capacity<f32>(path.len())
+    let measured=Vec.with_capacity<f32>(path.len())
+    let r=std.num.max(1,std.f32.round(1.1*fps).to_u64())
+    let half=square(8.0*RAD)
+    for i in 0..path.len() {
+        let a=i-std.num.min(r,i)
+        let b=std.num.min(i+r,path.len()-1)
+        let q=up[i]
+        let bend=square(q.x-0.5*(up[a].x+up[b].x))+square(q.y-0.5*(up[a].y+up[b].y))+
+            square(q.z-0.5*(up[a].z+up[b].z))+square(spin[i]-0.5*(spin[a]+spin[b]))
+        let coverage=std.num.min(i-a,b-i).to_f32()/r.to_f32()
+        let support=1.0+0.4*coverage*bend/(half+bend)
+        weights.push(confidence(path,i,fps)*tilt_weight(vertical,i,fps)*support)
+        // The horizontal projection and the twist of a tilted camera
+        // disagree slightly in a bank. Keep the correction below 0.225°.
+        let stable=ease((q.z-0.5)*4.0)
+        let twist=if stable>0.0 { std.f32.atan2(q.x*q.y,1.0+q.z-q.y*q.y) } else { 0.0 }
+        measured.push(path[i]+stable*0.225*RAD*std.f32.tanh(twist/(1.5*RAD)))
+    }
+    let slow=window_filter(measured,weights,lean_support(up,fps),fps,2.45,0.53)
+    let fast=window_filter(path,[],[],fps,0.56,0.0)
+    limit_lag(mut slow,fast)
+    slow
+}

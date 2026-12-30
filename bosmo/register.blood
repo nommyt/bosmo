@@ -1,0 +1,172 @@
+namespace bosmo
+
+// Match on the rendered image before readback. One group shares the two
+// tiles needed by a full ±13-pixel search. Local correlation cancels exposure
+// and offset differences between the reference grade and the editor grade.
+priv fn registration_source() -> str {
+    """
+    #include <metal_stdlib>
+    using namespace metal;
+    kernel void reduce_luma(device const uchar4 *src [[buffer(0)]],device float *gray [[buffer(1)]],
+                            constant float4 &shape [[buffer(2)]],uint2 p [[thread_position_in_grid]]) {
+        uint scale=uint(shape.z);
+        uint start=(p.y*uint(shape.x)*scale+p.x)*scale;
+        float3 sum=0;
+        for(uint y=0;y<scale;y++) for(uint x=0;x<scale;x++)
+            sum+=float3(src[start+y*uint(shape.x)*scale+x].rgb);
+        gray[p.y*uint(shape.x)+p.x]=dot(sum,float3(0.2126f,0.7152f,0.0722f))/float(scale*scale);
+    }
+    inline float parabola(float a,float b,float c) {
+        return clamp(0.5f*(c-a)/max(2.f*b-a-c,1e-6f),-0.5f,0.5f);
+    }
+    kernel void match_tiles(device const uchar *reference [[buffer(0)]],device const float *render [[buffer(1)]],
+                            device float4 *matches [[buffer(2)]],constant float4 &shape [[buffer(3)]],
+                            device const float *tiles [[buffer(4)]],
+                            uint lane [[thread_index_in_threadgroup]],uint3 tile [[threadgroup_position_in_grid]],
+                            uint sub [[simdgroup_index_in_threadgroup]],uint groups [[simdgroups_per_threadgroup]],
+                            uint local [[thread_index_in_simdgroup]]) {
+        uint w=uint(shape.x),cols=uint(shape.w);
+        uint pos=uint(tiles[tile.x]);
+        uint base=(20+12*(pos/cols))*w+20+12*(pos%cols);
+        threadgroup float patch[144];
+        threadgroup float window[38*38];
+        threadgroup float quality[729];
+        threadgroup uint winner[256];
+        threadgroup float runner[256];
+        threadgroup uint id;
+        if(lane<144) patch[lane]=float(reference[base-6*w-6+(lane/12)*w+lane%12]);
+        for(uint j=lane;j<1444;j+=256) window[j]=render[base-19*w-19+(j/38)*w+j%38];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float best=-2.f;
+        uint which=lane;
+        for(uint i=lane;i<729;i+=256) {
+            float score=-2.f;
+            uint anchor=(i/27)*38+i%27;
+            float2 s=0,s2=0;
+            float ab=0;
+            for(uint y=0;y<12;y++) for(uint x=0;x<12;x++) {
+                float2 z=float2(patch[12*y+x],window[anchor+38*y+x])-128.f;
+                s+=z;s2+=z*z;ab+=z.x*z.y;
+            }
+            float2 var=max(s2-s*s*(1.f/144.f),0.f);
+            if(min(var.x,var.y)>144.f*9.f)
+                score=(ab-s.x*s.y*(1.f/144.f))*rsqrt(var.x*var.y);
+            quality[i]=score;
+            if(score>best) {best=score;which=i;}
+        }
+        // Preserve the first linear index on ties. Only subgroup
+        // winners need comparing after all 729 scores are available.
+        float top=simd_max(best);
+        uint index=simd_min(best==top ? which : 729u);
+        if(local==0) winner[sub]=index;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if(lane==0) {
+            uint first=winner[0];
+            for(uint g=1;g<groups;g++) {
+                uint k=winner[g];
+                if(quality[k]>quality[first] || (quality[k]==quality[first] && k<first)) first=k;
+            }
+            id=first;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        int2 at=int2(id%27,id/27);
+        if(quality[id]<0.8f || any(at==0) || any(at==26)) {
+            if(lane==0) matches[tile.x]=0;
+            return;
+        }
+        float next=-1.f;
+        for(uint k=lane;k<729;k+=256)
+            if(any(abs(int2(k%27,k/27)-at)>2)) next=max(next,quality[k]);
+        float second=simd_max(next);
+        if(local==0) runner[sub]=second;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if(lane!=0) return;
+        for(uint g=0;g<groups;g++) next=max(next,runner[g]);
+        float peak=quality[id];
+        float dx=parabola(quality[id-1],peak,quality[id+1]);
+        float dy=parabola(quality[id-27],peak,quality[id+27]);
+        matches[tile.x]=float4(float2(at-13)+float2(dx,dy),peak,peak-next);
+    }
+    """
+}
+
+priv struct Registration {
+    selected:Handle
+    queue:Handle
+    reduce:Handle
+    match_pipe:Handle
+    rgba:Handle
+    gray:Handle
+    reference:Handle
+    results:Handle
+    w:u64
+    h:u64
+    scale:u64
+    cols:u64
+    count:u64
+}
+
+priv fn registration(device:Handle,width:u64,height:u64,shared:bool=false) -> Registration needs { Metal } fails { Issue } {
+    let scale:u64=if width==3072 { 3 } else { 2 }
+    let w=width/scale
+    let h=height/scale
+    if w<48 || h<48 || w*scale!=width || h*scale!=height { fail .Surface }
+    let cols=(w-40)/12+1
+    let count=cols*((h-40)/12+1)
+    let src=registration_source()
+    let text=provide { std.mem.Arena } {
+        let value=std.ffi.CStr.from_str(src) catch { _ => fail .Codec }
+        Metal.text(Metal.string(),value)
+    }
+    let .Some(lib)=Metal.compile(device,text,.None,.None) else { fail .Codec }
+    defer Metal.release(lib)
+    let reduce=build_kernel(lib,device,c"reduce_luma")?
+    errdefer Metal.release(reduce)
+    let match_pipe=build_kernel(lib,device,c"match_tiles")?
+    errdefer Metal.release(match_pipe)
+    let .Some(queue)=Metal.queue(device) else { fail .Codec }
+    errdefer Metal.release(queue)
+    let .Some(rgba)=Metal.buffer(device,width*height*4,if shared { 0 } else { 32 }) else { fail .Surface }
+    errdefer Metal.release(rgba)
+    let .Some(gray)=Metal.buffer(device,w*h*4,32) else { fail .Surface }
+    errdefer Metal.release(gray)
+    let .Some(reference)=Metal.buffer(device,w*h,0) else { fail .Surface }
+    errdefer Metal.release(reference)
+    let .Some(selected)=Metal.buffer(device,count*4,0) else {fail .Surface}
+    errdefer Metal.release(selected)
+    let .Some(results)=Metal.buffer(device,count*16,0) else { fail .Surface }
+    Registration {selected,queue,reduce,match_pipe,rgba,gray,reference,results,w,h,scale,cols,count}
+}
+
+priv fn release_registration(r:Registration) needs { Metal } {
+    for h in [r.queue,r.reduce,r.match_pipe,r.rgba,r.gray,r.reference,r.selected,r.results] { Metal.release(h) }
+}
+
+priv fn register_frame(r:Registration,frame:[u8],tiles:[f32],mut features:[f32]) needs { Metal } fails { Issue } {
+    if frame.len()<r.w*r.h || features.len()!=r.count*4 || tiles.len()>r.count { fail .Frame }
+    if tiles.is_empty() { return }
+    let _=Metal.upload_tiles(Metal.data(r.selected),tiles,tiles.len()*4)
+    let _=Metal.upload(Metal.data(r.reference),frame,r.w*r.h)
+    let .Some(cmd)=Metal.command(r.queue) else { fail .Codec }
+    let shape=[r.w.to_f32(),r.h.to_f32(),r.scale.to_f32(),r.cols.to_f32()]
+    let .Some(a)=Metal.compute(cmd) else { fail .Codec }
+    Metal.bind(a,r.reduce)
+    Metal.attach(a,r.rgba,0,0)
+    Metal.attach(a,r.gray,0,1)
+    Metal.constants(a,shape,16,2)
+    Metal.dispatch(a,Size {x:r.w,y:r.h},Size {x:16,y:8})
+    Metal.end(a)
+    let .Some(b)=Metal.compute(cmd) else { fail .Codec }
+    Metal.bind(b,r.match_pipe)
+    Metal.attach(b,r.reference,0,0)
+    Metal.attach(b,r.gray,0,1)
+    Metal.attach(b,r.results,0,2)
+    Metal.constants(b,shape,16,3)
+    Metal.attach(b,r.selected,0,4)
+    Metal.dispatch(b,Size {x:tiles.len()*256,y:1},Size {x:256,y:1})
+    Metal.end(b)
+    Metal.commit(cmd)
+    Metal.wait(cmd)
+    if Metal.status(cmd)!=4 { fail .Codec }
+    let _=Metal.read_features(mut features,Metal.data(r.results),tiles.len()*16)
+}

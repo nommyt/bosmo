@@ -1,0 +1,67 @@
+name: Build Bosmo for macOS
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: bosmo-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  macos:
+    if: github.ref == 'refs/heads/main'
+    runs-on: macos-26
+    timeout-minutes: 25
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned Blood compiler
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          cd "$RUNNER_TEMP"
+          curl --proto '=https' -fSL --retry 3 https://github.com/anomalyco/blood/releases/download/v0.0.24/blood-0.0.24-macos-arm64.tar.gz -o blood.tar.gz
+          echo "092cfc0b1a1b47b59e237d0ccf419a0c39ccc57e2f88b348fea947490574fac7  blood.tar.gz" | shasum -a 256 -c -
+          mkdir toolchain
+          tar -xzf blood.tar.gz -C toolchain
+          echo "$RUNNER_TEMP/toolchain" >> "$GITHUB_PATH"
+          echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
+          if ! command -v magick >/dev/null; then HOMEBREW_NO_AUTO_UPDATE=1 brew install imagemagick; fi
+      - name: Check Blood and run the tests that do not need physical Metal hardware
+        run: |
+          blood version
+          blood check --all-errors
+          blood lint
+          blood test --engine native --skip-tag metal
+          git diff --exit-code -- package.lock
+      - name: Package and verify
+        run: |
+          packaging/bosmo-macos.sh
+          codesign --verify --deep --strict target/Bosmo.app
+          test "$(plutil -extract BosmoCommit raw target/Bosmo.app/Contents/Info.plist)" = "$GITHUB_SHA"
+          target/Bosmo.app/Contents/MacOS/bosmo --version
+          ditto -c -k --keepParent target/Bosmo.app Bosmo-macOS-arm64.zip
+          shasum -a 256 Bosmo-macOS-arm64.zip > SHA256SUMS
+      - name: Attest the Apple silicon build
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: Bosmo-macOS-arm64.zip
+          create-storage-record: false
+      - name: Publish a unique release for this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" != "$GITHUB_SHA" ]; then exit 0; fi
+          tag="mac-${GITHUB_SHA}"
+          if gh release view "$tag" >/dev/null 2>&1; then exit 0; fi
+          version=$(plutil -extract CFBundleShortVersionString raw target/Bosmo.app/Contents/Info.plist)
+          gh release create "$tag" Bosmo-macOS-arm64.zip SHA256SUMS --target "$GITHUB_SHA" --latest \
+            --title "Bosmo $version · build $GITHUB_RUN_NUMBER" \
+            --notes "Apple silicon test build for $GITHUB_SHA. Requires FFmpeg and FFprobe. Ad hoc signed, without Apple notarization. Tracking weights and footage are separate. See the README for installation and updates."

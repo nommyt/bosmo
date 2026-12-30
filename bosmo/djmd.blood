@@ -1,0 +1,110 @@
+/// DJI protobuf field mapping and conventions from Rosmo and osvcut.
+/// See THIRD_PARTY.md. All payload views borrow the same recording buffer.
+namespace bosmo
+
+@derive(Copy)
+pub struct Lens {
+    pub focal: math.Vec2
+    pub center: math.Vec2
+    pub rotation: math.Quat
+    pub k1: f32
+    pub k2: f32
+    pub k3: f32
+    pub k4: f32
+    pub k5: f32
+}
+
+pub struct Rig {
+    pub left: Lens
+    pub right: Lens
+    pub poses: Vec<math.Quat>
+    pub measured: u64
+}
+
+priv fn field(data: [u8], id: u32) -> [u8] fails { proto.Error } {
+    let reader = proto.Reader.new(data, proto.Options {})?
+    while reader.next(data)? is .Some(item) {
+        if item.number() == id { return reader.bytes_view(data, item)? }
+    }
+    data[0..0]
+}
+
+priv fn quaternion(data: [u8]) -> Option<math.Quat> fails { proto.Error } {
+    let reader = proto.Reader.new(data, proto.Options {})?
+    let q = math.Quat.ZERO
+    while reader.next(data)? is .Some(item) {
+        match item.number() {
+            1 => q.w = reader.float(data, item)?
+            2 => q.x = reader.float(data, item)?
+            3 => q.y = reader.float(data, item)?
+            4 => q.z = reader.float(data, item)?
+            _ => {}
+        }
+    }
+    let n = q.length_sq()
+    if n >= 0.9 && n < 1.1 { return .Some(q.normalize_or_identity()) }
+    .None
+}
+
+priv fn optics(data: [u8]) -> Lens fails { Issue, proto.Error } {
+    let reader = proto.Reader.new(data, proto.Options {})?
+    let v = Vec.filled<f32>(16, 0.0)
+    v[10] = 3840.0
+    v[11] = 3840.0
+    let rotation: Option<math.Quat> = .None
+    let seen: u32 = 0
+    while reader.next(data)? is .Some(item) {
+        let tag = item.number()
+        if tag == 28 {
+            rotation = quaternion(reader.bytes_view(data, item)?)?
+        } else if tag <= 8 || tag == 10 || tag == 11 || tag == 15 {
+            let value = reader.float(data, item)?
+            if !std.f32.is_finite(value) { fail .Lens }
+            v[tag.to_u64()] = value
+            seen |= 1 << tag
+        }
+    }
+    let .Some(q) = rotation else { fail .Lens }
+    if (seen & 510) != 510 || v[10] < 1.0 || v[11] < 1.0 || v[1] <= 0.0 || v[2] <= 0.0 { fail .Lens }
+    Lens {
+        focal: math.Vec2 { x: v[1] / v[10], y: v[2] / v[11] }
+        center: math.Vec2 { x: v[3] / v[10], y: v[4] / v[11] }
+        rotation: q
+        k1: v[5], k2: v[6], k3: v[7], k4: v[8], k5: v[15]
+    }
+}
+
+pub fn rig(data: [u8], frames: u64) -> Rig fails { Issue, proto.Error } {
+    let reader = proto.Reader.new(data, proto.Options { max_message_bytes: 128_000_000, max_fields: 8_000_000 })?
+    let poses = Vec.with_capacity<math.Quat>(std.num.min(100000, frames))
+    let pair: Option<(Lens, Lens)> = .None
+    let prev = math.Quat.IDENTITY
+    let measured: u64 = 0
+    while reader.next(data)? is .Some(item) {
+        if item.number() == 2 && pair.is_none() {
+            let cal = field(reader.bytes_view(data, item)?, 6)?
+            if !cal.is_empty() {
+                pair = .Some((optics(field(cal, 1)?)?, optics(field(cal, 2)?)?))
+            }
+        } else if item.number() == 3 {
+            if poses.len() >= frames { fail .Motion }
+            let camera = field(reader.bytes_view(data, item)?, 2)?
+            if quaternion(field(camera, 9)?)? is .Some(q) {
+                // Conjugate from DJI IMU coordinates into the lens frame.
+                prev = math.Quat.from_xyzw(q.y, q.x, -q.z, q.w)
+                measured += 1
+            }
+            poses.push(prev)
+        }
+    }
+    let .Some((left, right)) = pair else { fail .Lens }
+    if poses.is_empty() || poses.len() != frames { fail .Motion }
+    Rig { left, right, poses, measured }
+}
+
+test "a truncated frame or missing calibration is an error" {
+    let a: Option<Rig> = try rig([26, 3, 18], 1)
+    let b: Option<Rig> = try rig([26, 0], 1)
+    assert a.is_none() && b.is_none()
+    assert quaternion([])?.is_none()
+}

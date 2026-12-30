@@ -1,0 +1,220 @@
+/// Source-time subject sections. Keep raw observations separate from the
+/// active handles so that a trim, a split or a new smooth value is reversible.
+namespace bosmo
+
+/// Store contiguous fixed-size records while keeping Rosmo's wire format.
+@derive(Copy)
+pub struct Observation { pub data: [f32;4] }
+
+impl std.Json for Observation {
+    fn to_json(x: Self,mut out: [u8],mut at: u64) {
+        std.json.put(mut out,mut at,"[")
+        for i in 0..4 {
+            if i>0 { std.json.put(mut out,mut at,",") }
+            std.json.put_f32(mut out,mut at,x.data[i])
+        }
+        std.json.put(mut out,mut at,"]")
+    }
+    fn from_json(bytes: [u8],mut at: u64) -> Observation fails { std.json.Bad } {
+        std.Json.from_json_at(bytes,mut at,0)?
+    }
+    fn from_json_at(bytes: [u8],mut at: u64,depth: u64) -> Observation fails { std.json.Bad } {
+        let row=Observation { data:[0.0,0.0,0.0,0.0] }
+        for i in 0..5 {
+            at=std.json.skip_ws(bytes,at)
+            let token:u8=if i==0 { '[' } else if i==4 { ']' } else { ',' }
+            if at>=bytes.len() || bytes[at]!=token {
+                fail std.json.Bad { at,field:.None,expected:"four sample values",found:std.json.Token.Missing }
+            }
+            at+=1
+            if i<4 { row.data[i]=std.Json.from_json_at(bytes,mut at,depth+1)? }
+        }
+        row
+    }
+    fn absent() -> Observation fails { std.json.Bad } {
+        fail std.json.Bad { at:0,field:.None,expected:"observation",found:std.json.Token.Missing }
+    }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Subject {
+    pub first: u64
+    pub start: u64
+    pub end: u64
+    pub smooth: f32 = 80.0
+    @std.Json(omit_empty: true)
+    pub fit: str = ""
+    pub mode: str = "both"
+    pub handoff: str = "smooth"
+    pub ease_seconds: f32 = 0.32
+    pub offset: Vec<f32> = [0.0,0.0]
+    pub fps: f32
+    pub bearing: Vec<f32>
+    pub extent: Vec<f32>
+    // longitude, latitude, relative size, confidence (zero means estimated)
+    pub samples: Vec<Observation>
+}
+
+priv fn validate_subjects(items: [Subject],frames: u64) fails { Issue } {
+    let last: u64=0
+    for t in items {
+        if t.first>t.start || t.start<last || t.start>=t.end || t.end>frames ||
+           t.samples.len()>frames-t.first || t.end-t.first>t.samples.len() ||
+           t.extent.len()!=2 || t.offset.len()!=2 || t.samples.len()!=t.bearing.len() || !(t.fps>=1.0 && t.fps<=240.0) ||
+           !(t.smooth>=0.0 && t.smooth<=100.0 && t.ease_seconds>=0.0 && t.ease_seconds<=5.0) ||
+           !(t.extent[0]>0.0 && t.extent[1]>0.0 && std.f32.abs(t.offset[0])<=3600.0 &&
+             std.f32.abs(t.offset[1])<=3600.0) ||
+           (t.fit!="" && t.fit!="linear") ||
+           (t.mode!="both" && t.mode!="pan" && t.mode!="tilt") ||
+           (t.handoff!="smooth" && t.handoff!="linear" && t.handoff!="cut" && t.handoff!="manual") {
+            fail .Project
+        }
+        for j in 0..t.samples.len() {
+            let p=t.samples[j].data
+            if !(std.f32.abs(p[0])<=360000.0 && std.f32.abs(p[1])<=90.001 && p[2]>0.0 &&
+                p[3]>=0.0 && p[3]<=1.0 && std.f32.is_finite(t.bearing[j])) { fail .Project }
+        }
+        last=t.end
+    }
+}
+
+priv fn direction(yaw: f32,pitch: f32) -> math.Vec3 {
+    let (s,c)=std.f32.sin_cos(yaw*RAD)
+    let (z,r)=std.f32.sin_cos(pitch*RAD)
+    math.Vec3 { x:s*r,y:c*r,z }
+}
+
+priv fn lon_lat(p: math.Vec3) -> (f32,f32) {
+    (std.f32.atan2(p.x,p.y)/RAD,std.f32.atan2(p.z,std.f32.sqrt(p.x*p.x+p.y*p.y))/RAD)
+}
+
+priv fn bearing(path: Path,i: u64,level: u64) -> f32 {
+    (path.bearing(i,level)-path.raw[0])/RAD
+}
+
+priv fn rebase_subjects(mut e: Edit,c: Clip,level: u64) fails { Issue } {
+    if level>4 { fail .Project }
+    for j in 0..e.subjects.len() {
+        let first=e.subjects[j].first
+        for k in 0..e.subjects[j].samples.len() {
+            let i=first+k
+            if i>=c.video.frames { fail .Frame }
+            let p=e.subjects[j].samples[k].data
+            let q=c.path.pose(c.cam,i,level).conjugate().mul(c.path.pose(c.cam,i,e.level))
+            let (a,b)=lon_lat(q.mul_vec3(direction(p[0],p[1])))
+            e.subjects[j].samples[k]=Observation { data:[a,b,p[2],p[3]] }
+            e.subjects[j].bearing[k]=bearing(c.path,i,level)
+        }
+    }
+    e.level=level
+}
+
+pub fn Edit.subject(e: Edit,f: u64) -> Option<u64> {
+    let lo:u64=0
+    let hi=e.subjects.len()
+    while lo<hi {
+        let j=(lo+hi)/2
+        if f<e.subjects[j].start { hi=j }
+        else if f>=e.subjects[j].end { lo=j+1 }
+        else { return .Some(j) }
+    }
+    .None
+}
+
+// Symmetric confidence-weighted fit on the unit sphere. The local linear
+// correction at a truncated window avoids anticipating entry and lagging exit.
+pub fn Subject.center(t: Subject,f: u64) -> (f32,f32) {
+    let i=f-t.first
+    let sigma=t.smooth*0.003*t.fps
+    if sigma<0.25 { return (t.samples[i].data[0],t.samples[i].data[1]) }
+    let r=std.f32.ceil(3.0*sigma).to_u64()
+    let lo=std.num.max(f-std.num.min(f,r),t.start)-t.first
+    let hi=std.num.min(f+r+1,t.end)-t.first
+    let sx:f32=0.0
+    let sy:f32=0.0
+    let sz:f32=0.0
+    let tx:f32=0.0
+    let ty:f32=0.0
+    let tz:f32=0.0
+    let first:f32=0.0
+    let second:f32=0.0
+    // The range solver fills gaps with a constrained curve. A low
+    // nonzero weight and a linear fit cancel the time shift caused by
+    // uneven confidence around each pin. Keep legacy follows unchanged.
+    let linear=t.fit=="linear"
+    let floor:f32=if linear {0.4} else {0.15}
+    for j in lo..hi {
+        let p=t.samples[j].data
+        let dt=j.to_f32()-i.to_f32()
+        let w=std.f32.exp(-0.5*square(dt/sigma))*std.num.max(floor,p[3])
+        let d=direction(p[0]+t.bearing[j]-t.bearing[i],p[1])
+        sx+=w*d.x
+        sy+=w*d.y
+        sz+=w*d.z
+        tx+=w*d.x*dt
+        ty+=w*d.y*dt
+        tz+=w*d.z*dt
+        first+=w*dt
+        second+=w*dt*dt
+    }
+    let margin=std.num.min(f-t.start,t.end-1-f)
+    if second>0.00001 && (linear || margin<r) {
+        let k=if linear { first/second } else { (1.0-margin.to_f32()/r.to_f32())*first/second }
+        sx-=tx*k
+        sy-=ty*k
+        sz-=tz*k
+    }
+    if sx*sx+sy*sy+sz*sz<0.0000001 { return (t.samples[i].data[0],t.samples[i].data[1]) }
+    lon_lat(math.Vec3 { x:sx,y:sy,z:sz })
+}
+
+pub fn Subject.aim(t: Subject,f: u64,manual: Camera,w: f32) -> Camera {
+    let (a,b)=t.center(f)
+    let v=manual
+    if t.mode!="tilt" { v.yaw=angle(v.yaw+w*angle(a+t.offset[0]-v.yaw)) }
+    if t.mode!="pan" { v.pitch+=w*(std.num.clamp(b+t.offset[1],-90.0,90.0)-v.pitch) }
+    v
+}
+
+pub fn Subject.radius_frames(t: Subject) -> u64 {
+    std.num.min(std.f32.round(t.fps*t.ease_seconds).to_u64(),(t.end-t.start)/3)
+}
+
+priv fn handover(t: Subject,next: Subject,f: u64,outgoing_side: bool,v: Camera,manual: Camera) -> Camera {
+    let r=std.num.min(t.radius_frames(),next.radius_frames())
+    let edge=if outgoing_side { next.start } else { next.end-1 }
+    let linear=if outgoing_side { next.handoff=="linear" } else { t.handoff=="linear" }
+    if r==0 || (if outgoing_side { next.handoff=="cut" } else { t.handoff=="cut" }) { return v }
+    let distance=if outgoing_side { t.end-1-f } else { f-t.start }
+    if distance>=r { return v }
+    let x=0.5-(distance.to_f32()+0.5)/(2.0*r.to_f32())
+    let w=if linear { x } else { x*x*(3.0-2.0*x) }
+    let target=next.aim(edge,manual,1.0)
+    if next.mode!="tilt" { target.yaw+=next.bearing[edge-next.first]-t.bearing[f-t.first] }
+    let out=v
+    out.yaw=angle(v.yaw+w*angle(target.yaw-v.yaw))
+    out.pitch+=w*(target.pitch-v.pitch)
+    out
+}
+
+pub fn Edit.follow(e: Edit,f: u64,manual: Camera) -> Camera {
+    let .Some(i)=e.subject(f) else { return manual }
+    let t=e.subjects[i]
+    let before=i>0 && t.handoff!="manual" && t.start>e.start && e.subjects[i-1].end==t.start
+    let after=i+1<e.subjects.len() && e.subjects[i+1].handoff!="manual" &&
+        t.end<e.end && e.subjects[i+1].start==t.end
+    let n=std.num.max(1.0,std.num.min(t.fps*t.ease_seconds,(t.end-t.start).to_f32()/3.0))
+    let x:f32=1.0
+    if !before && t.start>e.start { x=std.num.min(x,(f-t.start+1).to_f32()/n) }
+    if !after && t.end<e.end { x=std.num.min(x,(t.end-f).to_f32()/n) }
+    let out=t.aim(f,manual,x*x*(3.0-2.0*x))
+    if after && t.end-f<=t.radius_frames() {
+        out=handover(t,e.subjects[i+1],f,true,out,manual)
+    } else if before && f-t.start<t.radius_frames() {
+        out=handover(t,e.subjects[i-1],f,false,out,manual)
+    }
+    if e.format==3 { out.pitch=0.0
+        out.roll=0.0 }
+    out
+}

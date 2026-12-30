@@ -1,0 +1,168 @@
+namespace bosmo
+
+// Pin a drag to the shot where it began, including during a dissolve.
+// The draft never enters the timeline or export until pointer-up.
+@derive(Copy, Eq)
+priv struct Adjustment { index:u64,axis:u64,value:f32 }
+
+// Redrawing an inspector must not copy a long track or a camera path.
+priv fn color_draft(e:Edit) -> Edit {
+    Edit {start:0,end:1,grade:e.grade.clone(),tone:e.tone.clone(),color:e.color.clone(),
+        input:e.input,lut:e.lut.clone(),strength:e.strength}
+}
+
+priv fn tune(mut e:Edit,a:Adjustment) {
+    let k=a.axis
+    let v=a.value
+    if k>=4 && k<11 { e.grade[k-4]=v }
+    else if k>=11 && k<16 { e.tone[k-11]=v }
+    else if k==16 { e.color.mix=v }
+    else if k==17 { e.color.shoulder=v }
+    else if k==18 { e.color.low=v }
+    else if k==19 { e.color.high=v }
+    else if k==20 { e.strength=v }
+    else if k>=21 && k<39 { e.color.bands[(k-21)/3][(k-21)%3]=v }
+    else if k==39 { e.bank=v }
+    else if k==40 { e.curvature=v/100.0 }
+    else if k==41 { e.seam_yaw=v }
+    else if k==42 { e.seam_pitch=v }
+    else if k==43 { e.seam_shift=if v==0.0 {.None} else {.Some(v)} }
+}
+
+priv fn slider_text(axis:u64,value:f32) -> str {
+    if axis==4 || axis==41 || axis==42 || axis==43 {
+        let n=std.f32.round(std.f32.abs(value)*100.0).to_u64()
+        let sign=if value<0.0 && n!=0 { "-" } else { "" }
+        if axis!=4 { return "$sign${n/100}.${pad(n%100,2)}°" }
+        return "$sign${n/100}.${pad(n%100,2)} EV"
+    }
+    let n=std.f32.round(value).to_i64()
+    if axis<4 || axis==15 || (axis>=21 && axis<39 && (axis-21)%3==0) { "${n}°" } else { "$n%" }
+}
+
+priv fn color_edit(s:Studio,c:Control) -> str fails { Issue } {
+    let (current,_)=cursor(s)
+    let i=if c is .CommitColor && s.tweak is .Some(a) { a.index } else { current }
+    if i>=s.timeline.clips.len() { fail .Frame }
+    let p=s.timeline.clips[i].project
+    let e=color_draft(p.edit)
+    if c is .CommitColor {
+        let .Some(a)=s.tweak else { fail .Project }
+        tune(mut e,a)
+    } else if c is .Profile { id } { e.color.profile=id }
+    else if c is .Transfer { e.input=(e.input+1)%3 }
+    else if c is .ClearLut { e.lut="";e.strength=100.0 }
+    else if c is .Neutral {
+        let base=Edit {start:0,end:1}
+        e.grade=base.grade.clone()
+        e.tone=base.tone.clone()
+        e.color=Palette {}
+    } else { fail .Usage }
+    let patch=with_look(p,capture_look(e))?
+    "{\"op\":\"shot\",\"index\":$i,\"changes\":${std.json.encode(patch)}}"
+}
+
+priv fn file_look(mut s:Studio,save:bool) -> bool needs { std.sys.Fs,std.sys.Process,std.sys.Stdio,Metal,Av,Panels }
+    fails { std.sys.IoError,Issue,std.json.Bad } {
+    let root=s.folder.root.clone()
+    let (i,_)=cursor(s)
+    let rev=s.timeline.revision
+    let p=s.timeline.clips[i].project
+    if save {
+        let name="Look-${pad(i+1,2)}-r$rev.rosmolook"
+        let _=save_portable_look(p.edit,"$root/$name")?
+        s.notice="Saved $name"
+        return false
+    }
+    let files=select_files(true,root,false,true,false)?
+    if files.is_empty() { return false }
+    let path=std.sys.Fs.resolve(files[0])?
+    let op=if path.ends_with(".rosmolook") {
+        "{\"op\":\"look\",\"index\":$i,\"path\":${std.json.encode(path)}}"
+    } else if std.text.lower(path).ends_with(".cube") {
+        let _=parse_cube(read_cube_file(path,80000000)?)?
+        let patch=Changes {revision:p.revision,lut:.Some(path.clone()),strength:.Some(100.0)}
+        "{\"op\":\"shot\",\"index\":$i,\"changes\":${std.json.encode(patch)}}"
+    } else { fail .Project }
+    let t=save_sequence(root,"studio","{\"revision\":$rev,\"ops\":[$op]}")?
+    refresh(mut s,move t)?
+    s.notice="Applied ${brief(std.path.file_name(path) ?? "look",24)}"
+    true
+}
+
+priv fn color_panel(s:Studio,mut v:ui.View<Control>) {
+    let (i,_)=cursor(s)
+    let e=color_draft(s.timeline.clips[i].project.edit)
+    if s.tweak is .Some(a) && a.index==i { tune(mut e,a) }
+    let hint=face(mut v,11.0,0x9da7b6,ui.FACE_SEMIBOLD)
+    let input=match e.input { 0=>"Legacy",1=>"Rec.709",_=>"sRGB" }
+    v.scroll("color",ui.Box {w:.Fixed {pt:280.0},h:.Fill,pad:ui.Insets.all(20.0),
+        gap:12.0,style:panel(mut v,0x1a1d22,8.0)}) { v =>
+        v.row("heading",ui.Box { align:.Center,justify:.SpaceBetween }) { v =>
+            v.text("color","Color",face(mut v,18.0,0xf1f3f6,ui.FACE_USER))
+            v.text("id","SHOT  ${pad(i+1,2)}",hint)
+        }
+        let before=s.inspection.mode==UNGRADED
+        tool(mut v,"compare",if before {"Show grade   B"} else {"Before color   B"},240.0,before,.Inspect {mode:UNGRADED})
+        scopes_panel(s,mut v)
+        v.row("looks",ui.Box {gap:8.0}) { v =>
+            tool(mut v,"load","Look or LUT…",120.0,false,.FileLook {save:false})
+            tool(mut v,"save","Save look",112.0,false,.FileLook {save:true})
+        }
+        if !e.lut.is_empty() {
+            v.row("table",ui.Box {align:.Center,justify:.SpaceBetween}) { v =>
+                v.text("file",brief(std.path.file_name(e.lut) ?? "LUT",22),hint)
+                tool(mut v,"clear","Clear",56.0,false,.ClearLut)
+            }
+            slider(mut v,20,"LUT strength",e.strength,0.0,100.0)
+        }
+        v.row("head",ui.Box {align:.Center,justify:.SpaceBetween}) { v =>
+            v.text("profile","PROFILE",hint)
+            tool(mut v,"transfer",input,88.0,false,.Transfer)
+        }
+        let labels=["Neutral","Alpine","Film","Mono"]
+        for row in 0..2 {
+            v.row("profile-$row",ui.Box {gap:8.0}) { v =>
+                for j in 0..2 {
+                    let k=row*2+j
+                    tool(mut v,"p$k",labels[k],116.0,e.color.profile==k,.Profile {id:k})
+                }
+            }
+        }
+        if e.color.profile!=0 { slider(mut v,16,"Profile mix",e.color.mix,0.0,100.0) }
+        v.row("light",ui.Box {align:.Center,justify:.SpaceBetween}) { v =>
+            v.text("adjust","ADJUSTMENTS",hint)
+            tool(mut v,"reset","Reset grade",96.0,false,.Neutral)
+        }
+        slider(mut v,4,"Exposure",e.grade[0],-3.0,3.0)
+        slider(mut v,5,"Contrast",e.grade[1],-100.0,100.0)
+        slider(mut v,9,"Shadows",e.grade[5],-100.0,100.0)
+        slider(mut v,10,"Highlights",e.grade[6],-100.0,100.0)
+        slider(mut v,17,"Highlight roll-off",e.color.shoulder,0.0,100.0)
+        slider(mut v,11,"Blacks",e.tone[0],-100.0,100.0)
+        slider(mut v,12,"Whites",e.tone[1],-100.0,100.0)
+        slider(mut v,13,"Gamma",e.tone[2],-100.0,100.0)
+        v.text("balance","WHITE BALANCE & COLOR",hint)
+        slider(mut v,7,"Warmth",e.grade[3],-100.0,100.0)
+        slider(mut v,8,"Tint",e.grade[4],-100.0,100.0)
+        slider(mut v,6,"Saturation",e.grade[2],-100.0,100.0)
+        slider(mut v,14,"Vibrance",e.tone[3],-100.0,100.0)
+        slider(mut v,15,"Hue",e.tone[4],-180.0,180.0)
+        slider(mut v,18,"Shadow warmth",e.color.low,-100.0,100.0)
+        slider(mut v,19,"Highlight warmth",e.color.high,-100.0,100.0)
+        v.text("mixer","COLOR MIXER",hint)
+        let bands=["Red","Yellow","Green","Cyan","Blue","Magenta"]
+        for row in 0..2 {
+            v.row("colors-$row",ui.Box {gap:6.0}) { v =>
+                for j in 0..3 {
+                    let k=row*3+j
+                    tool(mut v,"band$k",bands[k],76.0,s.band==k,.Band {id:k})
+                }
+            }
+        }
+        let base=21+3*s.band
+        slider(mut v,base,"Band hue",e.color.bands[s.band][0],-60.0,60.0)
+        slider(mut v,base+1,"Band saturation",e.color.bands[s.band][1],-100.0,100.0)
+        slider(mut v,base+2,"Luminance",e.color.bands[s.band][2],-100.0,100.0)
+    }
+}

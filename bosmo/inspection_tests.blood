@@ -1,0 +1,153 @@
+namespace bosmo
+
+test "inspection follows review markers and never schedules a camera edit" {
+    provide { ui.WindowHost } {
+        let s=demo_studio()?
+        s.playing=true
+        s.timeline.marks=[Marker {frame:10,label:"Landing"},Marker {frame:116,label:"Trees"}]
+        s.pins=markers(s.timeline,s.spans)
+        let saved=std.json.encode(s.timeline)
+        let w=ui.Scene.open<Control>(512,1344.0,848.0)
+        w.prefer(.Instant)
+        let sh=ui.Window.headless(.Dark)
+        let text=ui.OutlineText {}
+        let _=w.step_with(s,mut sh,text,studio_draw)
+        for key in [115u32,102,103,109,100,93,93,91] {
+            w.input_with(mut s,.Key {key:.Char {ch:key},mods:ui.Mods {}},studio_draw,studio_on)
+            let _=w.step_with(s,mut sh,text,studio_draw)
+            if key==115 { assert s.inspection.mode==1 }
+            if key==102 { assert s.inspection.mode==2 }
+            if key==103 { assert s.inspection.mode==3 }
+            if key==109 { assert s.inspection.mode==UNMATCHED && inspection_title(s)=="Before match" }
+            if key==100 { assert s.inspection.detail }
+            assert s.playing && s.pending.is_none() && s.preview.is_none()
+        }
+        assert s.frame==116 && s.notice=="Trees"
+        for k in [ui.engine.EV_DOWN,ui.engine.EV_MOVE,ui.engine.EV_UP] {
+            let ev=ui.engine.HostEvent { kind:k,mods:1u32<<ui.engine.BUTTON_SHIFT,
+                a:if k==ui.engine.EV_DOWN { 4800 } else { 6400 },b:4240,t_ns:120000000u64 }
+            assert sh.route_event_with(ev,mut w,mut s,studio_draw,studio_on)
+            let _=w.step_with(s,mut sh,text,studio_draw)
+        }
+        assert s.playing && s.pending.is_none() && s.inspection.x<0.5 && s.preview.is_none()
+        w.input_with(mut s,.Key {key:.Escape,mods:ui.Mods {}},studio_draw,studio_on)
+        assert s.playing && !s.inspection.detail && s.inspection.mode==0
+        s.pane=3
+        let _=w.step_with(s,mut sh,text,studio_draw)
+        for key in [98u32,109,98] {
+            let old=s.inspection.mode
+            w.input_with(mut s,.Key {key:.Char {ch:key},mods:ui.Mods {}},studio_draw,studio_on)
+            let _=w.step_with(s,mut sh,text,studio_draw)
+            if key==109 { assert s.inspection.mode==UNGRADED }
+            else { assert s.inspection.mode!=old }
+        }
+        assert s.inspection.mode==0 && s.playing && s.pending.is_none()
+        assert std.json.encode(s.timeline)==saved
+    }
+}
+
+test "inspection keeps the crop inside the output and uses full frames for transitions" {
+    let a=Inspection {mode:1,detail:true,x:1.0,y:0.0}
+    let params=Vec.filled<f32>(120,0.0)
+    inspect_params(mut params,a,0)
+    assert params[11]==1.0 && params[15]==5.0/6.0 && params[19]==1.0/6.0 && params[23]==1.0/3.0
+    for side in [1u64,2] {
+        let full=Vec.filled<f32>(120,0.0)
+        inspect_params(mut full,a,side)
+        assert full[11]==1.0 && full[23]==0.0
+    }
+}
+
+@target(os: "macos")
+@tag("metal")
+test "switching inspection modes restores the held OSV frame and agrees with a fixed stitch" {
+    let params=Vec.filled<f32>(120,0.0)
+    inspect_params(mut params,Inspection {mode:2,detail:true},0)
+    assert params[11]==2.0 && params[23]>0.0
+    inspect_params(mut params,Inspection {},0)
+    assert params[11]==0.0 && params[15]==0.0 && params[19]==0.0 && params[23]==0.0
+    provide { std.sys.Host,Metal,Av } {
+        if std.sys.Env.var("BOSMO_TEST_TIMELINE") is .Some(root) {
+            let t=open_sequence("$root/.bosmo/timeline.json")?
+            let spans=t.plan()?
+            let n=total(spans)
+            let m=monitor(t,true)?
+            defer close_monitor(move m)
+            let pool=Metal.push()
+            defer Metal.pop(pool)
+            let before=std.hash.blake3(m.pixels.view_of())
+            let fixed=before
+            let f=std.num.min(495,spans[0].end-1)
+            for i in [0u64,1,2,3,4,5] {
+                m.canvas.inspection=Inspection {mode:if i<=3 {i} else {0},detail:i==4,x:0.8,y:0.35}
+                show_frame(mut m.left,mut m.right,t,spans,0,f,n,m.canvas,[],mut m.pixels.view_of_mut())?
+                let hash=std.hash.blake3(m.pixels.view_of())
+                if i==0 { before=hash }
+                if i==2 { fixed=hash }
+                if i==4 { assert hash!=before }
+                if i==5 { assert hash==before }
+            }
+            if t.clips.len()==1 {
+                let other=t.clone()
+                other.clips[0].project.edit.flow=false
+                let alt=monitor(other,true)?
+                defer close_monitor(move alt)
+                show_frame(mut alt.left,mut alt.right,other,spans,0,f,n,alt.canvas,[],mut alt.pixels.view_of_mut())?
+                assert std.hash.blake3(alt.pixels.view_of())==fixed
+            }
+        }
+    }
+}
+
+@target(os: "macos")
+@tag("metal")
+test "before match shows uncorrected pixels and leaves the current preview and output unchanged" {
+    let values=Vec.filled<f32>(120,0.0)
+    inspect_params(mut values,Inspection {mode:UNMATCHED,detail:true,x:0.9,y:0.4},0)
+    assert values[11]==4.0 && values[23]==1.0/3.0
+    provide {std.sys.Host,Metal,Av} {
+        if std.sys.Env.var("BOSMO_TEST_TIMELINE") is .Some(root) {
+            let t=open_sequence("$root/.bosmo/timeline.json")?
+            let n=total(t.plan()?)
+            let f=std.num.min(495,n-1)
+            let shot=t.clips[0].project.edit.clone()
+            shot.flow=true
+            shot.level=4
+            shot.seam_yaw=0.51
+            shot.seam_pitch= -0.36
+            shot.seam_shift=.Some(0.12)
+            shot.heading=[BearingSample {frame:shot.start,yaw:0.32,level:.Some(4)},
+                BearingSample {frame:shot.end-1,yaw:0.32,level:.Some(4)}]
+            t.clips[0].project.edit=shot.clone()
+            let spans=t.plan()?
+            let original=t.clone()
+            original.clips[0].project.edit.heading=[]
+            original.clips[0].project.edit.seam_yaw=0.0
+            original.clips[0].project.edit.seam_pitch=0.0
+            original.clips[0].project.edit.seam_shift=.None
+            let m=monitor(t,true)?
+            defer close_monitor(move m)
+            let control=monitor(original,true)?
+            defer close_monitor(move control)
+            let pool=Metal.push()
+            defer Metal.pop(pool)
+            show_frame(mut control.left,mut control.right,original,spans,0,f,n,control.canvas,[],mut control.pixels.view_of_mut())?
+            let plain=std.hash.blake3(control.pixels.view_of())
+            let matched=plain
+            for i in 0..3 {
+                m.canvas.inspection.mode=if i==1 {UNMATCHED} else {0}
+                show_frame(mut m.left,mut m.right,t,spans,0,f,n,m.canvas,[],mut m.pixels.view_of_mut())?
+                let hash=std.hash.blake3(m.pixels.view_of())
+                if i==0 {matched=hash;assert hash!=plain}
+                if i==1 {assert hash==plain}
+                if i==2 {assert hash==matched}
+            }
+            let .Some(s)=m.left else {fail Issue.Sample}
+            let frame=s.next-1
+            let a=layer_constants(s.clip.cam,s.clip.path,s.edit,frame,s.clip.video.width,false,s.table,Layer {},frame,UNMATCHED)
+            let b=layer_constants(s.clip.cam,s.clip.path,s.edit,frame,s.clip.video.width,false,s.table,Layer {},frame)
+            assert a.len()==b.len()
+            for i in 0..a.len() {assert a[i]==b[i]}
+        }
+    }
+}

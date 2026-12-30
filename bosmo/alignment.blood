@@ -1,0 +1,394 @@
+namespace bosmo
+
+// Pitch and yaw move opposite rays in opposite directions. An extra
+// normal displacement can move both halves of the overlap together.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Alignment {
+    version:u64=1
+    rig:str
+    yaw:f32
+    pitch:f32
+    @std.Json(omit_empty: true)
+    shift:Option<f32> = .None
+    frames:u64
+    matches:u64
+    validation:u64
+    before_deg:f64
+    after_deg:f64
+    skip:Option<u64> = .None
+    @std.Json(omit_empty: true)
+    heading:Vec<BearingSample> = []
+    source:str=""
+}
+
+priv fn rig_signature(cam:Rig) -> str {
+    let values=Vec.new<f32>()
+    for lens in [cam.left,cam.right] {
+        lens_params(mut values,lens)
+        basis(mut values,lens.rotation)
+    }
+    digest(std.json.encode(values))
+}
+
+@derive(Copy)
+priv struct SeamPoint { x:f64,z:f64,y:f64,frame:u64=0,lever:f64=0.0 }
+
+priv struct Evidence {
+    train:Vec<SeamPoint> = []
+    check:Vec<SeamPoint> = []
+    frames:u64=0
+    held:u64=0
+    turns:Vec<BearingSample> = []
+    validation:Vec<BearingSample> = []
+}
+
+priv fn observations(mut e:Evidence,r:Registration,raw:[u8],mut v:[f32],s:Stream,frame:u64,hold:bool) needs {Metal} fails {Issue} {
+    let lens=s.edit.lens(s.clip.path,frame,Layer {})
+    let base=s.edit.pose(s.clip.path,s.clip.cam,frame)
+    let pose=base.mul(lens.camera.orientation())
+    let up=base.mul_vec3(math.Vec3.Z)
+    let motion=can_match_motion(s.edit)
+    let spacing:u64=if motion { 5 } else { 17 }
+    let w=r.w.to_f32()
+    let h=r.h.to_f32()
+    // Keep a sparse sample away from the overlap to detect unrelated
+    // footage. Only the narrow strip moves with the seam controls.
+    let tiles=Vec.with_capacity<f32>(r.count)
+    let anchors:u64=0
+    for j in 0..r.count {
+        let x=(20+12*(j%r.cols)).to_f32()
+        let y=(20+12*(j/r.cols)).to_f32()
+        let b=pose.mul_vec3(view_ray(lens,s.edit.format,h/w,x/w,y/h))
+        if std.f32.abs(b.y)>0.065 {
+            if j%spacing!=0 { continue }
+            anchors+=1
+        }
+        tiles.push(j.to_f32())
+    }
+    register_frame(r,raw,tiles,mut v)?
+    let good:u64=0
+    let samples=Vec.new<SeamPoint>()
+    let turns=Vec.new<Drift>()
+    for i in 0..tiles.len() {
+        let k=i*4
+        if v[k+2]<0.87 || v[k+3]<0.045 { continue }
+        let j=tiles[i].to_u64()
+        // Even-sized template, centered between the two middle texels.
+        let x=(20+12*(j%r.cols)).to_f32()
+        let y=(20+12*(j/r.cols)).to_f32()
+        let b=pose.mul_vec3(view_ray(lens,s.edit.format,h/w,x/w,y/h))
+        let d=pose.mul_vec3(view_ray(lens,s.edit.format,h/w,(x+v[k])/w,(y+v[k+1])/h))
+        let ry=up.z*b.x-up.x*b.z
+        if std.f32.abs(b.y)>0.065 {
+            if square(v[k])+square(v[k+1])<36.0 { good+=1 }
+            if motion && std.f32.abs(b.y)>0.34 {
+                let rx=up.y*b.z-up.z*b.y
+                let rz=up.x*b.y-up.y*b.x
+                let reach=square(rx)+square(ry)+square(rz)
+                if reach>0.24 {
+                    let turn= -((d.x-b.x)*rx+(d.y-b.y)*ry+(d.z-b.z)*rz)/(RAD*reach)
+                    turns.push(Drift {lever:reach.to_f64(),turn:turn.to_f64()})
+                }
+            }
+            continue
+        }
+        // Linearization of cross((pitch,0,-yaw),b). Never measure a
+        // residual in screen space and reuse it at a different field of view.
+        samples.push(SeamPoint {x:-b.x.to_f64(),z:-b.z.to_f64(),y:((d.y-b.y)/RAD).to_f64(),frame,lever:ry.to_f64()})
+    }
+    if motion && fit_turn(turns,frame) is .Some(a) {
+        if hold { e.validation.push(a) } else { e.turns.push(a) }
+    }
+    if good*50<anchors || samples.len()<4 { return }
+    e.frames+=1
+    if hold { e.held+=1 }
+    for a in samples {
+        if hold { e.check.push(a) } else { e.train.push(a) }
+    }
+}
+
+@derive(Copy)
+priv struct SeamFit { yaw:f64,pitch:f64,shift:f64,loss:f64 }
+
+priv fn fit_overlap(e:Evidence,free_shift:bool) -> SeamFit fails {Issue} {
+    let yaw:f64=0.0
+    let pitch:f64=0.0
+    let shift:f64=0.0
+    // Regularized IRLS. Weakly observed axes stay close to zero. A few
+    // unmatched snowflakes or independently moving skiers have low leverage.
+    for _ in 0..6 {
+        let xx=e.train.len().to_f64()*0.008
+        let zz=xx
+        let xz:f64=0.0
+        let xy:f64=0.0
+        let zy:f64=0.0
+        let sx:f64=0.0
+        let sz:f64=0.0
+        let sy:f64=0.0
+        let mass=e.train.len().to_f64()*0.015
+        for a in e.train {
+            let error=(a.y-yaw*a.x-pitch*a.z-shift)/0.29
+            let weight=1.0/(1.0+error*error)
+            xx+=weight*a.x*a.x
+            zz+=weight*a.z*a.z
+            xz+=weight*a.x*a.z
+            xy+=weight*a.x*a.y
+            zy+=weight*a.z*a.y
+            if free_shift {
+                mass+=weight
+                sx+=weight*a.x
+                sz+=weight*a.z
+                sy+=weight*a.y
+            }
+        }
+        // Eliminate the constant term before the 2x2 solve. Keep the
+        // zero-shift solve as a control on the same held-out frames.
+        if free_shift {
+            xx-=sx*sx/mass
+            zz-=sz*sz/mass
+            xz-=sx*sz/mass
+            xy-=sx*sy/mass
+            zy-=sz*sy/mass
+        }
+        let det=xx*zz-xz*xz
+        if !(det>0.0) { fail .Alignment }
+        yaw=(zz*xy-xz*zy)/det
+        pitch=(xx*zy-xz*xy)/det
+        if free_shift {shift=(sy-yaw*sx-pitch*sz)/mass}
+    }
+    let loss:f64=0.0
+    for a in e.check {loss+=std.f64.abs(a.y-yaw*a.x-pitch*a.z-shift)}
+    SeamFit {yaw,pitch,shift,loss}
+}
+
+priv fn spans_overlap(points:[SeamPoint]) -> bool {
+    // An offset and a rotation are indistinguishable within a narrow
+    // arc. The length of the mean direction is independent of ordering
+    // and orientation. Two antipodal samples need at least a 90:10 split.
+    if points.is_empty() {return false}
+    let x:f64=0.0
+    let z:f64=0.0
+    for a in points {
+        x+=a.x
+        z+=a.z
+    }
+    let bound=0.8*points.len().to_f64()
+    x*x+z*z<=bound*bound
+}
+
+priv fn estimate(e:Evidence,rig:str,skip:Option<u64>) -> Alignment fails { Issue } {
+    if e.held<3 || e.frames<e.held+6 || e.train.len()<60 || e.check.len()<24 { fail .Alignment }
+    let best=fit_overlap(e,false)?
+    let n=e.check.len().to_f64()
+    if spans_overlap(e.train) && spans_overlap(e.check) {
+        let candidate=fit_overlap(e,true)?
+        if candidate.loss<0.95*best.loss && best.loss-candidate.loss>0.012*n &&
+            std.f64.abs(candidate.shift)<=0.5 && std.f64.abs(candidate.yaw)<=1.0 && std.f64.abs(candidate.pitch)<=1.0 {
+            best=candidate
+        }
+    }
+    let before:f64=0.0
+    for a in e.check { before+=std.f64.abs(a.y) }
+    if !(std.f64.abs(best.yaw)<=1.0 && std.f64.abs(best.pitch)<=1.0 && best.loss<0.94*before && before-best.loss>0.02*n) {
+        fail .Alignment
+    }
+    Alignment {rig:rig.clone(),yaw:best.yaw.to_f32(),pitch:best.pitch.to_f32(),frames:e.frames,
+        shift:if best.shift!=0.0 {.Some(best.shift.to_f32())} else {.None},
+        matches:e.train.len()+e.check.len(),validation:e.check.len(),before_deg:before/n,after_deg:best.loss/n,skip}
+}
+
+// A nonzero frame count requests one-frame lookahead while streaming.
+// No cadence pre-pass or second HEVC decode is needed for 29.97 -> 30.
+priv fn reference_clock(file:str,t:Timeline,n:u64,w:u64,h:u64) -> u64
+    needs {std.sys.Fs,std.sys.Process} fails {std.sys.IoError,std.json.Bad,Issue} {
+    let cmd=media_tool("ffprobe")
+    cmd.args=["-v","error","-select_streams","v:0","-show_entries",
+        "stream=codec_type,width,height,avg_frame_rate,nb_frames","-of","json","-i",file.clone()]
+    let result=std.sys.Process.run_status(cmd)?
+    if result.status!=std.sys.Exit.Code(0) { fail .Reference }
+    let data=std.json.decode<MediaProbe>(result.stdout)?
+    if data.streams.len()!=1 { fail .Reference }
+    let v=data.streams[0]
+    let frames=std.num.parse_u64(v.nb_frames) ?? 0
+    if v.height<48 || v.width<48 || v.height>32768 || v.width>32768 || v.width*h!=v.height*w ||
+        n<12 || frames<n || frames>n+1 { fail .Reference }
+    if same_rate(t.rate,v.avg_frame_rate) && n==frames { return 0 }
+    let pair=v.avg_frame_rate.split("/")
+    if pair.len()!=2 { fail .Reference }
+    let a=std.num.parse_u64(pair[0]) ?? 0
+    let b=std.num.parse_u64(pair[1]) ?? 0
+    if b==0 || std.f64.abs(a.to_f64()/b.to_f64()/t.rate.value()-1.0)>0.0011 { fail .Reference }
+    frames
+}
+
+priv fn advance_reference(mut c:Cadence,mut older:f64,mut last:f64,data:[u8],bytes:u64) fails {Issue} {
+    let diff=difference(data,bytes,17)
+    record_repeat(mut c,older,last,diff)
+    if c.candidates>1 { fail .Reference }
+    older=last
+    last=diff
+    c.frames+=1
+}
+
+// Keep the reference decoder running while the OSV reader advances and
+// Metal registers the preceding image. Only selected frames cross threads.
+// A terminal message follows cadence and subprocess validation, even when
+// the last requested image occurred well before the end of the scan.
+priv enum ReferencePacket {
+    Frame {frame:u64,gray:std.bytes.Bytes}
+    Done {skip:Option<u64>}
+    Rejected {issue:Issue}
+    Io {error:std.sys.IoError}
+}
+
+priv fn sample_reference(file:str,w:u64,h:u64,n:u64,frames:u64,step:u64,count:u64,
+    queue:std.sync.Channel<ReferencePacket>) -> Option<u64> needs {std.sys.Fs,std.sys.Process}
+    fails {std.sys.IoError,Issue} {
+    let scan=frames>0
+    let read=if scan {std.num.min(frames,904)} else {count}
+    let select=if scan {""} else {"select='not(mod(n,$step))',"}
+    let cmd=media_tool("ffmpeg")
+    cmd.args=["-nostdin","-v","error","-xerror","-hwaccel","auto","-i",file.clone(),"-map","0:v:0","-an",
+        "-vf","${select}scale=${w}:${h}:flags=area,format=gray","-frames:v","$read",
+        "-fps_mode","passthrough","-f","rawvideo","pipe:1"]
+    let opts=std.sys.SpawnOptions.piped()
+    opts.stdin=.Null
+    opts.stderr=.Inherit
+    let pipe=std.sys.spawn_io(cmd,opts)?
+    defer std.sys.IoChild.abort(move pipe)
+    let bytes=w*h
+    let data=std.bytes.Bytes.with_capacity(3*bytes)
+    let j:u64=0
+    let cadence=Cadence {frames:1}
+    let older:f64=0.0
+    let previous:f64=0.0
+    let skip:Option<u64> = .None
+    for index in 0..read {
+        if queue.is_closed() {return .None}
+        let ahead=scan && index+1<read
+        let need=if ahead {2*bytes} else {bytes}
+        while data.len()<need {
+            if pipe.read_stdout_some(mut data)?==0 { fail .Sample }
+        }
+        if ahead {
+            advance_reference(mut cadence,mut older,mut previous,data.view_of(),bytes)?
+            if cadence.candidates==1 { skip=.Some(cadence.repeats[0].second) }
+        }
+        let f=j*step
+        let wanted=if !scan {j} else if skip is .Some(k) && f>=k {f+1} else {f}
+        if j<count && index==wanted {
+            let gray=std.bytes.Bytes.with_capacity(bytes)
+            gray.push_bytes(data.view_range(0,bytes))
+            if queue.send(.Frame {frame:f,gray:move gray}).is_err() {return .None}
+            j+=1
+        }
+        data.consume(bytes)
+    }
+    if j!=count || (scan && frames!=n && skip.is_none()) { fail .Reference }
+    if pipe.wait_within(5000000000)? != .Some(std.sys.Exit.Code(0)) { fail .Sample }
+    skip
+}
+
+priv fn reference_worker(file:str,w:u64,h:u64,n:u64,frames:u64,step:u64,count:u64,
+    queue:std.sync.Channel<ReferencePacket>) needs {std.sys.Fs,std.sys.Process} {
+    defer queue.close()
+    let result:ReferencePacket=try {
+        let skip=sample_reference(file,w,h,n,frames,step,count,queue)?
+        .Done {skip}
+    } catch {
+        std.sys.IoError {kind,path} => .Io {error:std.sys.IoError {kind,path}}
+        issue => .Rejected {issue}
+    }
+    let _=queue.send(move result)
+}
+
+// Take up to 160 times for motion. Every third sample is withheld, so
+// even with two endpoint anchors we stay within the 120-key format.
+// Long clips and shots without a heading solve keep the sparse scan.
+priv fn reference_stride(e:Edit,last:u64) -> u64 {
+    let limit:u64=if can_match_motion(e) {160} else {60}
+    std.num.max(1,(last+limit-1)/limit)
+}
+
+priv fn match_seam(p:Project,ref:str) -> Alignment
+    needs {std.tasks.Tasks,Av,Metal,std.sys.Fs,std.sys.Process} fails {Issue,std.sys.IoError,std.json.Bad} {
+    let source=p.clone()
+    source.edit.flow=true
+    source.edit.heading=[]
+    source.edit.seam_yaw=0.0
+    source.edit.seam_pitch=0.0
+    source.edit.seam_shift=.None
+    let t=Timeline {clips:[checked_shot(move source)?],output:Output {format:p.edit.format}}
+    t.rate=t.clips[0].rate
+    let spans=t.plan()?
+    let n=total(spans)
+    let pool=Metal.push()
+    defer Metal.pop(pool)
+    let m=monitor(t)?
+    defer close_monitor(move m)
+    let file=std.sys.Fs.resolve(ref)?
+    let frames=reference_clock(file,t,n,m.canvas.w,m.canvas.h)?
+    let r=registration(m.device,m.canvas.w,m.canvas.h)?
+    defer release_registration(r)
+    m.canvas.display=.Some(r.rgba)
+    let last=std.num.min(n-1,900)
+    let step=reference_stride(p.edit,last)
+    let count=(last-1)/step+1
+    let queue=std.sync.Channel.new<ReferencePacket>(2)
+    defer std.sync.Channel.release(move queue)
+    let v=Vec.filled<f32>(r.count*4,0.0)
+    let e=Evidence {}
+    let skip:Option<u64> = .None
+    let w=r.w
+    let h=r.h
+    scope {
+        let task=fork {reference_worker(file,w,h,n,frames,step,count,queue)}
+        defer {queue.close();task.join_ok()}
+        let j:u64=0
+        while true {
+            let packet=queue.recv() catch { std.sync.ChannelClosed {} => fail .Sample }
+            match move packet {
+                .Rejected {issue} => fail issue
+                .Io {error} => fail error
+                .Done {skip:at} => {
+                    if j!=count {fail .Reference}
+                    skip=at
+                    break
+                }
+                .Frame {frame:f,gray} => {
+                    if f!=j*step || j>=count {fail .Reference}
+                    let inner=Metal.push()
+                    defer Metal.pop(inner)
+                    show_frame(mut m.left,mut m.right,t,spans,0,f,n,m.canvas,[],mut m.pixels.view_of_mut())?
+                    let .Some(s)=m.left else { fail .Sample }
+                    observations(mut e,r,gray.view_of(),mut v.view_of_mut(),s,p.edit.start+f,j%3==2)?
+                    j+=1
+                }
+            }
+        }
+    }
+    let .Some(s)=m.left else { fail .Sample }
+    let heading=checked_heading(e,step,p)
+    if !heading.is_empty() {
+        for i in 0..e.train.len() {
+            let a=e.train[i]
+            e.train[i].y+=a.lever*heading_value(heading,a.frame).to_f64()
+        }
+        for i in 0..e.check.len() {
+            let a=e.check[i]
+            e.check[i].y+=a.lever*heading_value(heading,a.frame).to_f64()
+        }
+    }
+    let a=estimate(e,rig_signature(s.clip.cam),skip)?
+    if !heading.is_empty() || a.shift.is_some() { a.heading=heading;a.source=heading_source(p) }
+    a
+}
+
+priv fn save_alignment(p:Project,ref:str,file:str) -> str
+    needs {std.tasks.Tasks,Av,Metal,std.sys.Fs,std.sys.Process} fails {Issue,std.sys.IoError,std.json.Bad} {
+    if !file.ends_with(".json") || std.sys.Fs.exists(file)? { fail .Output }
+    let report=std.json.encode(match_seam(p,ref)?)
+    write_new(file,report)?
+    report
+}

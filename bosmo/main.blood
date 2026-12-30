@@ -1,0 +1,380 @@
+namespace bosmo
+
+priv fn integer(s: str) -> u64 fails { Issue } {
+    std.num.parse_u64(s) catch { _ => fail .Usage }
+}
+
+priv fn print_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$s\n")?
+}
+
+priv fn create(path: str, doc: Project) needs { std.sys.Fs } fails { std.sys.IoError, Issue } {
+    if !path.ends_with(".bosmo") { fail .Output }
+    write_new(path,std.json.encode(doc))?
+}
+
+priv fn write_new(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError, Issue } {
+    if text.len() > 16000000 { fail .Output }
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    defer { std.sys.Fs.close(move fd) ?? () }
+    std.sys.Fs.write_all(fd,text)?
+}
+
+priv fn read_json(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Issue } {
+    let fd = std.sys.Fs.open(path,.Read)?
+    defer { std.sys.Fs.close(move fd) ?? () }
+    if std.sys.Fs.size(fd)? > 16000000 { fail .Project }
+    std.sys.Fs.read_text(path) catch { std.Malformed {} => fail .Project, _ => ? }
+}
+
+priv fn run(args: Vec<str>) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Clock, Metal, Av,Panels, Writer, ui.WindowHost, ui.MacUnsafeHost, objc.BlockRuntime }
+    fails { Issue, std.sys.IoError } {
+    if args.is_empty() || (args.len()<2 && args[0]!="studio") { fail .Usage }
+    let command = args[0]
+    if command=="match-stdin" && args.len()==3 {
+        let p=std.json.decode<Project>(batch_input("-")?) catch { _ => fail .Project }
+        let _=save_alignment(p,args[1],args[2]) catch { std.json.Bad { .. } => fail .Project, _ => ? }
+        return
+    }
+    if (command=="track-stdin" && args.len()==5) || (command=="range-stdin" && args.len()==4) {
+        let p=std.json.decode<Project>(batch_input("-")?) catch { _ => fail .Project }
+        let c=load(p.source)?
+        validate(p,c.video.frames)?
+        let t=if command=="range-stdin" {
+            let boxes=std.json.decode<Vec<Selection>>(args[3]) catch { _ => fail .Project }
+            range_track(p,c,boxes,args[2])?
+        } else {
+            let box=std.json.decode<Selection>(args[3]) catch { _ => fail .Project }
+            box_track(p,c,box,integer(args[4])?,args[2])?
+        }
+        if !args[1].ends_with(".json") { fail .Output }
+        write_new(args[1],std.json.encode(t))?
+        return
+    }
+    if command=="project" {
+        projects(args) catch { std.json.Bad { .. } => fail .Project, _ => ? }
+        return
+    }
+    if (command=="render-stdin" && (args.len()==2 || args.len()==3)) ||
+        (command=="mix-stdin" && args.len()==2) ||
+        (command=="monitor-stdin" && (args.len()==2 || args.len()==3)) {
+        let t=std.json.decode<Timeline>(batch_input("-")?) catch { _ => fail .Project }
+        let spans=t.plan()?
+        if spans.is_empty() { fail .Frame }
+        if command!="render-stdin" {
+            let mix=save_mix(t,spans,args[1],command=="monitor-stdin",if args.len()==3 { args[2] } else { "" })?
+            print_line(std.json.encode(mix))?
+            return
+        }
+        let result=sequence_output(t,spans,0,.Export,args[1],if args.len()==3 { args[2] } else { "" })?
+        print_line(std.json.encode(result))?
+        return
+    }
+    if command=="studio" {
+        studio(args) catch { std.json.Bad { .. } => fail .Project, _ => ? }
+        return
+    }
+    if command=="cadence" && args.len()==2 {
+        print_line(std.json.encode(cadence(args[1])?))?
+        return
+    }
+    if command=="compare-timeline" {
+        if args.len()!=4 { fail .Usage }
+        compare_timeline(args[1],args[2],args[3]) catch { std.json.Bad { .. } => fail .Project, _ => ? }
+        return
+    }
+    if command == "timeline" {
+        timeline(args) catch { std.json.Bad { .. } => fail .Project, _ => ? }
+        return
+    }
+    if command == "compare" {
+        if args.len() != 4 { fail .Usage }
+        compare(args[1],args[2],args[3])?
+        return
+    }
+    let begin = std.perf.now_ns()
+    if (command=="guide" || command=="guide-range") && args.len()==4 {
+        let c=load(args[1])?
+        let g=std.json.decode<Vec<Guide>>(read_json(args[2])?) catch { _ => fail .Project }
+        let t=if command=="guide-range" { range_source(args[1],c,move g,args[3])? }
+            else { guide_source(args[1],c,move g,args[3])? }
+        let doc=Project { source:args[1].clone(),frames:c.video.frames,
+            edit:Edit { start:t.start,end:t.end,level:2,flow:true,action:false,curvature:0.0,
+                camera:Camera { pitch:0.0,fov:96.0 },subjects:[t] } }
+        validate(doc,c.video.frames)?
+        print_line(std.json.encode(doc))?
+        return
+    }
+    if command == "inspect" || command == "init" || command == "path" {
+        if command!="init" && args.len()!=2 && (args.len()!=3 || args[2]!="--ride") { fail .Usage }
+        let mode:Option<u64> = if command=="path" && args.len()==3 { .None }
+            else if command=="inspect" && args.len()==3 && args[2]=="--ride" { .Some(4) }
+            else { .Some(3) }
+        let c=load_selected(args[1],mode)?
+        if command == "init" {
+            if args.len() != 3 { fail .Usage }
+            let doc = Project { source: args[1].clone(), frames: c.video.frames, edit: Edit { start: 0, end: c.video.frames, flow: true } }
+            create(args[2], doc)?
+            print_line(std.json.encode(doc))?
+        } else if command == "path" {
+            let ride=args.len()==3 && args[2]=="--ride"
+            let suffix=if ride {",ride_deg"} else {""}
+            print_line("frame,raw_deg,horizon_deg,smooth_deg$suffix")?
+            let rows = std.bytes.Bytes.with_capacity(65536)
+            for i in 0..c.video.frames {
+                rows.push_str("$i,${c.path.raw[i]/RAD},${c.path.horizon[i]/RAD},${c.path.smooth[i]/RAD}")
+                if ride { rows.push_str(",${c.path.ride[i]/RAD}") }
+                rows.push_str("\n")
+                if rows.len() > 60000 {
+                    std.sys.Stdio.write_out(rows.view_of())?
+                    rows.clear()
+                }
+            }
+            std.sys.Stdio.write_out(rows.view_of())?
+        } else {
+            let elapsed = std.perf.now_ns() - begin
+            print_line("{\"video\":${std.json.encode(c.video)},\"measured\":${c.cam.measured},\"load_ns\":$elapsed}")?
+        }
+        return
+    }
+    let text = read_json(args[1])?
+    let project = if command == "import" {
+        import_rosmo(text) catch { std.json.Bad { .. } => fail .Project, _ => ? }
+    } else { std.json.decode<Project>(text) catch { _ => fail .Project } }
+    if command=="match-seam" && args.len()==4 {
+        let result=save_alignment(project,args[2],args[3]) catch { std.json.Bad { .. } => fail .Project, _ => ? }
+        print_line(result)?
+        return
+    }
+    let render_only=command=="export" || command=="playback" || command=="still" || command=="motion" || command=="seams"
+    let clip=load_selected(project.source,if command=="seams" { .Some(0) }
+        else if render_only { .Some(project.edit.level) } else { .None })?
+    validate(project, clip.video.frames)?
+    if command=="motion-report" && args.len()==2 {
+        print_line(std.json.encode(motion_report(project.edit,clip)))?
+        return
+    }
+    if command=="seams" {
+        review_seams(project,clip,args,2)?
+        return
+    }
+    if command=="scopes" && args.len()>=3 {
+        let frame=integer(args[2])?
+        let e=project.edit
+        if frame<e.start || frame>=e.end { fail .Frame }
+        let shot=Shot {project:project.clone(),rate:clip.video.rate,has_audio:clip.video.audio}
+        let t=Timeline {revision:project.revision,rate:shot.rate,clips:[shot],output:Output {format:e.format,size:e.size}}
+        scope_command(t,t.plan()?,frame-e.start,args,3)?
+        return
+    }
+    if command=="save-track" || command=="apply-track" {
+        track_file(project,clip,args) catch { std.json.Bad { .. } => fail .Project, _ => ? }
+        return
+    }
+    if (command=="track" && (args.len()==9 || args.len()==10)) || (command=="track-range" && args.len()==5) {
+        if project.revision==std.u64.MAX { fail .Revision }
+        let t=if command=="track-range" {
+            let boxes=std.json.decode<Vec<Selection>>(read_json(args[3])?) catch { _ => fail .Project }
+            range_track(project,clip,boxes,args[4])?
+        } else {
+            let box=normalized_box(args,3)?
+            let end=if args.len()==10 { integer(args[9])? } else { project.edit.end }
+            box_track(project,clip,box,end,args[8])?
+        }
+        if command=="track-range" { merge_range(mut project.edit,t)? }
+        else { insert_subject(mut project.edit,t)? }
+        validate(project,clip.video.frames)?
+        project.revision+=1
+        create(args[2],project)?
+        print_line(std.json.encode(follow_status(t)))?
+        return
+    }
+    if command == "show" {
+        print_line(std.json.encode(project))?
+        return
+    }
+    if command=="subjects" && args.len()==2 {
+        let list=Vec.new<FollowStatus>()
+        for t in project.edit.subjects { list.push(follow_status(t)) }
+        print_line(std.json.encode(list))?
+        return
+    }
+    if command == "motion" && args.len() == 2 {
+        // Camera-space plane normal lets an agent locate the actual
+        // nominal lens boundary, even in a rolling or keyframed view.
+        print_line("frame,time_ns,yaw,pitch,roll,fov,seam_x,seam_y,seam_z")?
+        let e = project.edit
+        let rows = std.bytes.Bytes.with_capacity(65536)
+        for i in e.start..e.end {
+            let v = e.lens(clip.path,i,Layer {}).camera
+            let q = e.pose(clip.path,clip.cam,i).mul(v.orientation())
+            let n = q.conjugate().mul_vec3(math.Vec3.Y)
+            let ns = clip.video.rate.ns(i-e.start)?
+            rows.push_str("$i,$ns,${v.yaw},${v.pitch},${v.roll},${v.fov},${n.x},${n.y},${n.z}\n")
+            if rows.len() > 60000 {
+                std.sys.Stdio.write_out(rows.view_of())?
+                rows.clear()
+            }
+        }
+        std.sys.Stdio.write_out(rows.view_of())?
+        return
+    }
+    if command == "save-view" || command == "save-look" {
+        if command=="save-look" && args.len()==3 && args[2].ends_with(".rosmolook") {
+            print_line(save_portable_look(project.edit,args[2])?)?
+            return
+        }
+        let preset = if command == "save-view" {
+            if args.len() != 4 { fail .Usage }
+            std.json.encode(capture_view(project.edit,clip.path,integer(args[3])?)?)
+        } else {
+            if args.len() != 3 { fail .Usage }
+            std.json.encode(capture_look(project.edit))
+        }
+        if !args[2].ends_with(".json") { fail .Output }
+        write_new(args[2],preset)?
+        print_line(preset)?
+        return
+    }
+    if command == "import" || command == "bake" || command == "edit" ||
+       command == "apply-view" || command == "apply-look" || command=="apply-seam" {
+        if command == "import" {
+            if args.len() != 3 { fail .Usage }
+        } else if command=="apply-seam" {
+            if args.len()!=4 { fail .Usage }
+            let profile=std.json.decode<Alignment>(read_json(args[3])?) catch { _ => fail .Project }
+            let patch=with_alignment(project,profile,rig_signature(clip.cam))?
+            change(mut project,patch)?
+        } else if command == "apply-view" {
+            if args.len() != 5 || (args[4] != "angle" && args[4] != "path") { fail .Usage }
+            let preset = std.json.decode<ViewPreset>(read_json(args[3])?) catch { _ => fail .Project }
+            let patch = with_view(project,preset,args[4]=="path")?
+            change(mut project,patch)?
+        } else if command == "apply-look" {
+            if args.len() != 4 { fail .Usage }
+            let portable=args[3].ends_with(".rosmolook")
+            if !args[2].ends_with(".bosmo") || std.sys.Fs.exists(args[2])? { fail .Output }
+            let preset = if portable { load_portable_look(args[3],pack_folder(args[2])?)? } else {
+                std.json.decode<Look>(read_json(args[3])?) catch { _ => fail .Project }
+            }
+            let patch = with_look(project,preset)?
+            change(mut project,patch)?
+            if !portable { let _ = read_table(project.edit)? }
+        } else if command == "edit" {
+            if args.len() != 4 { fail .Usage }
+            let patch = read_json(args[3])?
+            let ops = std.json.decode<Changes>(patch) catch { _ => fail .Project }
+            if ops.level is .Some(level) {
+                if project.edit.level!=level && ops.subjects.is_none() && ops.edit.is_none() {
+                    rebase_subjects(mut project.edit,clip,level)?
+                }
+            }
+            change(mut project,ops)?
+        } else {
+            if args.len() != 4 || project.revision == std.u64.MAX { fail .Usage }
+            let degrees = std.num.parse_f64(args[3]) catch { _ => fail .Usage }
+            bake(mut project.edit,clip.path,degrees.to_f32())?
+            project.revision += 1
+        }
+        validate(project,clip.video.frames)?
+        create(args[2], project)?
+        print_line(std.json.encode(project))?
+        return
+    }
+    let start = project.edit.start
+    let count = project.edit.end - start
+    let report = if command == "still" && args.len() == 4 {
+        render(project, clip, integer(args[2])?, 1, .Still, args[3])?
+    } else if command == "playback" && args.len() == 4 {
+        render(project, clip, integer(args[2])?, integer(args[3])?, .Playback, "")?
+    } else if command == "export" && args.len() == 3 {
+        render(project, clip, start, count, .Export, args[2])?
+    } else { fail .Usage }
+    print_line("{\"render\":${std.json.encode(report)},\"total_ns\":${std.perf.now_ns() - begin}}")?
+}
+
+pub fn main() -> u8 {
+    provide { std.tasks.PoolTasks, std.sys.Host, ui.WindowHost, ui.MacUnsafeHost, Metal, Av,Panels, Writer, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let args = std.os.args()
+        if args.is_empty() { args.push("studio") }
+        if !args.is_empty() && args[0] == "agent" { args = args.slice(1, args.len()) }
+        if args.len()==1 && args[0]=="--version" {
+            std.sys.Stdio.eprintln("Bosmo 0.2.7")
+            return 0
+        }
+        if args.is_empty() || args[0] == "--help" {
+            std.sys.Stdio.eprintln("""
+            bosmo inspect INPUT.OSV [--ride]
+            bosmo path INPUT.OSV [--ride]
+            bosmo init INPUT.OSV PROJECT.bosmo
+            bosmo import INPUT.rosmo NEW.bosmo
+            bosmo show PROJECT.bosmo
+            bosmo subjects PROJECT.bosmo
+            bosmo save-track PROJECT.bosmo NEW.rosmotrack [FRAME]
+            bosmo apply-track PROJECT.bosmo NEW.bosmo PATH.rosmotrack
+            bosmo track PROJECT.bosmo NEW.bosmo FRAME LEFT TOP RIGHT BOTTOM MODEL.rosmoext [END]
+            bosmo track-range PROJECT.bosmo NEW.bosmo BOXES.json MODEL.rosmoext
+            bosmo motion PROJECT.bosmo
+            bosmo motion-report PROJECT.bosmo
+            bosmo timeline DIR motion-report|motion-plan INDEX
+            bosmo seams PROJECT.bosmo [SOURCE_FRAME [COUNT]]
+            bosmo timeline DIR seams INDEX [SOURCE_FRAME [COUNT]]
+            bosmo timeline DIR seam-plan INDEX [SOURCE_FRAME [COUNT]]
+            bosmo guide INPUT.OSV GUIDES.json MODEL.rosmoext > PROJECT.bosmo
+            bosmo guide-range INPUT.OSV GUIDES.json MODEL.rosmoext > PROJECT.bosmo
+            bosmo edit PROJECT.bosmo NEW.bosmo PATCH.json
+            bosmo bake PROJECT.bosmo NEW.bosmo TOLERANCE_DEGREES
+            bosmo save-view PROJECT.bosmo VIEW.json FRAME
+            bosmo apply-view PROJECT.bosmo NEW.bosmo VIEW.json angle|path
+            bosmo save-look PROJECT.bosmo LOOK.json|LOOK.rosmolook
+            bosmo apply-look PROJECT.bosmo NEW.bosmo LOOK.json|LOOK.rosmolook
+            bosmo still PROJECT.bosmo FRAME PREVIEW.png
+            bosmo playback PROJECT.bosmo FIRST COUNT
+            bosmo export PROJECT.bosmo OUTPUT.mp4
+            bosmo compare ROSMO_BIN BOSMO_BIN INPUT.rosmo
+            bosmo cadence RENDER.mp4
+            bosmo studio [DIR [FRAME] [--cut|--sound|--titles|--fx|--color|--rgb|--seam-map|--fixed-view|--gyro-bypass|--before-match] [--before-color] [--detail X_PERCENT Y_PERCENT] [--measure COUNT|--realtime COUNT] [--headless-render VIEW.png]]
+            bosmo scopes PROJECT.bosmo SOURCE_FRAME [X Y WIDTH HEIGHT]
+            bosmo timeline DIR scopes OUTPUT_FRAME [X Y WIDTH HEIGHT]
+            bosmo project create NAME [PARENT]
+            bosmo project open|scan|forget DIR
+            bosmo project link|unlink DIR VIDEO...
+            bosmo project recent
+            bosmo render-stdin NEW.mp4 < TIMELINE.json
+            bosmo mix-stdin NEW.m4a < TIMELINE.json
+            bosmo timeline DIR mix NEW.m4a
+            bosmo timeline DIR check-audio
+            bosmo timeline DIR verify MOVIE.mp4 [--decode]
+            bosmo compare-timeline ROSMO_BIN BOSMO_BIN ROSMO_DIR
+            bosmo timeline DIR [inspect|edit PATCH.json|import TIMELINE.json|map|markers]
+            bosmo timeline DIR camera OUTPUT_FRAME [INDEX]
+            bosmo timeline DIR save-look INDEX OUTPUT.rosmolook
+            bosmo timeline DIR save-view INDEX OUTPUT_FRAME OUTPUT.json
+            bosmo timeline DIR track REV INDEX OUTPUT_FRAME LEFT TOP RIGHT BOTTOM MODEL.rosmoext [SOURCE_END]
+            bosmo timeline DIR track-range REV INDEX BOXES.json MODEL.rosmoext
+            bosmo timeline DIR guide-range REV INDEX GUIDES.json MODEL.rosmoext
+            bosmo timeline DIR guide REV INDEX GUIDES.json MODEL.rosmoext
+            bosmo match-seam PROJECT.bosmo REFERENCE.mp4 NEW.json
+            bosmo apply-seam PROJECT.bosmo NEW.bosmo PROFILE.json
+            bosmo timeline DIR match-seam INDEX REFERENCE.mp4 NEW.json
+            bosmo timeline DIR srt OUTPUT.srt
+            bosmo timeline DIR [history|diff [redo]|undo REVISION|redo REVISION]
+            bosmo timeline DIR [playback FIRST COUNT|still FRAME OUTPUT.png|export OUTPUT.mp4 [--background] [--progress NEW.jsonl]]
+            """)
+            return 0
+        }
+        run(args) catch {
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("bosmo: I/O error at $path"); return 1 }
+            Issue.Unsupported => { std.sys.Stdio.eprintln("Unsupported Rosmo edit. See the import limits in BOSMO.md."); return 2 }
+            Issue.Revision => { std.sys.Stdio.eprintln("Edit revision does not match the project."); return 2 }
+            Issue.Frame => { std.sys.Stdio.eprintln("Frame or range outside this trim."); return 2 }
+            Issue.Output => { std.sys.Stdio.eprintln("Cannot publish output. Check the extension and choose a new file."); return 2 }
+            Issue.Canceled => { std.sys.Stdio.eprintln("Export canceled."); return 3 }
+            Issue.Verification => { std.sys.Stdio.eprintln("Export verification failed."); return 4 }
+            Issue.Reference => { std.sys.Stdio.eprintln("Reference must match the shot trim, aspect and frame rate."); return 5 }
+            Issue.Alignment => { std.sys.Stdio.eprintln("Cannot confirm a better seam. Check camera, view, trim and detail near the overlap."); return 6 }
+            e => { std.sys.Stdio.eprintln("bosmo: $e"); return 2 }
+        }
+        return 0
+    }
+}

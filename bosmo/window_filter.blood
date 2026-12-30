@@ -1,0 +1,93 @@
+namespace bosmo
+
+// The long exposure uses 1 + c + (1 - c²)/4, where c = cos(phase).
+// Equivalently 1.125 + cos(phase) - 0.125 cos(2 phase). Keep both
+// harmonics in a sliding sum. Work per sample no longer grows with fps.
+// Double precision prevents drift from repeated rotations of the basis.
+@derive(Copy)
+priv struct Rotor { c:f64,s:f64,cc:f64,ss:f64 }
+
+priv fn rotor(angle:f64) -> Rotor {
+    let c=std.f64.cos(angle)
+    let s=std.f64.sin(angle)
+    Rotor {c,s,cc:c*c-s*s,ss:2.0*s*c}
+}
+
+@derive(Copy)
+priv struct Moments { mass:f64=0.0,x:f64=0.0,y:f64=0.0,u:f64=0.0,v:f64=0.0 }
+
+priv fn advance_sum(mut a:Moments,rotation:Rotor,front:Rotor,back:Rotor,left:f64,right:f64) {
+    let x=a.x-left*front.c
+    let y=a.y-left*front.s
+    let u=a.u-left*front.cc
+    let v=a.v-left*front.ss
+    a.mass+=right-left
+    a.x=x*rotation.c+y*rotation.s+right*back.c
+    a.y=y*rotation.c-x*rotation.s+right*back.s
+    a.u=u*rotation.cc+v*rotation.ss+right*back.cc
+    a.v=v*rotation.cc-u*rotation.ss+right*back.ss
+}
+
+priv fn harmonic(a:Moments) -> f64 {
+    1.125*a.mass+a.x-0.125*a.u
+}
+
+priv fn window_filter(raw:[f32],weights:[f32],lean:[f32],fps:f32,seconds:f32,delay:f32) -> Vec<f32> {
+    let span=std.num.max(1.0,seconds*fps).to_f64()
+    let lag=(delay*fps).to_f64()
+    let before=(span+lag).to_u64()
+    let after=(span-lag).to_u64()
+    let omega=std.f64.PI/span
+    let rotation=rotor(omega)
+    let front=rotor((lag-before.to_f64())*omega)
+    let back=rotor((lag+after.to_f64())*omega)
+    let weight=Moments {}
+    let value=Moments {}
+    let extra=Moments {}
+    let turn=Moments {}
+    let result=Vec.with_capacity<f32>(raw.len())
+    let short=weights.is_empty()
+    // Prime with clamped endpoints. Restart periodically to bound roundoff
+    // for hour-long recordings and long uninterrupted revolutions.
+    for i in 0..raw.len() {
+        let reset=i%8192==0
+        if reset {
+            weight=Moments {}
+            value=Moments {}
+            extra=Moments {}
+            turn=Moments {}
+        }
+        let steps=if reset { before+after+1 } else { 1 }
+        for k in 0..steps {
+            let j=if reset { i+k-std.num.min(i+k,before) } else { i+after }
+            let b=std.num.min(raw.len()-1,j)
+            let a=i-std.num.min(i,before+1)
+            let low=if reset { 0.0 } else if short { 1.0 } else { weights[a].to_f64() }
+            let high=if short { 1.0 } else { weights[b].to_f64() }
+            let x=raw[a].to_f64()
+            let y=raw[b].to_f64()
+            advance_sum(mut value,rotation,front,back,low*x,high*y)
+            if !short {
+                advance_sum(mut weight,rotation,front,back,low,high)
+                if !lean.is_empty() {
+                    let l=low*lean[a].to_f64()
+                    let h=high*lean[b].to_f64()
+                    advance_sum(mut extra,rotation,front,back,l,h)
+                    advance_sum(mut turn,rotation,front,back,l*x,h*y)
+                }
+            } else if reset {
+                advance_sum(mut weight,rotation,front,back,0.0,1.0)
+            }
+        }
+        if short { result.push(((value.mass+value.x)/(weight.mass+weight.x)).to_f32()) }
+        else {
+            let sum=harmonic(weight)
+            let center=harmonic(value)/sum
+            let added=harmonic(extra)
+            let change=(harmonic(turn)-center*added)/(sum+added)
+            let cap=1.5*RAD
+            result.push(center.to_f32()+cap*std.f32.tanh(change.to_f32()/cap))
+        }
+    }
+    result
+}

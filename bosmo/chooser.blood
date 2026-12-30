@@ -1,0 +1,85 @@
+namespace bosmo
+
+priv fn choose(files: bool,base: str) -> Vec<str> needs { Metal,Av,Panels } fails { Issue } {
+    choose_files(files,base,false)?
+}
+
+priv fn choose_files(files: bool,base: str,model:bool) -> Vec<str> needs { Metal,Av,Panels } fails { Issue } {
+    select_files(files,base,model,false,false)?
+}
+
+priv fn select_files(files:bool,base:str,model:bool,look:bool,view:bool,asset:AssetAction = .Default) -> Vec<str> needs { Metal,Av,Panels } fails { Issue } {
+    let pool=Metal.push()
+    defer Metal.pop(pool)
+    let panel=Panels.picker(Panels.picker_type())
+    Panels.files(panel,files)
+    Panels.directories(panel,!files)
+    Panels.multi(panel,files && !model && !look && !view && asset is .Default)
+    Panels.allow_create(panel,!files)
+    Panels.prompt(panel,if asset is .Music { ns(c"Add soundtrack") } else if asset is .Captions { ns(c"Import SRT") }
+        else if asset is .Recording { ns(c"Relink recording") }
+        else if asset is .Reference { ns(c"Match movie with same trim and view") }
+        else if asset is .Seam { ns(c"Apply seam match JSON") }
+        else if view { ns(c"Apply gyro view JSON") } else if look { ns(c"Apply .rosmolook or .cube") } else if model { ns(c"Choose .rosmoext model") }
+        else if files { ns(c"Link recordings") } else { ns(c"Open project") })
+    if !base.is_empty() {
+        provide { std.mem.Arena } {
+            let p=std.ffi.CStr.from_str(base) catch { _ => fail .Project }
+            Panels.directory(panel,Av.url(Av.url_type(),ns(p)))
+        }
+    }
+    if Panels.modal(panel)!=1 { return [] }
+    let urls=Panels.urls(panel)
+    let names=Vec.new<str>()
+    let data=Vec.filled<u8>(8192,0)
+    for i in 0..Av.count(urls) {
+        let .Some(path)=Av.path(Av.at(urls,i)) else { fail .Project }
+        if Av.utf8(path,mut data.view_of_mut(),8192,0x08000100u32)==0 { fail .Project }
+        let n=for j in 0..data.len() { if data[j]==0 { break j } } else { data.len() }
+        let text=std.text.from_utf8_slice(data.slice(0,n).view_of()) catch { _ => fail .Project }
+        names.push(move text)
+    }
+    names
+}
+
+priv fn open_folder(mut s: Studio,root: str) needs { std.sys.Fs,std.sys.Env }
+    fails { std.sys.IoError,Issue,std.json.Bad } {
+    let folder=scan_folder(root)?
+    let t=open_sequence("$root/.bosmo/timeline.json")?
+    let recent=recent_projects("open",root,folder.videos.len())?
+    refresh(mut s,move t)?
+    s.inspection=Inspection {}
+    s.playing=false
+    s.frame=0
+    s.name=std.path.file_name(root) ?? "Project"
+    s.pane=if s.spans.is_empty() { 1 } else { 0 }
+    s.recent=recent
+    s.folder=folder
+}
+
+priv fn browse(mut s: Studio,c: Control) -> bool needs { std.sys.Fs,std.sys.Env,Metal,Av,Panels }
+    fails { std.sys.IoError,Issue,std.json.Bad } {
+    if c is .RecentFolder {index} {
+        if index>=s.recent.len() { fail .Frame }
+        let root=s.recent[index].root.clone()
+        open_folder(mut s,root)?
+        return true
+    }
+    if c is .OpenFolder {create} {
+        let base=if create { "${home()?}/Documents/Bosmo" } else { "" }
+        if create { std.sys.Fs.make_dir_all(base)? }
+        let chosen=choose(false,base)?
+        if chosen.is_empty() { return false }
+        open_folder(mut s,std.sys.Fs.resolve(chosen[0])?)?
+        return true
+    }
+    let root=s.folder.root.clone()
+    if c is .Link {
+        let paths=choose(true,root)?
+        if paths.is_empty() { return false }
+        s.folder=update_links(root,paths,false)?
+    } else { s.folder=scan_folder(root)? }
+    s.recent=recent_projects("open",root,s.folder.videos.len())?
+    s.pane=1
+    false
+}

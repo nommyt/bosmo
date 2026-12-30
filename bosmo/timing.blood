@@ -1,0 +1,101 @@
+namespace bosmo
+
+/// Speed knots are at absolute source boundaries. Keep the original clock
+/// through a split so the two halves share one cadence, including ramps.
+@derive(std.Json,Copy)
+@std.Json(deny_unknown_fields)
+pub struct Knot { pub frame: u64, pub speed: f64 }
+
+priv fn point_list(start: u64, end: u64, percentages: [u64], rates: [f64]) -> Vec<Knot> {
+    let points = Vec.new<Knot>()
+    for i in 0..rates.len() {
+        let frame = start+((end-start)*percentages[i]+50)/100
+        points.push(Knot { frame, speed: rates[i] })
+    }
+    points
+}
+
+pub fn ramp(name: str, start: u64, end: u64) -> Vec<Knot> fails { Issue } {
+    if start >= end || end > 2000000 { fail .Timing }
+    match name {
+        "ramp_up" => point_list(start,end,[0,20,90,100],[1.0,1.0,4.0,4.0])
+        "ramp_down" => point_list(start,end,[0,10,80,100],[4.0,4.0,1.0,1.0])
+        "highlight" => point_list(start,end,[0,35,45,55,65,100],[3.0,1.0,0.5,0.5,1.0,3.0])
+        "rush" => point_list(start,end,[0,15,45,55,85,100],[1.0,1.0,6.0,6.0,1.0,1.0])
+        "montage" => point_list(start,end,[0,22,35,60,75,100],[1.0,3.0,0.5,1.0,4.0,1.0])
+        "pulse" => point_list(start,end,[0,20,40,60,80,100],[1.0,4.0,1.0,4.0,1.0,1.0])
+        _ => fail .Unsupported
+    }
+}
+
+pub fn Rate.value(r: Rate) -> f64 { r.num.to_f64()/r.den.to_f64() }
+
+/// Integrate the linear speed in output time. Use the stable inverse
+/// 2*distance/(v0+v1) for a partial interval and for equal speeds.
+pub fn Shot.elapsed(s: Shot, x: f64) -> f64 {
+    if s.curve.is_empty() { return x/s.speed }
+    let a = s.curve[0]
+    if x <= a.frame.to_f64() { return (x-a.frame.to_f64())/a.speed }
+    let t: f64 = 0.0
+    for i in 1..s.curve.len() {
+        let b = s.curve[i]
+        let distance = (b.frame-a.frame).to_f64()
+        if x < b.frame.to_f64() {
+            let dx = x-a.frame.to_f64()
+            let v = std.f64.sqrt(a.speed*a.speed+(b.speed*b.speed-a.speed*a.speed)*(dx/distance))
+            return t+2.0*dx/(a.speed+v)
+        }
+        t += 2.0*distance/(a.speed+b.speed)
+        a = b
+    }
+    t+(x-a.frame.to_f64())/a.speed
+}
+
+pub fn Shot.position(s: Shot, time: f64) -> f64 {
+    if s.curve.is_empty() { return time*s.speed }
+    let a = s.curve[0]
+    let t = time
+    if t <= 0.0 { return a.frame.to_f64()+t*a.speed }
+    for i in 1..s.curve.len() {
+        let b = s.curve[i]
+        let duration = 2.0*(b.frame-a.frame).to_f64()/(a.speed+b.speed)
+        if t < duration { return a.frame.to_f64()+t*(a.speed+0.5*(b.speed-a.speed)*t/duration) }
+        t -= duration
+        a = b
+    }
+    a.frame.to_f64()+t*a.speed
+}
+
+priv fn tick(s: Shot, frame: u64, rate: Rate) -> f64 {
+    if s.curve.is_empty() {
+        return std.f64.round(frame.to_f64()*rate.value()/(s.rate.value()*s.speed))
+    }
+    std.f64.floor(s.elapsed(frame.to_f64())*rate.value()/s.rate.value()+0.5)
+}
+
+pub fn Shot.duration(s: Shot, rate: Rate) -> u64 {
+    let e = s.project.edit
+    (tick(s,e.end,rate)-tick(s,e.start,rate)).to_u64()
+}
+
+pub fn Shot.sample(s: Shot, local: u64, rate: Rate) -> u64 {
+    let e = s.project.edit
+    let t = tick(s,e.start,rate)+local.to_f64()
+    let src = if !s.curve.is_empty() {
+        std.f64.floor(s.position((t+0.5)*s.rate.value()/rate.value())-0.0000001)
+    } else if s.speed == 1.0 {
+        std.f64.round(t*s.rate.value()/rate.value())
+    } else { std.f64.floor((t+0.5)*(s.rate.value()*s.speed/rate.value())) }
+    std.num.clamp(src,e.start.to_f64(),(e.end-1).to_f64()).to_u64()
+}
+
+pub fn Shot.timing(s: Shot) fails { Issue } {
+    if !(s.rate.den > 0 && s.rate.num <= 2147483647 && s.rate.value() >= 1.0 && s.rate.value() <= 240.0 &&
+        s.speed >= 0.25 && s.speed <= 8.0 && s.volume >= 0.0 && s.volume <= 200.0) { fail .Timing }
+    if !s.curve.is_empty() && (s.speed != 1.0 || s.curve.len() < 2 || s.curve.len() > 32) { fail .Timing }
+    for k in 0..s.curve.len() {
+        let p = s.curve[k]
+        if !(p.speed >= 0.25 && p.speed <= 8.0) || p.frame > s.project.frames ||
+            (k>0 && p.frame <= s.curve[k-1].frame) { fail .Timing }
+    }
+}

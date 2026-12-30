@@ -1,0 +1,272 @@
+namespace bosmo
+
+priv fn import_sequence(data: str, root: str) -> Timeline
+    needs { std.sys.Fs } fails { std.sys.IoError,std.json.Bad,Issue } {
+    let doc = std.json.Cursor.new(data)
+    if doc.field("version")?.as_u64()? != 1 { fail .Project }
+    let t = Timeline { revision:1,output:output_settings(doc.field("output")?,Output {})? }
+    if doc.opt_field("marks")? is .Some(m) { t.marks=m.decode<Vec<Marker>>()? }
+    t.hide_captions=doc.bool_or("hide_captions",false)?
+    if doc.opt_field("captions")? is .Some(c) { t.captions=c.decode<Vec<Caption>>()? }
+    let clips = doc.field("clips")?
+    while clips.next_elem()? is .Some(c) {
+        if t.clips.len()>=512 { fail .Project }
+        let edit = import_edit(c.field("edit")?)?
+        edit.start = c.field("start")?.as_u64()?
+        edit.end = c.field("end")?.as_u64()?
+        let p = Project {
+            source:source_file(root,c.field("source")?.as_str()?)?
+            frames:c.field("frames")?.as_u64()?,edit
+        }
+        let s = checked_shot(move p)?
+        if std.f64.abs(s.rate.value()-c.field("fps")?.as_f64()?) > 0.0001 { fail .Timing }
+        s.speed = c.f64_or("speed",1.0)?
+        if c.opt_field("curve")? is .Some(v) { s.curve = knots(v)? }
+        s.volume = c.f64_or("volume",100.0)?
+        s.join = c.field("join")?.decode<Join>()?
+        if t.clips.is_empty() { t.rate = s.rate }
+        t.clips.push(s)
+    }
+    let fps = doc.field("fps")?.as_f64()?
+    if std.f64.abs(t.rate.value()-fps)>0.0001 {
+        let found = for s in t.clips {
+            if std.f64.abs(s.rate.value()-fps)<=0.0001 { t.rate = s.rate; break true }
+        } else { false }
+        if !found { fail .Timing }
+    }
+    if doc.opt_field("music")? is .Some(m) {
+        if !(m.kind()? is .Null) {
+            let song = m.decode<Song>()?
+            song.path = source_file(root,song.path)?
+            t.music.push(song)
+        }
+    }
+    if doc.opt_field("more_music")? is .Some(items) {
+        let more = items
+        while more.next_elem()? is .Some(item) {
+            let song = item.decode<Song>()?
+            song.path = source_file(root,song.path)?
+            t.music.push(song)
+        }
+    }
+    let _ = t.plan()?
+    t
+}
+
+priv fn batch_input(path: str) -> str needs { std.sys.Fs,std.sys.Stdio } fails { std.sys.IoError,Issue } {
+    if path!="-" { return read_json(path)? }
+    let data = std.sys.Stdio.read_all_bytes(16000000)?
+    data.to_str() catch { _ => fail .Project }
+}
+
+priv fn open_sequence(path: str) -> Timeline needs { std.sys.Fs } fails { std.sys.IoError,Issue,std.json.Bad } {
+    if !std.sys.Fs.exists(path)? { return Timeline {} }
+    let t = std.json.decode<Timeline>(read_json(path)?)?
+    let _ = t.plan()?
+    t
+}
+
+priv fn save_sequence(root: str, cmd: str, file: str) -> Timeline
+    needs { std.sys.Fs,std.sys.Stdio,std.sys.Process } fails { std.sys.IoError,Issue,std.json.Bad } {
+    let replay = cmd=="undo" || cmd=="redo"
+    let data = if replay { "" } else if cmd=="studio" { file.clone() } else { batch_input(file)? }
+    if !replay {
+        let cursor = std.json.Cursor.new(data)
+        cursor.skip_value()?
+        if !cursor.at_end() { fail .Project }
+    }
+    let dir = local_metadata(root)?
+    let path = "$dir/timeline.json"
+    std.sys.Fs.make_dir_all(dir)?
+    let fd = std.sys.Fs.open("$dir/timeline.lock",.ReadWriteCreate)?
+    defer { std.sys.Fs.close(move fd) ?? () }
+    std.sys.Fs.lock(fd,.Exclusive)?
+    let old = open_sequence(path)?
+    let edits = "$dir/edits"
+    let j = journal(edits,old)?
+    let expired = Vec.new<u64>()
+    let action = cmd.clone()
+    if !replay {
+        for entry in j.redo { expired.push(entry.revision) }
+        j.redo.clear()
+    }
+    let t = if replay {
+        if integer(file)?!=old.revision { fail .Revision }
+        let s = pop_step(mut j,cmd=="redo")?
+        let candidate = old.clone()
+        restore(mut candidate,load_step(edits,s)?)?
+        expired.push(s.revision)
+        action = s.action.clone()
+        candidate
+    } else if cmd == "import" {
+        if std.sys.Fs.exists(path)? { fail .Revision }
+        let parent = std.path.parent(std.sys.Fs.resolve(file)?) ?? root
+        let origin = if parent.ends_with("/.rosmo") { std.path.parent(parent) ?? root } else { parent }
+        import_sequence(data,origin)?
+    } else {
+        let candidate = old.clone()
+        apply_batch(mut candidate,root,data)?
+        let ops = std.json.Cursor.new(data).field("ops")?
+        let .Some(first) = ops.next_elem()? else { fail .Project }
+        action = first.field("op")?.as_str()?
+        if ops.next_elem()?.is_some() { action.push(" + batch") }
+        candidate
+    }
+    publish(edits,path,old,t,mut j,action,cmd=="undo",mut expired)?
+    t
+}
+
+@derive(std.Json)
+priv struct Summary {
+    version: u64 = 1
+    revision: u64
+    frames: u64
+    rate: Rate
+    seconds: f64
+    output: Output
+    clips: Vec<Span>
+    layers: u64
+    captions: u64
+}
+
+priv fn timeline(args: Vec<str>) needs { std.tasks.Tasks, std.sys.Fs,std.sys.Stdio,std.sys.Process,std.sys.Env,std.sys.Clock,Metal,Av,Writer,objc.BlockRuntime }
+    fails { std.sys.IoError,std.json.Bad,Issue } {
+    let root = std.sys.Fs.resolve(args[1])?
+    if !(std.sys.Fs.stat(root)?.kind is .Dir) { fail .Project }
+    let _=local_metadata(root)?
+    let cmd = if args.len()>=3 { args[2] } else { "summary" }
+    if cmd=="history" || cmd=="diff" {
+        if args.len()!=3 && !(cmd=="diff" && args.len()==4 && args[3]=="redo") { fail .Usage }
+        let dir = "$root/.bosmo"
+        std.sys.Fs.make_dir_all(dir)?
+        let fd = std.sys.Fs.open("$dir/timeline.lock",.ReadWriteCreate)?
+        defer { std.sys.Fs.close(move fd) ?? () }
+        std.sys.Fs.lock(fd,.Shared)?
+        let t = open_sequence("$dir/timeline.json")?
+        let j = journal("$dir/edits",t)?
+        if cmd=="history" { print_line(std.json.encode(j))? }
+        else {
+            let s = pop_step(mut j,args.len()==4)?
+            let delta = load_step("$dir/edits",s)?
+            print_line("{\"revision\":${j.revision},\"action\":${std.json.encode(s.action)},\"restore\":${std.json.encode(delta)}}")?
+        }
+        return
+    }
+    let saving = cmd=="edit" || cmd=="import" || cmd=="undo" || cmd=="redo"
+    let t = if saving {
+        if args.len()!=4 { fail .Usage }
+        save_sequence(root,cmd,args[3])?
+    } else { open_sequence("$root/.bosmo/timeline.json")? }
+    let spans = t.plan()?
+    let n = total(spans)
+    if cmd=="verify" && (args.len()==4 || (args.len()==5 && args[4]=="--decode")) {
+        let report=verify_export(t,n,args[3],args.len()==5)?
+        print_line(std.json.encode(report))?
+        if !report.ok { fail .Verification }
+        return
+    }
+    if cmd=="match-seam" && args.len()==6 {
+        let i=integer(args[3])?
+        let p=alignment_shot(t,i)?
+        print_line(save_alignment(p,args[4],args[5])?)?
+        return
+    }
+    if cmd=="motion-report" || cmd=="motion-plan" {
+        if args.len()!=4 { fail .Usage }
+        print_line(motion_query(t,spans,integer(args[3])?,cmd=="motion-plan")?)?
+        return
+    }
+    if cmd=="seams" || cmd=="seam-plan" {
+        if args.len()<4 { fail .Usage }
+        let i=integer(args[3])?
+        if i>=t.clips.len() { fail .Frame }
+        let shot=t.clips[i]
+        let clip=load_selected(shot.project.source,.Some(0))?
+        if shot.project.frames!=clip.video.frames || shot.rate!=clip.video.rate { fail .Timing }
+        if cmd=="seam-plan" {
+            let rows=measure_seams(shot.project,clip,args,4)?
+            print_line(seam_plan(t,spans,i,move rows))?
+        } else { review_seams(shot.project,clip,args,4)? }
+        return
+    }
+    if cmd=="scopes" && args.len()>=4 {
+        scope_command(t,spans,integer(args[3])?,args,4)?
+        return
+    }
+    if cmd=="save-look" && args.len()==5 {
+        let i=integer(args[3])?
+        if i>=t.clips.len() || !args[4].ends_with(".rosmolook") { fail .Usage }
+        print_line(save_portable_look(t.clips[i].project.edit,args[4])?)?
+        return
+    }
+    if cmd=="save-view" && args.len()==6 {
+        let preset=view_file(t,spans,integer(args[3])?,integer(args[4])?,args[5])?
+        print_line(std.json.encode(preset))?
+        return
+    }
+    if cmd=="track" || cmd=="guide" || cmd=="track-range" || cmd=="guide-range" {
+        track_shot(t,spans,root,args)?
+        return
+    }
+    if cmd == "summary" || cmd=="show" || saving {
+        print_line(std.json.encode(Summary {
+            revision:t.revision,frames:n,rate:t.rate,seconds:n.to_f64()/t.rate.value()
+            output:t.output.clone(),clips:spans,layers:t.music.len(),captions:t.captions.len()
+        }))?
+    } else if cmd=="inspect" { print_line(std.json.encode(t))? }
+    else if cmd=="check-audio" && args.len()==3 { check_audio(t,spans)? }
+    else if cmd=="mix" && args.len()==4 {
+        let mix=save_mix(t,spans,args[3])?
+        mix.revision=.Some(t.revision)
+        print_line(std.json.encode(mix))?
+    }
+    else if cmd=="export" && (args.len()==5 || args.len()==7) && args[4]=="--background" {
+        if !args[3].ends_with(".mp4") { fail .Output }
+        if args.len()==7 && (args[5]!="--progress" || args[6].is_empty()) { fail .Usage }
+        let progress=if args.len()==7 { args[6].clone() } else { "" }
+        let pid=detach_job(start_job(t,args[3],progress)?)?
+        print_line("{\"pid\":$pid,\"revision\":${t.revision},\"frames\":$n,\"output\":${std.json.encode(args[3])}}")?
+    }
+    else if cmd=="markers" { print_line(std.json.encode(markers(t,spans)))? }
+    else if cmd=="srt" && args.len()==4 {
+        let (srt,count)=subtitles(t,n)?
+        if !args[3].ends_with(".srt") { fail .Usage }
+        write_new(args[3],srt)?
+        print_line("{\"revision\":${t.revision},\"captions\":$count}")?
+    }
+    else if cmd=="camera" && (args.len()==4 || args.len()==5) {
+        let f = integer(args[3])?
+        let preferred: Option<u64> = if args.len()==5 { .Some(integer(args[4])?) } else { .None }
+        print_line(std.json.encode(playhead(t,spans,f,preferred)?))?
+    }
+    else if cmd=="map" {
+        print_line("frame,shot,source_frame,phase")?
+        let rows = std.bytes.Bytes.with_capacity(65536)
+        let first: u64 = 0
+        for f in 0..n {
+            if f==spans[first].end { first+=1 }
+            let layer = outgoing(spans[first],f)
+            let phase = layer.phase
+            for i in first..first+1+layer.side {
+                let span = spans[i]
+                let source = t.clips[i].sample(f-span.start,t.rate)
+                rows.push_str("$f,$i,$source,$phase\n")
+                if rows.len()>60000 { std.sys.Stdio.write_out(rows.view_of())?; rows.clear() }
+            }
+        }
+        std.sys.Stdio.write_out(rows.view_of())?
+    } else {
+        let start = std.perf.now_ns()
+        let result = if cmd=="playback" && args.len()==5 {
+            sequence_picture(t,spans,integer(args[3])?,integer(args[4])?,.Playback,"")?
+        } else if cmd=="still" && args.len()==5 {
+            sequence_output(t,spans,integer(args[3])?,.Still,args[4])?
+        } else if cmd=="export" && args.len()==6 && args[4]=="--progress" && !args[5].is_empty() {
+            check_log(args[5])?
+            sequence_output(t,spans,0,.Export,args[3],args[5])?
+        } else if cmd=="export" && (args.len()==3 || args.len()==4) {
+            sequence_output(t,spans,0,.Export,if args.len()==4 { args[3] } else { "$root/Timeline-bosmo.mp4" })?
+        } else { fail .Usage }
+        print_line("{\"render\":${std.json.encode(result)},\"total_ns\":${std.perf.now_ns()-start}}")?
+    }
+}

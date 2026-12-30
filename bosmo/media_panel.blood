@@ -1,0 +1,170 @@
+namespace bosmo
+
+priv fn brief(text: str,n: u64) -> str {
+    if text.len()<=n { return text.clone() }
+    let label=""
+    let i:u64=0
+    for ch:u32 in text.chars() {
+        if i>=n { label.push("…");break }
+        std.text.push_scalar(mut label,ch)
+        i+=1
+    }
+    label
+}
+
+priv fn clip_label(name: str) -> (str,str) {
+    if name.starts_with("CAM_") && name.len()>19 {
+        let stamp=for i in 4..18 {
+            if !std.text.is_ascii_digit(name.byte(i)) { break false }
+        } else { name.byte(18)==95 }
+        if stamp {
+            let title=brief(name[19..name.len()].clone(),22)
+            return (title.clone(),
+                "${name[4..8]}-${name[8..10]}-${name[10..12]}    ${name[12..14]}:${name[14..16]}:${name[16..18]}")
+        }
+    }
+    (brief(name,22),"Recording")
+}
+
+// Snap a dragged source to the nearest visible cut. Spans in a transition
+// overlap. Use the start of the incoming shot, just as the playhead does.
+priv fn insertion(spans: [Span],ratio: f32) -> u64 {
+    let n=total(spans)
+    let f=std.num.clamp(ratio,0.0,1.0)*n.to_f32()
+    for i in 0..spans.len() {
+        let b=if i+1<spans.len() { spans[i+1].start } else { n }
+        if f<(spans[i].start+b).to_f32()*0.5 { return i }
+    }
+    spans.len()
+}
+
+priv fn file_item(s: Studio,mut v: ui.View<Control>,id: u64) {
+    let item=s.folder.videos[id]
+    let (name,stamp)=clip_label(item.name)
+    let ready=item.available && item.osv
+    let caption=if !item.available { "Offline" } else if !item.osv { "Requires Rosmo" }
+        else if item.linked { "Linked" } else { brief(stamp,10) }
+    let tile=v.style(ui.Style { bg:.Some(ink(0x252932)),hover_bg:.Some(ink(0x333b47)),
+        pressed_bg:.Some(ink(0x3a4651)),radius:6.0 })
+    v.row("file$id",ui.Box { style:tile,h:.Fixed {pt:56.0},gap:8.0,align:.Center,pad:ui.Insets.all(7.0) }) { v =>
+        if has_cover(s,id) { v.image("cover",ui.Size {w:72.0,h:40.5},ui.ImageId.external(cover_slot(id))) }
+        else { v.rect("loading",ui.Box { w:.Fixed {pt:72.0},h:.Fixed {pt:40.5},style:panel(mut v,0x121519,3.0) }) }
+        v.col("meta",ui.Box { gap:3.0,w:.Fixed {pt:112.0} }) { v =>
+            v.text("name",brief(name,14),face(mut v,13.0,0xf3f4f6,ui.FACE_SEMIBOLD))
+            v.text("detail",caption,face(mut v,11.0,0xa5aebe,ui.FACE_MEDIUM))
+        }
+        if ready { v.text("plus","+",face(mut v,20.0,0xffb34a,ui.FACE_MEDIUM)) }
+    }
+    if ready {
+        let count=s.spans.len()
+        let vp=v.vp()
+        v.on_drag { e =>
+            let over=e.y>=vp.h-135.0 && e.y<=vp.h-16.0 && e.x>=24.0 && e.x<vp.w-24.0
+            let at=insertion(s.spans,(e.x-32.0)/(vp.w-64.0))
+            let click=std.f32.abs(e.dx)<5.0 && std.f32.abs(e.dy)<5.0
+            if e.kind is .End && (click || over || count==0) {
+                .Some(.Insert {media:id,at:if click { count } else { at }})
+            } else if e.kind is .Move && over { .Some(.Hover {at:.Some(at)}) }
+            else { .Some(.Hover {at:.None}) }
+        }
+    }
+}
+
+priv fn folder_panel(s: Studio,mut v: ui.View<Control>) {
+    let hint=face(mut v,12.0,0xaab3bf,ui.FACE_MEDIUM)
+    let title=face(mut v,18.0,0xf6f7fa,ui.FACE_USER)
+    let projects=s.pane==2
+    let page=std.num.min(s.page,(s.folder.videos.len()-std.num.min(1,s.folder.videos.len()))/PAGE)
+    let start=page*PAGE
+    let end=std.num.min(start+PAGE,s.folder.videos.len())
+    v.col("browser",ui.Box { w:.Fixed {pt:280.0},h:.Fill,pad:ui.Insets.all(18.0),
+        gap:12.0,style:panel(mut v,0x1a1d22,8.0) }) { v =>
+        if projects {
+            v.text("title","Projects",title)
+            tool(mut v,"open","Open folder…",244.0,true,.OpenFolder { create:false })
+            tool(mut v,"new","New in Documents…",244.0,false,.OpenFolder { create:true })
+            v.text("recent","RECENT FOLDERS",hint)
+            v.scroll("recent-list",ui.Box { h:.Fill,gap:8.0 }) { v =>
+                for i in 0..s.recent.len() {
+                    let row=s.recent[i]
+                    let name=std.path.file_name(row.root) ?? row.root
+                    tool(mut v,"recent$i","${brief(name,21)}   ·   ${row.count}",232.0,false,.RecentFolder {index:i})
+                }
+            }
+        } else {
+            v.row("heading",ui.Box { align:.Center,justify:.SpaceBetween }) { v =>
+                v.text("title","Media",title)
+                v.text("count","${s.folder.videos.len()} files",hint)
+            }
+            v.row("actions",ui.Box { gap:8.0 }) { v =>
+                tool(mut v,"link","+  Link videos…",146.0,true,.Link)
+                tool(mut v,"scan","Rescan",90.0,false,.Rescan)
+            }
+            v.text("help","Click to append or drag to a cut",hint)
+            if s.folder.videos.len()>PAGE {
+                v.row("pages",ui.Box { align:.Center,gap:12.0 }) { v =>
+                    tool(mut v,"previous","‹",40.0,false,.Page { id:page-std.num.min(page,1) })
+                    v.text("range","${start+1} – $end",hint)
+                    if end<s.folder.videos.len() { tool(mut v,"next","›",40.0,false,.Page {id:page+1}) }
+                }
+            }
+            v.scroll("media$page",ui.Box { h:.Fill,gap:6.0 }) { v =>
+                for i in start..end { file_item(s,mut v,i) }
+                if s.folder.videos.is_empty() { v.text("empty","No recordings in this folder",hint) }
+            }
+        }
+    }
+}
+
+
+priv fn contact_sheet(s: Studio,mut v: ui.View<Control>) {
+    let n=s.folder.videos.len()
+    let start=s.page*PAGE
+    let end=std.num.min(start+PAGE,n)
+    let vp=v.vp()
+    let width=(vp.w-32.0-3.0*14.0)/4.0
+    let height=std.num.max(108.0,std.num.min(width*9.0/16.0,(vp.h-286.0)/3.0))
+    let hint=face(mut v,12.0,0xb2bcca,ui.FACE_MEDIUM)
+    v.row("media-bar",ui.Box { gap:12.0,align:.Center,h:.Fixed {pt:40.0} }) { v =>
+        v.text("heading","Recordings",face(mut v,21.0,0xf4f6f9,ui.FACE_USER))
+        v.text("prompt","Select a clip to start the timeline",hint)
+        v.space()
+        if start>0 { tool(mut v,"prev","‹",38.0,false,.Page { id:s.page-1 }) }
+        v.text("range","${start+1} – $end   of   $n",hint)
+        if end<n { tool(mut v,"next","›",38.0,false,.Page { id:s.page+1 }) }
+        tool(mut v,"refresh","Rescan",74.0,false,.Rescan)
+        tool(mut v,"link","+ Link videos…",132.0,true,.Link)
+    }
+    for r in 0..3 {
+        if start+r*4>=end { break }
+        v.row("row$r",ui.Box { gap:14.0 }) { v =>
+            for j in 0..4 {
+                let id=start+r*4+j
+                if id>=end { break }
+                let item=s.folder.videos[id]
+                let (name,stamp)=clip_label(item.name)
+                let ready=item.osv && item.available
+                let status=if !item.available { "Offline" } else if !item.osv { "Requires Rosmo" } else { stamp }
+                let card=v.style(ui.Style { bg:.Some(ink(0x20242a)),hover_bg:.Some(ink(0x323b48)),
+                    pressed_bg:.Some(ink(0x404954)),radius:8.0 })
+                v.col("tile$id",ui.Box { style:card,w:.Fixed {pt:width},align:.Center }) { v =>
+                    v.row("poster",ui.Box { h:.Fixed {pt:height},align:.Center,justify:.Center,style:panel(mut v,0x08090c,6.0) }) { v =>
+                        if has_cover(s,id) {
+                            v.image("still",ui.Size { w:height*16.0/9.0,h:height },ui.ImageId.external(cover_slot(id)))
+                        } else {
+                            v.text("number",pad(id+1,2),face(mut v,24.0,0x7c8795,ui.FACE_MONO))
+                        }
+                    }
+                    v.row("label",ui.Box { h:.Fixed {pt:45.0},pad:ui.Insets.all(9.0),align:.Center }) { v =>
+                        v.col("title",ui.Box { gap:1.0,w:.Fill }) { v =>
+                            v.text("name",name,face(mut v,13.0,0xf1f4f8,ui.FACE_SEMIBOLD))
+                            v.text("stamp",status,face(mut v,11.0,0x9ca9b8,ui.FACE_MONO))
+                        }
+                        if ready { v.text("action","＋",face(mut v,17.0,0xffb34a,ui.FACE_MEDIUM)) }
+                    }
+                }
+                if ready { v.on_click(.Insert {media:id,at:0}) }
+            }
+        }
+    }
+}

@@ -1,0 +1,161 @@
+namespace bosmo
+
+@repr(C)
+@derive(Copy)
+pub struct Rect { x: f64=0.0,y: f64=0.0,w: f64,h: f64 }
+
+@derive(Copy)
+priv struct TitlePatch {
+    cue: u64
+    x: u64
+    y: u64
+    w: u64
+    h: u64
+    yellow: bool
+    mask: Handle
+}
+
+priv fn release_title(t: Option<TitlePatch>) needs { Metal } {
+    if t is .Some(patch) { Metal.release(patch.mask) }
+}
+
+priv fn update_title(mut canvas: Canvas,rows: [Caption],f: u64,device: Handle)
+    needs { Av,Metal } fails { Issue } {
+    let active=cue_at(rows,f)
+    if canvas.title is .Some(t) {
+        if active==.Some(t.cue) { return }
+        release_title(canvas.title.take())
+    }
+    if active is .Some(i) {
+        canvas.title=.Some(raster(rows[i],i,canvas.w,canvas.h,device)?)
+    }
+}
+
+priv fn shape_line(text: str,attributes: Handle) -> Handle needs { Av,Metal } fails { Issue } {
+    let s=provide { std.mem.Arena } {
+        let value = std.ffi.CStr.from_str(text) catch { _ => fail .Project }
+        Metal.text(Metal.string(),value)
+    }
+    let .Some(styled)=Av.styled(.None,s,attributes) else { fail .Project }
+    defer Av.release(styled)
+    let .Some(line)=Av.line(styled) else { fail .Project }
+    line
+}
+
+priv fn line_width(text: str,attributes: Handle) -> f64 needs { Av,Metal } fails { Issue } {
+    let line=shape_line(text,attributes)?
+    defer Av.release(line)
+    let a: f64=0.0
+    let b: f64=0.0
+    let c: f64=0.0
+    Av.measure(line,mut a,mut b,mut c)
+}
+
+priv fn wrapped(text: str,attributes: Handle,limit: f64) -> Vec<str>
+    needs { Av,Metal } fails { Issue } {
+    let out=Vec.new<str>()
+    for row in text.lines() {
+        if line_width(row,attributes)?<=limit { out.push(row.clone());continue }
+        let line=""
+        for word in row.split(" ") {
+            if word.is_empty() { continue }
+            if line.is_empty() { line=word.clone();continue }
+            let candidate="$line $word"
+            if line_width(candidate,attributes)?>limit {
+                out.push(line)
+                line=word.clone()
+            } else { line=candidate }
+        }
+        out.push(line)
+    }
+    out
+}
+
+priv fn raster(cue: Caption,index: u64,w: u64,h: u64,device: Handle) -> TitlePatch
+    needs { Av,Metal } fails { Issue } {
+    let style=cue.style
+    let size=std.num.min(w,h).to_f64()*style.size.to_f64()/100.0
+    let name=if style.look=="mono" { Metal.text(Metal.string(),c"Menlo-Bold") }
+        else if style.look=="title" { Metal.text(Metal.string(),c"HelveticaNeue-CondensedBlack") }
+        else { Metal.text(Metal.string(),c"HelveticaNeue-Bold") }
+    while size>=3.0 {
+        let token=Metal.push()
+        defer Metal.pop(token)
+        let .Some(font)=Av.font(name,size,.None) else { fail .Project }
+        defer Av.release(font)
+        let attrs=Av.dict(Av.dict_type())
+        Av.set(attrs,font,Metal.text(Metal.string(),c"NSFont"))
+        let rows=wrapped(cue.text,attrs,w.to_f64()*0.84)?
+        let widest: f64=0.0
+        for line in rows { widest=std.num.max(widest,line_width(line,attrs)?) }
+        let pw=(std.f64.ceil(widest+size).to_u64()+3)/4*4
+        let ph=(std.f64.ceil((rows.len().to_f64()*1.26+0.48)*size).to_u64()+1)/2*2
+        if pw>w || ph>h*4/5 { size*=0.85;continue }
+        let .Some(space)=Av.gray() else { fail .Surface }
+        defer Av.release(space)
+        let .Some(ctx)=Av.bitmap(.None,pw,ph,8,pw,space,0) else { fail .Surface }
+        defer Av.release(ctx)
+        Av.fill_color(ctx,1.0,1.0)
+        Av.fill(ctx,Rect { w:pw.to_f64(),h:ph.to_f64() })
+        Av.fill_color(ctx,0.0,1.0)
+        for j in 0..rows.len() {
+            let line=shape_line(rows[j],attrs)?
+            defer Av.release(line)
+            let asc: f64=0.0
+            let desc: f64=0.0
+            let lead: f64=0.0
+            let width=Av.measure(line,mut asc,mut desc,mut lead)
+            let baseline=ph.to_f64()-size*(0.24+1.26*(j.to_f64()+0.5))-(asc-desc)*0.5
+            Av.baseline(ctx,(pw.to_f64()-width)*0.5,baseline)
+            Av.draw_text(line,ctx)
+        }
+        let .Some(data)=Av.data(ctx) else { fail .Surface }
+        let alpha=Vec.filled<u8>(pw*ph,0)
+        let _=Metal.download(mut alpha.view_of_mut(),data,pw*ph)
+        let plate=style.look=="box" || style.look=="mono"
+        let bytes=title_mask(alpha,pw,ph,size,plate)?
+        let .Some(buffer)=Metal.buffer(device,bytes.len(),0) else { fail .Surface }
+        let _=Metal.upload(Metal.data(buffer),bytes,bytes.len())
+        let center=h*style.y/100
+        let y=std.num.min(h-ph,center-std.num.min(center,ph/2))
+        return TitlePatch { cue:index,x:(w-pw)/4*2,y:y/2*2,w:pw,h:ph,mask:buffer,yellow:style.look=="yellow" }
+    }
+    fail .Project
+}
+
+// Two coverage channels per pixel. The unused fraction darkens the plate
+// or outline. All pixels outside this rectangle bypass text composition.
+priv fn title_mask(gray: [u8],w: u64,h: u64,size: f64,plate: bool) -> Vec<u8> fails { Issue } {
+    let radius=std.num.max(1,std.f64.round(size*0.055).to_u64())
+    let corner=std.f64.ceil(size*0.22).to_u64()
+    let mask=Vec.filled<u8>(w*h*2,0)
+    let edge=Vec.filled<u8>(if plate { 0 } else { w*h },0)
+    let visible=false
+    for i in 0..w*h {
+        let x=i%w
+        let y=i/w
+        let ink=255-gray[i]
+        if ink>0 { visible=true }
+        mask[2*i]=ink
+        if plate {
+            let dx=corner-std.num.min(corner,std.num.min(x,w-1-x))
+            let dy=corner-std.num.min(corner,std.num.min(y,h-1-y))
+            let keep: u64 = if dx*dx+dy*dy>corner*corner { 255 } else { 62 }
+            mask[2*i+1]=((gray[i].to_u64()*keep+127)/255).to_u8()
+        } else {
+            let a: u8 = 255
+            for j in i-std.num.min(radius,x)..i+1+std.num.min(radius,w-1-x) { a=std.num.min(a,gray[j]) }
+            edge[i]=a
+        }
+    }
+    if !visible { fail .Project }
+    if !plate {
+        for i in 0..w*h {
+            let y=i/w
+            let a: u8=255
+            for j in y-std.num.min(radius,y)..std.num.min(y+radius+1,h) { a=std.num.min(a,edge[j*w+i%w]) }
+            mask[2*i+1]=a
+        }
+    }
+    mask
+}

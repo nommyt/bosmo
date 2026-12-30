@@ -1,0 +1,234 @@
+namespace bosmo
+
+// The worker primes only the next decoder, pipeline and one synchronized
+// pair. UI textures, live adjustments and shared layers stay on the host.
+priv struct Request {
+    shot:Shot
+    index:u64
+    first:u64
+    stop:u64
+    preview:bool
+    size:u64
+    video:Option<Video> = .None
+}
+
+// One worker serializes shutdown of the old AVAssetReader with the
+// following seek. A cut never waits for a free queue slot.
+priv linear enum DecoderWork {
+    Open { request:Request }
+    Close { reader:Reader }
+    Retire { stream:Stream }
+}
+
+priv fn abandon(move work:DecoderWork) needs {Av,Metal} {
+    match move work {
+        .Open {..} => ()
+        .Close {reader} => Reader.close(move reader)
+        .Retire {stream} => retire(.Some(move stream))
+    }
+}
+
+priv fn drain_work(move requests:std.sync.Channel<DecoderWork>) needs {Av,Metal} {
+    for work in move requests.into_vec() { abandon(move work) }
+}
+
+priv fn enqueue(requests:std.sync.Channel<DecoderWork>,move work:DecoderWork) -> bool needs {Av,Metal} {
+    match requests.try_send(move work) {
+        .Ok(_) => true
+        .Err(.Closed {item}) => {abandon(move item);false}
+        .Err(.Full {item}) => {abandon(move item);false}
+    }
+}
+
+priv linear enum Prepared {
+    Setup { stream:Stream }
+    Decoder { reader:Reader,pair:Pair,next:u64 }
+}
+
+priv fn release_prepared(move value:Option<Prepared>) needs {Av,Metal} {
+    match move value {
+        .None => ()
+        .Some(.Setup {stream}) => retire(.Some(move stream))
+        .Some(.Decoder {reader,pair,..}) => {
+            drop_pair(.Some(pair))
+            Reader.close(move reader)
+        }
+    }
+}
+
+priv fn consume_prepared(mut slot:Option<Stream>,index:u64,move p:Prepared,canvas:Canvas,output:Output)
+    -> bool needs {Av,Metal} {
+    match move p {
+        .Setup {stream} => {
+            stream.gpu.layer=.Some(canvas.layer)
+            settings(mut stream.edit,output)
+            retire(std.mem.replace(mut slot,.Some(move stream)))
+        }
+        .Decoder {reader,pair,next} => {
+            let .Some(s)=slot.take() else {
+                drop_pair(.Some(pair))
+                Reader.close(move reader)
+                return false
+            }
+            if s.index!=index || s.reader.is_some() {
+                retire(.Some(move s))
+                drop_pair(.Some(pair))
+                Reader.close(move reader)
+                return false
+            }
+            close_reader(std.mem.replace(mut s.reader,.Some(move reader)))
+            drop_pair(std.mem.replace(mut s.held,.Some(pair)))
+            s.next=next
+            retire(std.mem.replace(mut slot,.Some(move s)))
+        }
+    }
+    true
+}
+
+priv fn end_preroll(move responses:std.sync.Channel<Option<Prepared>>) needs {Av,Metal} {
+    for s in move responses.into_vec() { release_prepared(move s) }
+}
+
+priv fn prime(r:Request) -> Prepared needs {Av,Metal,std.sys.Fs} fails {Issue,std.sys.IoError} {
+    if r.video is .Some(video) {
+        let reader=native_reader(r.shot.project.source,video,r.first,r.stop-r.first+1)?
+        errdefer Reader.close(move reader)
+        let .Some(a)=Av.next(reader.left) else { fail .Sample }
+        errdefer Av.release(a)
+        let .Some(b)=Av.next(reader.right) else { fail .Sample }
+        return .Decoder {reader:move reader,pair:Pair {a,b},next:r.first+1}
+    }
+    let s=open_shot(r.shot,r.index,r.first,r.stop,r.preview,r.size,.None)?
+    errdefer retire(.Some(move s))
+    let pair=advance(mut s,r.first)?
+    if s.edit.flow {
+        let .Some(reader)=s.reader else {fail .Reader}
+        let args=layer_constants(s.clip.cam,s.clip.path,s.edit,r.first,s.clip.video.width,
+            r.preview,s.table,Layer {},r.first)
+        let empty=Vec.new<u8>()
+        reader.paint(mut s.gpu,pair.a,pair.b,[],r.first,mut empty.view_of_mut(),args,0,0,true)?
+        s.primed=true
+    }
+    .Setup {stream:move s}
+}
+
+priv fn read_ahead(requests:std.sync.Channel<DecoderWork>,responses:std.sync.Channel<Option<Prepared>>) needs {std.sys.Fs,Av,Metal} {
+    defer responses.close()
+    while true {
+        let work=requests.recv() catch { std.sync.ChannelClosed {} => return }
+        let pool=Metal.push()
+        defer Metal.pop(pool)
+        let r=match move work {
+            .Close {reader} => {Reader.close(move reader);continue}
+            .Retire {stream} => {retire(.Some(move stream));continue}
+            .Open {request} => move request
+        }
+        if requests.is_closed() {return}
+        let stream:Option<Prepared> = try prime(r)
+        match responses.try_send(move stream) {
+            .Ok(_) => ()
+            .Err(.Closed {item}) => {release_prepared(move item);return}
+            .Err(.Full {item}) => {release_prepared(move item);return}
+        }
+    }
+}
+
+@tag("metal")
+test "idle read ahead shuts down without waiting for a request" {
+    provide {std.sys.Host,std.tasks.PoolTasks,Av,Metal} {
+        let requests=std.sync.Channel.new<DecoderWork>(2)
+        defer drain_work(move requests)
+        let responses=std.sync.Channel.new<Option<Prepared>>(1)
+        defer end_preroll(move responses)
+        scope {
+            let task=fork { read_ahead(requests,responses) }
+            defer { requests.close();task.join_ok() }
+            assert responses.len()==0
+        }
+    }
+}
+
+// A ticket belongs to the exact folder and timeline snapshot that
+// requested it. There is at most one unconsumed response per worker.
+priv struct Ticket {
+    root:str
+    revision:u64
+    index:u64
+    start:u64
+    canceled:bool=false
+}
+
+priv struct Ahead {
+    pending:Option<Ticket> = .None
+    continuous:Option<Ticket> = .None
+    limit:u64=0
+    wait_ns:u64=0
+    submitted:u64=0
+    used:u64=0
+    discarded:u64=0
+}
+
+priv fn ready_for(ticket:Ticket,t:Timeline,spans:[Span],root:str,f:u64) -> bool {
+    !ticket.canceled && ticket.revision==t.revision && ticket.root==root &&
+        ticket.index<spans.len() && spans[ticket.index].start==ticket.start &&
+        f<=ticket.start+12 && f<spans[ticket.index].end && f+96>=ticket.start
+}
+
+priv fn prepare_next(mut state:Ahead,requests:std.sync.Channel<DecoderWork>,responses:std.sync.Channel<Option<Prepared>>,
+    t:Timeline,spans:[Span],i:u64,f:u64,end:u64,canvas:Canvas,root:str,playing:bool,
+    mut a:Option<Stream>,mut b:Option<Stream>) needs {Av,Metal} {
+    if requests.is_closed() {return}
+    if state.pending is .Some(ticket) {
+        if !playing || !ready_for(ticket,t,spans,root,f) {
+            match responses.try_recv() {
+                .Ok(value) => { release_prepared(move value);state.pending=.None;state.discarded+=1 }
+                .Err(_) => {
+                    if ticket.canceled {return}
+                    let stale=ticket.clone()
+                    stale.canceled=true
+                    state.pending=.Some(move stale)
+                    return
+                }
+            }
+        } else if f>=ticket.start {
+            let index=ticket.index
+            let before=std.perf.now_ns()
+            let value=responses.recv() catch { std.sync.ChannelClosed {} => .None }
+            state.wait_ns+=std.perf.now_ns()-before
+            state.pending=.None
+            match move value {
+                .None => {state.discarded+=1}
+                .Some(p) => {
+                    let installed=if index%2==0 { consume_prepared(mut a,index,move p,canvas,t.output) }
+                        else { consume_prepared(mut b,index,move p,canvas,t.output) }
+                    if installed {state.used+=1} else {state.discarded+=1}
+                }
+            }
+        } else { return }
+    }
+    // A blade edit already uses one reader. During an overlap both
+    // decoders are active, so wait until the outgoing one has retired.
+    let j=i+1
+    if !playing || j>=spans.len() {return}
+    let start=spans[j].start
+    if start>=end || (state.limit>0 && start>=state.limit) || start<=f || start-f>80 {return}
+    // A compatible split already spans the cut. Check its setup once in
+    // the look-ahead interval, including when the two grades differ.
+    if state.continuous is .Some(run) && run.index==j && ready_for(run,t,spans,root,f) {return}
+    let recycle=spans[i].overlap==0 && same_setup(t.clips[i],t.clips[j])
+    if recycle && t.clips[i].project.edit.end==t.clips[j].project.edit.start {
+        state.continuous=.Some(Ticket {root:root.clone(),revision:t.revision,index:j,start})
+        return
+    }
+    let pos=address(t,spans,j,start,end,Layer {})
+    let request=Request {shot:t.clips[j].clone(),index:j,first:pos.frame,stop:run_end(t,j,pos.last),
+        preview:canvas.preview,size:if canvas.preview {canvas.w*canvas.h*4} else {0}}
+    if recycle {
+        if i%2==0 && a is .Some(s) && s.index==i { request.video=.Some(s.clip.video) }
+        if i%2==1 && b is .Some(s) && s.index==i { request.video=.Some(s.clip.video) }
+    }
+    if enqueue(requests,.Open {request:move request}) {
+        state.pending=.Some(Ticket {root:root.clone(),revision:t.revision,index:j,start})
+        state.submitted+=1
+    }
+}

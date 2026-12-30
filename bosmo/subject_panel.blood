@@ -1,0 +1,239 @@
+namespace bosmo
+
+priv struct Analysis {
+    root:str
+    revision:u64
+    index:u64
+    output:str
+    seam:bool=false
+    ranged:bool=false
+}
+
+priv fn select_model(root:str) -> str needs { std.sys.Env,std.sys.Fs,std.sys.Process,Av,Panels,Metal }
+    fails { std.sys.IoError,Issue } {
+    let bin=std.path.parent(std.sys.Process.self_path()?) ?? ""
+    let user=std.sys.Env.var("HOME") ?? ""
+    let pack=if user.is_empty() { "" } else { "$user/Library/Application Support/Bosmo/Snow.rosmoext" }
+    for path in [std.sys.Env.var("BOSMO_TRACKER") ?? "","$root/Snow.rosmoext",
+        pack,"$bin/../Resources/Snow.rosmoext","$bin/Snow.rosmoext"] {
+        if !path.is_empty() && std.sys.Fs.exists(path)? && std.sys.Fs.stat(path)?.kind is .File { return path.clone() }
+    }
+    let files=choose_files(true,root,true)?
+    if files.len()!=1 { return "" }
+    files[0].clone()
+}
+
+priv fn can_pick(s:Studio) -> bool {
+    if s.spans.is_empty() { return false }
+    let (i,_)=cursor(s)
+    (i==0 || s.spans[i-1].end<=s.frame) && outgoing(s.spans[i],s.frame).side==0
+}
+
+@derive(Copy)
+priv struct RangeStart { index:u64,revision:u64,box:Selection }
+
+priv fn can_end_range(s:Studio) -> bool {
+    let .Some(a)=s.range_start else { return false }
+    if !can_pick(s) || s.timeline.revision!=a.revision { return false }
+    let (i,f)=cursor(s)
+    if i!=a.index || f<=a.box.frame { return false }
+    let e=s.timeline.clips[i].project.edit
+    for t in e.subjects {
+        if f>=t.start && a.box.frame<t.end && (a.box.frame<t.start || f>=t.end) { return false }
+    }
+    true
+}
+
+priv fn pin_range_start(mut s:Studio) {
+    let .Some(box)=s.selection else { return }
+    let (i,f)=cursor(s)
+    if !can_pick(s) || f!=box.frame || !s.selecting || !s.picking_range { return }
+    if f+1>=s.timeline.clips[i].project.edit.end {
+        s.notice="Start before the last frame"
+        reset_gesture(mut s)
+        return
+    }
+    s.range_start=.Some(RangeStart {index:i,revision:s.timeline.revision,box:displayed_box(s,box)})
+    reset_gesture(mut s)
+    s.notice="Move ahead and box the same subject"
+}
+
+priv fn start_tracking(mut s:Studio,temp:str) -> std.sys.IoChild
+    needs { std.sys.Process } fails { Issue,std.sys.IoError } {
+    let .Some(box)=s.selection else { fail .Frame }
+    let (i,f)=cursor(s)
+    if !can_pick(s) || box.frame!=f || s.analysis.is_some() || s.model.is_empty() { fail .Frame }
+    let project=s.timeline.clips[i].project.clone()
+    settings(mut project.edit,s.timeline.output)
+    let end=project.edit.end
+    for t in project.edit.subjects {
+        if t.start>f { end=std.num.min(end,t.start) }
+        if t.start<=f && t.end>f { end=std.num.min(end,t.end) }
+    }
+    let output="$temp/subject-${std.perf.now_ns()}.json"
+    let cmd=std.sys.command(std.sys.Process.self_path()?)
+    let ranged=s.picking_range
+    if ranged {
+        let .Some(anchor)=s.range_start else { fail .Frame }
+        if !can_end_range(s) { fail .Frame }
+        let second=displayed_box(s,box)
+        let boxes:Vec<Selection>=[anchor.box,second]
+        cmd.args=["range-stdin",output.clone(),s.model.clone(),std.json.encode(boxes)]
+    } else {
+        cmd.args=["track-stdin",output.clone(),s.model.clone(),std.json.encode(displayed_box(s,box)),"$end"]
+    }
+    let child=spawn_analysis(cmd,project)?
+    s.analysis=.Some(Analysis { root:s.folder.root.clone(),revision:s.timeline.revision,index:i,output,ranged })
+    s.range_start=.None
+    reset_gesture(mut s)
+    s.notice="Tracking shot  ${i+1}…"
+    move child
+}
+
+priv fn spawn_analysis(cmd:std.sys.Command,project:Project) -> std.sys.IoChild
+    needs {std.sys.Process} fails {std.sys.IoError} {
+    let opts=std.sys.SpawnOptions.piped()
+    opts.stdout=.Null
+    opts.stderr=.Inherit
+    let child=std.sys.spawn_io(cmd,opts)?
+    errdefer std.sys.IoChild.abort(move child)
+    child.write_all(std.json.encode(project))?
+    child.close_stdin()
+    move child
+}
+
+// Commit against the snapshot used to interpret the box. A concurrent
+// trim, reorder, folder switch or undo must never redirect the result.
+priv fn accept_analysis(mut s:Studio,task:Analysis) needs { std.sys.Fs,std.sys.Stdio,std.sys.Process }
+    fails { Issue,std.sys.IoError,std.json.Bad } {
+    if s.folder.root!=task.root || task.revision!=s.timeline.revision || task.index>=s.spans.len() { fail .Revision }
+    if task.seam {
+        accept_match(mut s,task)?
+        return
+    }
+    let subject=std.json.decode<Subject>(read_json(task.output)?)?
+    let t=save_tracking(s.timeline,task.root,task.index,subject,task.ranged)?
+    let stats=follow_status(subject)
+    refresh(mut s,move t)?
+    s.notice="${stats.observed} matched  ·  ${stats.estimated} estimated"
+}
+
+priv fn save_tracking(t:Timeline,root:str,index:u64,subject:Subject,ranged:bool=false) -> Timeline
+    needs { std.sys.Fs,std.sys.Stdio,std.sys.Process } fails { Issue,std.sys.IoError,std.json.Bad } {
+    if index>=t.clips.len() { fail .Frame }
+    let project=t.clips[index].project.clone()
+    if ranged { merge_range(mut project.edit,subject)? }
+    else { insert_subject(mut project.edit,subject)? }
+    validate(project,project.frames)?
+    let change=std.json.encode(project.edit.subjects)
+    let op="{\"op\":\"shot\",\"index\":$index,\"changes\":{\"revision\":${project.revision},\"subjects\":$change}}"
+    save_sequence(root,"studio","{\"revision\":${t.revision},\"ops\":[$op]}")?
+}
+
+priv fn displayed_box(s:Studio,box:Selection) -> Selection {
+    let result=box
+    if s.preview is .Some(view) {
+        let (i,_)=cursor(s)
+        result.view=.Some(output_camera(s.timeline.clips[i].project.edit,s.timeline.output.format,view))
+    }
+    result
+}
+
+priv fn camera_pointer(s:Studio,mut v:ui.View<Control>) {
+    v.on_input { move e =>
+        let x=e.x/e.rect.w
+        let y=e.y/e.rect.w
+        match e.kind {
+            .Down { button:.Right,.. } => .Send(.Grab { x,y })
+            .Move => if s.grip.is_some() { .Send(.Pan { x,y,finish:false }) } else { .Pass }
+            .Up { button:.Right } => .Send(.Pan { x,y,finish:true })
+            .Cancel => .Send(.Cancel)
+            .Wheel { dy,precise,.. } => .Send(.Zoom { amount:dy*(if precise { 0.12 } else { 0.4 }) })
+            _ => .Pass
+        }
+    }
+}
+
+priv fn tracking_view(s:Studio,mut v:ui.View<Control>,size:ui.Size,slot:ui.ExternalSlot) {
+    let (_,frame)=cursor(s)
+    v.stack("selecting",ui.Box { w:.Fixed {pt:size.w},h:.Fixed {pt:size.h} }) { v =>
+        v.image("subject-frame",size,ui.ImageId.external(slot))
+        v.canvas("region",size) { mut c,_ =>
+            if s.selection is .Some(b) {
+                let x=b.left*size.w
+                let y=b.top*size.h
+                let r=b.right*size.w
+                let u=b.bottom*size.h
+                for color in [0x151619u32,0xffbf58u32] {
+                    let weight:f32=if color==0x151619u32 { 4.0 } else { 2.0 }
+                    stroke(mut c,x,y,r,y,weight,color)
+                    stroke(mut c,r,y,r,u,weight,color)
+                    stroke(mut c,r,u,x,u,weight,color)
+                    stroke(mut c,x,u,x,y,weight,color)
+                }
+            }
+        }
+        v.on_drag { e =>
+            let x=std.num.clamp((e.start_x-e.rect.x)/e.rect.w,0.0,1.0)
+            let y=std.num.clamp((e.start_y-e.rect.y)/e.rect.h,0.0,1.0)
+            let b=Selection { frame,left:std.num.min(x,e.ratio_x()),right:std.num.max(x,e.ratio_x()),
+                top:std.num.min(y,e.ratio_y()),bottom:std.num.max(y,e.ratio_y()) }
+            if e.kind is .Cancel { .Some(.Cancel) }
+            else { .Some(.Region { box:b,finish:e.kind is .End }) }
+        }
+        camera_pointer(s,mut v)
+    }
+}
+
+priv fn subject_tools(s:Studio,mut v:ui.View<Control>,hint:ui.StyleId) {
+    let (i,f)=cursor(s)
+    let e=s.timeline.clips[i].project.edit
+    if s.analysis is .Some(job) {
+        tool(mut v,"stop-track",if job.seam { "Cancel seam match" } else { "Cancel tracking" },240.0,false,.StopTrack)
+        return
+    }
+    if s.selecting {
+        let prompt=if !s.picking_range { "DRAW A BOX ON THE VIDEO" }
+            else if s.range_start.is_none() { "BOX THE SUBJECT AT THE START" }
+            else { "BOX THE SAME SUBJECT AT THE END" }
+        v.text("pick",prompt,hint)
+        v.text("look","Right-drag to aim. Scroll to zoom.",hint)
+        tool(mut v,"stop-pick","Cancel selection",240.0,false,.Cancel)
+        return
+    }
+    if s.range_start is .Some(a) {
+        v.text("start","First box   ·   Shot ${a.index+1}   /   ${a.box.frame}",hint)
+        v.text("help",if can_end_range(s) { "Drag to look around, then set the end." }
+            else { "Seek ahead within the same section." },hint)
+        v.row("anchors",ui.Box {gap:8.0}) { v =>
+            tool(mut v,"end","End box",112.0,can_end_range(s),.StartRange)
+            tool(mut v,"cancel","Cancel range",120.0,false,.Cancel)
+        }
+        return
+    }
+    if e.subject(f) is .Some(j) {
+        let t=e.subjects[j]
+        let label=if t.samples[f-t.first].data[3]>0.0 { "Following" } else { "Estimated" }
+        let color:u32=if t.samples[f-t.first].data[3]>0.0 {0x6ce1bc} else {0xffbd65}
+        v.text("range","$label    ${t.start} – ${t.end-1}",face(mut v,13.0,color,ui.FACE_SEMIBOLD))
+        v.row("follow-ends",ui.Box {gap:8.0}) { v =>
+            tool(mut v,"from","Follow from",112.0,false,.Follow { kind:0 })
+            tool(mut v,"to","Follow until",120.0,false,.Follow { kind:1 })
+        }
+        v.row("follow-controls",ui.Box {gap:8.0}) { v =>
+            tool(mut v,"smooth","Smooth  ${t.smooth.to_u64()}%",112.0,false,.Follow { kind:2 })
+            tool(mut v,"clear","Clear follow",120.0,false,.Follow { kind:3 })
+        }
+        v.row("review-track",ui.Box {gap:8.0}) { v =>
+            tool(mut v,"review","Next gap",112.0,false,.NextGap)
+            tool(mut v,"box-again","Track again",120.0,false,.StartTrack)
+        }
+        tool(mut v,"repair","Repair range with two boxes",240.0,false,.StartRange)
+        tool(mut v,"target",if s.show_target {"Hide target"} else {"Show target"},240.0,false,.Target)
+    } else {
+        v.row("methods",ui.Box {gap:8.0}) { v =>
+            tool(mut v,"track","Track subject",112.0,false,.StartTrack)
+            tool(mut v,"range","Track range",120.0,false,.StartRange)
+        }
+    }
+}

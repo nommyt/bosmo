@@ -1,0 +1,81 @@
+namespace bosmo
+
+// Display the unsmoothed sample, not the camera center. The camera can
+// lead a turn, follow a single axis or contain an intentional offset.
+@derive(Copy)
+priv struct TargetMark {
+    frame:u64
+    x:f32
+    y:f32
+    w:f32
+    h:f32
+    estimated:bool
+}
+
+priv fn target_mark(l:LensView,format:u64,aspect:f32,t:Subject,source:u64,frame:u64) -> Option<TargetMark> {
+    let v=t.samples[source-t.first].data
+    let d=l.camera.orientation().conjugate().mul_vec3(direction(v[0],v[1]))
+    let a=t.extent[0]*v[2]
+    let b=t.extent[1]*v[2]
+    if format==3 {
+        let (pan,tilt)=lon_lat(d)
+        return .Some(TargetMark {frame,x:0.5+pan/360.0,y:0.5-tilt/180.0,
+            w:a/(360.0*RAD),h:b/(180.0*RAD),estimated:v[3]==0.0})
+    }
+    // The inverse of view_ray is analytic except for the Action lens.
+    // Iterate its two shallow distortion factors in normalized image space.
+    let r=(d.y+l.curvature)*l.radius()
+    if r<=0.00001 { return .None }
+    let u=d.x/r
+    let z=d.z/(r*aspect)
+    if std.f32.abs(u)>1.3 || std.f32.abs(z)>1.3 { return .None }
+    let x=u
+    let y=z
+    if l.action>0.0 {
+        for _ in 0..8 {
+            let (sx,sy)=action_scale(l,x,y)
+            x=u/sx
+            y=z/sy
+        }
+    }
+    if !(std.f32.abs(x)<=1.0 && std.f32.abs(y)<=1.0) { return .None }
+    let (sx,sy)=action_scale(l,x,y)
+    .Some(TargetMark {frame,x:0.5+0.5*x,y:0.5-0.5*y,w:a/(2.0*r*sx),h:b/(2.0*r*aspect*sy),estimated:v[3]==0.0})
+}
+
+priv fn slot_target(slot:Option<Stream>,s:Studio,i:u64,f:u64) -> Option<TargetMark> {
+    let .Some(current)=slot else { return .None }
+    if current.index!=i { return .None }
+    let e=current.edit
+    let .Some(k)=e.subject(f) else { return .None }
+    let (w,h)=e.dimensions(true)
+    let l=e.lens(current.clip.path,f,Layer {})
+    target_mark(l,e.format,h.to_f32()/w.to_f32(),e.subjects[k],f,s.frame)
+}
+
+priv fn monitor_target(m:Monitor,s:Studio) -> Option<TargetMark> {
+    if s.pane!=0 || !s.show_target || s.selecting || s.preview.is_some() ||
+        s.inspection.detail || s.inspection.mode!=0 || !can_pick(s) { return .None }
+    let (i,f)=cursor(s)
+    if i%2==0 { slot_target(m.left,s,i,f) } else { slot_target(m.right,s,i,f) }
+}
+
+priv fn draw_target(mut c:ui.canvas.Ctx,size:ui.Size,mark:TargetMark) {
+    let x=mark.x*size.w
+    let y=mark.y*size.h
+    let w=std.num.clamp(mark.w*size.w*0.5,9.0,size.w*0.49)
+    let h=std.num.clamp(mark.h*size.h*0.5,11.0,size.h*0.49)
+    let color:u32=if mark.estimated {0xffbd65} else {0x6ce1bc}
+    let len=std.num.min(15.0,0.52*std.num.min(w,h))
+    for ink in [0x13181bu32,color] {
+        let weight:f32=if ink==color {2.0} else {4.0}
+        for sx in [-1.0f32,1.0f32] {
+            for sy in [-1.0f32,1.0f32] {
+                let x1=std.num.clamp(x+w*sx,2.0,size.w-2.0)
+                let y1=std.num.clamp(y+h*sy,2.0,size.h-2.0)
+                stroke(mut c,x1,y1,x1-sx*len,y1,weight,ink)
+                stroke(mut c,x1,y1,x1,y1-sy*len,weight,ink)
+            }
+        }
+    }
+}

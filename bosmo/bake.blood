@@ -1,0 +1,81 @@
+/// A 360-degree adaptation of Bloodshot's bounded stabilization key reduction.
+/// Bake the filtered heading into manual keys relative to the locked gyro frame.
+/// This lets a rider adjust a single turn without disturbing the gravity correction.
+namespace bosmo
+
+priv fn angle(x: f32) -> f32 { x - 360.0 * std.f32.floor((x + 180.0) / 360.0) }
+
+priv fn component(a: f32, b: f32, t: f32, actual: f32) -> f32 {
+    std.f32.abs((a + (b - a) * t) - actual)
+}
+
+priv fn fits(samples: [Camera], start: u64, end: u64, tolerance: f32) -> bool {
+    let a = samples[start]
+    let b = samples[end]
+    let arc = angle(b.yaw - a.yaw)
+    if arc == -180.0 && b.yaw > a.yaw { arc = 180.0 }
+    for k in (start + 1)..end {
+        let c = samples[k]
+        let t = (k - start).to_f32() / (end - start).to_f32()
+        if std.f32.abs(angle(a.yaw + arc*t - c.yaw)) > tolerance ||
+            component(a.roll,b.roll,t,c.roll) > tolerance ||
+            component(a.pitch,b.pitch,t,c.pitch) > tolerance ||
+            component(a.fov,b.fov,t,c.fov) > tolerance { return false }
+    }
+    true
+}
+
+priv fn reduce(samples: [Camera], offset: u64, tolerance: f32) -> Vec<Key> {
+    let keys = Vec.new<Key>()
+    let i: u64 = 0
+    while i < samples.len() {
+        keys.push(Key { frame: offset + i, view: samples[i], easing: 1 })
+        let end = i + 1
+        let limit = std.num.min(samples.len(), i + 33)
+        while end + 1 < limit && fits(samples,i,end+1,tolerance) { end += 1 }
+        i = end
+    }
+    keys
+}
+
+pub fn bake(mut edit: Edit, path: Path, tolerance: f32) fails { Issue } {
+    if !(tolerance >= 0.0 && tolerance <= 2.0) || edit.level == 0 || edit.start >= edit.end ||
+        edit.end > path.raw.len() || edit.end > path.horizon.len() || edit.end > path.smooth.len() ||
+        (edit.level==4 && edit.end>path.ride.len()) { fail .Project }
+    let samples = Vec.with_capacity<Camera>(edit.end - edit.start)
+    for i in edit.start..edit.end {
+        let camera = edit.at(i)
+        let heading=path.bearing(i,edit.level)+edit.heading_adjustment(i)*RAD
+        camera.yaw = angle(camera.yaw + (heading - path.raw[0]) / RAD)
+        samples.push(camera)
+    }
+    edit.keys = reduce(samples,edit.start,tolerance)
+    edit.subjects=[]
+    edit.heading=[]
+    edit.level = 2
+}
+
+test "baking a crossing near the longitude seam remains editable without spinning" {
+    let e = Edit { start: 3, end: 83, camera: Camera { yaw: 173.0 } }
+    let turns = Vec.new<f32>()
+    for i in 0..83 {
+        let x = i.to_f32()
+        turns.push((16.0 + 0.2*x + 5.0*std.f32.sin(x*0.1))*RAD)
+    }
+    let path = Path { raw: turns.clone(), horizon: turns.clone(), smooth: turns }
+    bake(mut e,path,0.1)?
+    assert e.level == 2 && e.keys.len() < 40
+    assert e.keys[0].frame == 3 && e.keys[e.keys.len()-1].frame == 82
+    for i in 3..83 {
+        let actual = e.at(i).yaw
+        let expected = 173.0 + (path.smooth[i]-path.raw[0])/RAD
+        assert std.f32.abs(angle(actual-expected)) <= 0.1001
+    }
+}
+
+test "a one-frame trim yields exactly one key" {
+    let e = Edit { start: 0, end: 1 }
+    let path = Path { raw: [1.0], smooth: [1.0], horizon: [1.0] }
+    bake(mut e,path,0.0)?
+    assert e.keys.len() == 1 && e.keys[0].frame == 0
+}

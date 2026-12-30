@@ -1,0 +1,62 @@
+namespace bosmo
+
+// Send immutable edit data to a separate renderer. Playback and later
+// undo/redo commands cannot change the shot list under an export.
+priv fn start_job(t: Timeline,out: str,progress:str="",monitor:bool=false) -> std.sys.IoChild
+    needs { std.sys.Fs,std.sys.Process } fails { Issue,std.sys.IoError } {
+    let mix=out.ends_with(".m4a")
+    if (!mix && !out.ends_with(".mp4")) || std.sys.Fs.exists(out)? { fail .Output }
+    if t.clips.is_empty() { fail .Frame }
+    let parent=std.path.parent(out) ?? "."
+    if !parent.is_empty() && !(std.sys.Fs.stat(parent)?.kind is .Dir) { fail .Output }
+    let cmd=std.sys.command(std.sys.Process.self_path()?)
+    cmd.args=[if !mix { "render-stdin" } else if monitor { "monitor-stdin" } else { "mix-stdin" },out.clone()]
+    if mix && monitor && (for s in t.clips { if !s.curve.is_empty() { break true } } else { false }) {
+        cmd.args.push("$parent/ramps")
+    }
+    if !progress.is_empty() {
+        check_log(progress)?
+        cmd.args.push(progress.clone())
+    }
+    let opts=std.sys.SpawnOptions.piped()
+    opts.stdout=.Null
+    opts.stderr=.Inherit
+    opts.detached=!mix
+    let child=std.sys.spawn_io(cmd,opts)?
+    errdefer std.sys.IoChild.abort(move child)
+    child.write_all(std.json.encode(t))?
+    child.close_stdin()
+    move child
+}
+
+priv fn poll_job(mut job: Option<std.sys.IoChild>) -> Option<bool> needs { std.sys.Process } {
+    let .Some(c)=job.take() else { return .None }
+    let status=c.try_wait() catch {
+        std.sys.IoError { .. } => { std.sys.IoChild.abort(move c);return .Some(false) }
+    }
+    if status is .Some(exit) {
+        let ok=(try c.close_exit()).is_ok()
+        return .Some(ok && exit==std.sys.Exit.Code(0))
+    }
+    finish_job(std.mem.replace(mut job,.Some(move c)))
+    .None
+}
+
+priv fn detach_job(move c: std.sys.IoChild) -> u32 needs { std.sys.Process } fails { std.sys.IoError } {
+    match std.sys.IoChild.detach(move c) {
+        std.Result.Ok { value } => value
+        std.Result.Err { error: std.sys.IoDetachError { child,error } } => {
+            child.abort()
+            fail error
+        }
+    }
+}
+
+priv fn finish_job(move job: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    match move job {
+        .None => ()
+        .Some(c) => {
+            let _=detach_job(move c) ?? 0u32
+        }
+    }
+}

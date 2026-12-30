@@ -1,0 +1,309 @@
+namespace bosmo
+
+test "range matcher prefers stable texture over flat snow and reversed contrast" {
+    let a=Vec.filled<f32>(RANGE_WIDTH,0.0)
+    a[0]=1.0
+    let b=a.clone()
+    let flat=resemblance(a,0,b)
+    for i in 24..40 {
+        a[i]=if i%2==0 {0.5} else {-0.5}
+        b[i]=-a[i]
+    }
+    let patches=Vec.filled<f32>(RANGE_WIDTH*RANGE_PATCHES,0.0)
+    for i in 0..RANGE_WIDTH { patches[RANGE_MIDDLE*RANGE_WIDTH+i]=a[i] }
+    let anchor=range_anchor(patches)
+    assert resemblance(patches,RANGE_MIDDLE*RANGE_WIDTH,anchor)>0.93
+    assert flat<0.63 && resemblance(a,0,b)<flat
+    assert range_offset(RANGE_MIDDLE,0.3)==(0.0f32,0.0f32,1.0f32)
+}
+
+test "range transitions retain the original patch across three axes without row wrap" {
+    let nodes=initial_routes()
+    let out=initial_routes()
+    nodes[10]=Route {score:2.0,from:10}
+    axis_cost(nodes,mut out.view_of_mut(),1,11,0.3)
+    assert out[11].score < -1000.0 && out[9].from==10
+    axis_cost(out,mut nodes.view_of_mut(),11,7,0.17)
+    assert nodes[77].score < -1000.0
+    axis_cost(nodes,mut out.view_of_mut(),77,3,0.13)
+    let q=out[RANGE_MIDDLE+77+11+1]
+    assert q.from.to_u64()==RANGE_MIDDLE && std.f32.abs(q.score+0.6)<0.00001
+}
+
+test "range accepts changing box shape and keeps both observations in adjacent frames" {
+    let g:Vec<Guide>=[Guide {frame:200,pan:179.0,tilt:-3.0,height:8.0,aspect:0.42},
+        Guide {frame:201,pan:-177.0,tilt:-4.0,height:17.0,aspect:0.72}]
+    assert (try check_guides(mut g,300)).is_err()
+    check_guides(mut g,300,true)?
+    assert g[1].pan==183.0
+    let t=empty_subject(200,202,g[0].aspect,30.0)
+    finish_range(mut t,g,0,initial_routes(),[],0.0)
+    t.samples.push(pin_observation(g[1]))
+    repair_uncertain(mut t,g,0)
+    assert t.samples.len()==2 && t.samples[0].data[0]==179.0 && t.samples[1].data[0]== -177.0
+    assert follow_status(t).estimated==0
+    g[1].frame=200
+    assert (try check_guides(mut g,300,true)).is_err()
+    g[1].frame=300
+    assert (try check_guides(mut g,300,true)).is_err()
+}
+
+test "a single false recovery does not pull an estimated interval off the short arc" {
+    let g:Vec<Guide>=[Guide {frame:10,pan:176.0,tilt:0.0,height:8.0},
+        Guide {frame:16,pan:-176.0,tilt:8.0,height:16.0}]
+    check_guides(mut g,20,true)?
+    let t=fixture_subject(10,17,0.0)
+    t.samples[0]=pin_observation(g[0])
+    t.samples[6]=pin_observation(g[1])
+    for i in [1u64,2,4,5] { t.samples[i].data[3]=0.0 }
+    repair_uncertain(mut t,g,0)
+    assert follow_status(t).estimated==5
+    assert std.f32.abs(t.samples[3].data[0])>179.99
+    assert t.samples[3].data[1]==4.0 && t.samples[3].data[2]==12.0
+}
+
+test "linear fit follows steady motion across changing confidence without moving old projects" {
+    let t=fixture_subject(100,161,0.0)
+    for i in 0..61 {
+        t.samples[i].data[0]=angle(165.0+i.to_f32()*0.5)
+        if i>30 { t.samples[i].data[3]=0.0 }
+    }
+    assert !std.json.encode(t).contains("fit")
+    assert std.f32.abs(t.center(130).0)<179.0
+    t.fit="linear"
+    assert std.f32.abs(t.center(130).0)>179.98
+    let saved=std.json.decode<Subject>(std.json.encode(t))?
+    assert saved.fit=="linear"
+    t.fit="wrong"
+    assert (try validate_subjects([t],170)).is_err()
+}
+
+test "a two-pin repair preserves a trimmed section, original handles and neighbours" {
+    let e=Edit {start:10,end:180,subjects:[fixture_subject(0,100,15.0),fixture_subject(100,160,25.0)]}
+    e.subjects[0].start=20
+    e.subjects[0].offset=[-4.0,3.0]
+    e.subjects[0].smooth=65.0
+    let t=fixture_subject(40,60,143.0)
+    t.extent[1]*=2.0
+    t.bearing[7]=2.5
+    merge_range(mut e,t)?
+    let s=e.subjects[0]
+    assert s.first==0 && s.start==20 && s.end==100 && s.smooth==65.0 && s.offset[0]== -4.0
+    assert s.samples[39].data[0]==15.0 && s.samples[40].data[0]==143.0 && s.samples[60].data[0]==15.0
+    assert s.samples[59].data[2]==24.0 && s.bearing[47]==2.5
+    assert e.subjects.len()==2 && e.subjects[1].samples[0].data[0]==25.0
+    assert (try merge_range(mut e,fixture_subject(99,101,1.0))).is_err()
+    assert (try merge_range(mut e,fixture_subject(19,22,1.0))).is_err()
+    t.samples.truncate(9)
+    assert (try merge_range(mut e,t)).is_err()
+}
+
+test "timeline pins respect overlaps on both sides, absolute source frames and speed" {
+    let s=demo_studio()?
+    assert source_pin(s.timeline,s.spans,0,42)?==52
+    assert (try source_pin(s.timeline,s.spans,0,115)).is_err()
+    assert (try source_pin(s.timeline,s.spans,1,115)).is_err()
+    assert source_pin(s.timeline,s.spans,1,120)?==138
+    s.timeline.clips[0].speed=2.0
+    s.spans=s.timeline.plan()?
+    assert source_pin(s.timeline,s.spans,0,10)?==31
+}
+
+test "range gestures keep the first box through seeking and never key a scouting view" {
+    provide {ui.WindowHost} {
+        let s=demo_studio()?
+        s.frame=42
+        s.selecting=true
+        s.picking_range=true
+        let w=ui.Scene.open<Control>(512,1344.0,848.0)
+        w.prefer(.Instant)
+        let sh=ui.Window.headless(.Dark)
+        let text=ui.OutlineText {}
+        let _=w.step_with(s,mut sh,text,studio_draw)
+        w.input_with(mut s,.Wheel {x:300.0,y:265.0,dy:-50.0},studio_draw,studio_on)
+        assert s.preview.is_some() && s.zoom_deadline==0
+        let when:u64=5000000
+        for k in [ui.engine.EV_DOWN,ui.engine.EV_MOVE,ui.engine.EV_UP] {
+            let ev=ui.engine.HostEvent {kind:k,mods:1u32<<ui.engine.BUTTON_SHIFT,
+                a:if k==ui.engine.EV_DOWN {4800} else {6400},b:4240,t_ns:when}
+            assert sh.route_event_with(ev,mut w,mut s,studio_draw,studio_on)
+            let _=w.step_with(s,mut sh,text,studio_draw)
+            when+=20000000
+        }
+        assert current_view(s).yaw < -10.0 && s.pending.is_none() && s.selection.is_none()
+        w.input_with(mut s,.Down {x:450.0,y:290.0},studio_draw,studio_on)
+        w.input_with(mut s,.Move {x:310.0,y:160.0},studio_draw,studio_on)
+        w.input_with(mut s,.Up {x:310.0,y:160.0},studio_draw,studio_on)
+        assert s.pending.take() is .Some(.Region {finish:true,..})
+        pin_range_start(mut s)
+        assert s.range_start.is_some() && !can_end_range(s)
+        let .Some(first)=s.range_start else { fail Issue.Frame }
+        assert first.box.view.is_some()
+        seek(mut s,115)
+        assert !can_end_range(s)
+        seek(mut s,70)
+        assert can_end_range(s)
+        w.invalidate()
+        let _=w.step_with(s,mut sh,text,studio_draw)
+        let time:u64=120000000
+        for k in [ui.engine.EV_DOWN,ui.engine.EV_MOVE,ui.engine.EV_UP] {
+            let ev=ui.engine.HostEvent {kind:k,mods:1u32<<ui.engine.BUTTON_SHIFT,
+                a:if k==ui.engine.EV_DOWN {4800} else {6400},b:4240,t_ns:time}
+            assert sh.route_event_with(ev,mut w,mut s,studio_draw,studio_on)
+            let _=w.step_with(s,mut sh,text,studio_draw)
+            time+=50000000
+        }
+        assert s.preview.is_some()
+        assert s.pending.is_none()
+        w.input_with(mut s,.Wheel {x:300.0,y:265.0,dy:-50.0},studio_draw,studio_on)
+        assert s.zoom_deadline==0 && can_end_range(s)
+        s.timeline.output.format=1
+        let .Some(view)=displayed_box(s,first.box).view else { fail Issue.Frame }
+        assert view.fov<current_view(s).fov
+        s.timeline.revision+=1
+        assert !can_end_range(s)
+        w.input_with(mut s,.Key {key:.Escape,mods:ui.Mods {}},studio_draw,studio_on)
+        assert s.range_start.is_none() && s.preview.is_none()
+    }
+}
+
+@tag("metal")
+test "a Metal range over real gyro footage uses temporary views and retains end pins" {
+    let seed=Selection {frame:7,left:0.46,top:0.4,right:0.54,bottom:0.6,
+        view:.Some(Camera {yaw:172.0,pitch:-6.0,fov:90.0})}
+    let left=std.json.decode<Selection>(std.json.encode(seed))?
+    assert left.view.is_some() && left.frame==7
+    provide {std.sys.Host,Metal,Av} {
+        if std.sys.Env.var("BOSMO_TEST_TIMELINE") is .Some(root) {
+            if std.sys.Env.var("BOSMO_TRACKER") is .Some(model) {
+                let t=open_sequence("$root/.bosmo/timeline.json")?
+                let p=t.clips[0].project.clone()
+                let c=load(p.source)?
+                let a=p.edit.start
+                left.frame=a
+                let right=left
+                right.frame=a+161
+                right.view=.Some(Camera {yaw:-175.0,pitch:-6.0,fov:90.0})
+                let boxes:Vec<Selection>=[left,right]
+                let tr=range_track(p,c,boxes,model)?
+                assert tr.start==a && tr.end==a+162 && tr.samples.len()==162
+                assert tr.samples[0].data[3]==1.0 && tr.samples[161].data[3]==1.0
+                assert tr.fit=="linear"
+                let single:Option<Subject> = try range_track(p,c,[left],model)
+                let reversed:Option<Subject> = try range_track(p,c,[right,left],model)
+                assert single.is_none() && reversed.is_none()
+                let e=p.edit.clone()
+                e.subjects=[tr]
+                e.bank=75.0
+                e.blur=2
+                let .Some(view)=left.view else {fail Issue.Frame}
+                for fmt in [0u64,1,2,3] {
+                    let baked=e.clone()
+                    let override=baked.clone()
+                    let adj=output_camera(baked,fmt,view)
+                    baked.camera=view
+                    baked.keys=[]
+                    baked.subjects=[]
+                    baked.blur=0
+                    // A follow is active at a+61. The matched Studio
+                    // heading must stay suppressed when the draft
+                    // temporarily substitutes a camera for that follow.
+                    assert override.subject(a+61).is_some()
+                    assert override.heading_adjustment(a+61)==0.0
+                    baked.heading=[]
+                    settings(mut baked,Output {format:fmt})
+                    settings(mut override,Output {format:fmt})
+                    let before=baked.lens(c.path,a+61,Layer {})
+                    let after=override.lens(c.path,a+61,Layer {},.Some(adj))
+                    assert std.json.encode(before.camera)==std.json.encode(after.camera)
+                    let src=layer_constants(c.cam,c.path,baked,a+61,c.video.width,true,Cube {},Layer {},a+60)
+                    let drag=layer_constants(c.cam,c.path,override,a+61,c.video.width,true,Cube {},Layer {},a+60,0,.Some(adj))
+                    assert src.len()==drag.len()
+                    for i in 0..src.len() { assert src[i]==drag[i] }
+                    let pick=left
+                    pick.frame=a+61
+                    pick.view=.Some(adj)
+                    let point=pick_subject(override,c,pick)?
+                    let ray=c.path.pose(c.cam,a+61,2).mul_vec3(direction(point.pan,point.tilt))
+                    let forward=math.Vec3 {x:drag[12],y:drag[13],z:drag[14]}
+                    assert separation(ray,forward)<0.001
+                }
+            }
+        }
+    }
+}
+
+test "review brackets invert camera picking after roll, Action taper and wrap" {
+    let t=fixture_subject(42,43,0.0)
+    for fmt in [0u64,1,2,3] {
+        let e=Edit { start:0,end:100,format:fmt }
+        let (w,h)=e.dimensions(true)
+        let aspect=h.to_f32()/w.to_f32()
+        for k in [0.0f32,0.5f32,1.0f32] {
+            let l=LensView {camera:Camera {yaw:177.0,pitch:-14.0,roll:23.0,fov:104.0},
+                curvature:k,action:if fmt==0 {k*k} else {0.0}}
+            for x in [0.02f32,0.5f32,0.93f32] {
+                for y in [0.08f32,0.49f32,0.96f32] {
+                    let p=l.camera.orientation().mul_vec3(view_ray(l,fmt,aspect,x,y))
+                    let (pan,tilt)=lon_lat(p)
+                    t.samples[0]=Observation {data:[pan,tilt,12.0,0.0]}
+                    let .Some(m)=target_mark(l,fmt,aspect,t,42,9) else { fail Issue.Frame }
+                    assert m.estimated && m.frame==9 && m.w>0.0 && m.h>0.0
+                    assert std.f32.abs(m.x-x)<0.0001 && std.f32.abs(m.y-y)<0.0001
+                }
+            }
+        }
+    }
+    let l=LensView {camera:Camera {yaw:0.0,pitch:0.0,fov:90.0},curvature:0.0,action:0.0}
+    t.samples[0]=Observation {data:[179.0,0.0,12.0,1.0]}
+    assert target_mark(l,0,0.5625,t,42,0).is_none()
+}
+
+test "a repair cannot cross another follow and leaves room for a new disjoint interval" {
+    let s=demo_studio()?
+    s.frame=20
+    s.selecting=true
+    s.picking_range=true
+    s.selection=.Some(Selection {frame:30,left:0.35,top:0.2,right:0.4,bottom:0.5})
+    pin_range_start(mut s)
+    s.timeline.clips[0].project.edit.subjects=[fixture_subject(50,80,21.0)]
+    seek(mut s,43)
+    assert !can_end_range(s)
+    seek(mut s,90)
+    assert !can_end_range(s)
+    seek(mut s,39)
+    assert can_end_range(s)
+    merge_range(mut s.timeline.clips[0].project.edit,fixture_subject(30,50,42.0))?
+    assert s.timeline.clips[0].project.edit.subjects.len()==2
+}
+
+test "target brackets do not intercept playback or pan input on a tracked clip" {
+    provide { ui.WindowHost } {
+        let s=demo_studio()?
+        s.frame=42
+        s.timeline.clips[0].project.edit.subjects=[fixture_subject(10,130,10.0)]
+        s.target=.Some(TargetMark {frame:42,x:0.5,y:0.5,w:0.33,h:0.55,estimated:false})
+        let w=ui.Scene.open<Control>(512,1344.0,848.0)
+        w.prefer(.Instant)
+        let sh=ui.Window.headless(.Dark)
+        let text=ui.OutlineText {}
+        let _=w.step_with(s,mut sh,text,studio_draw)
+        w.input_with(mut s,.Down {x:510.0,y:280.0},studio_draw,studio_on)
+        w.input_with(mut s,.Up {x:510.0,y:280.0},studio_draw,studio_on)
+        assert s.playing
+        let time:u64=120000000
+        for k in [ui.engine.EV_DOWN,ui.engine.EV_MOVE,ui.engine.EV_UP] {
+            let ev=ui.engine.HostEvent {kind:k,mods:1u32<<ui.engine.BUTTON_SHIFT,
+                a:if k==ui.engine.EV_DOWN {8160} else {9560},b:4480,t_ns:time}
+            assert sh.route_event_with(ev,mut w,mut s,studio_draw,studio_on)
+            if k==ui.engine.EV_MOVE {
+                assert s.preview.is_some()
+                s.target=.None
+                w.invalidate()
+            }
+            let _=w.step_with(s,mut sh,text,studio_draw)
+            time+=50000000
+        }
+        assert s.playing && s.pending.take() is .Some(.Key)
+    }
+}

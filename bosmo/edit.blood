@@ -1,0 +1,155 @@
+namespace bosmo
+
+@derive(std.Json, Copy)
+@std.Json(deny_unknown_fields)
+pub struct Camera {
+    pub yaw: f32 = 0.0
+    pub pitch: f32 = -47.0
+    pub roll: f32 = 0.0
+    pub fov: f32 = 170.0
+}
+
+@derive(std.Json, Copy)
+@std.Json(deny_unknown_fields)
+pub struct Key {
+    pub frame: u64
+    pub view: Camera
+    pub easing: u64 = 0
+    pub handles: Option<Handles> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Edit {
+    pub start: u64
+    pub end: u64
+    pub camera: Camera = Camera {}
+    pub keys: Vec<Key> = []
+    @std.Json(omit_empty: true)
+    pub subjects: Vec<Subject> = []
+    pub level: u64 = 3
+    @std.Json(omit_empty: true)
+    pub heading:Vec<BearingSample> = []
+    pub bank: f32 = 0.0
+    pub blur: u64 = 0
+    pub effects: Vec<Effect> = []
+    pub marks: Vec<Marker> = []
+    pub flow: bool = false
+    pub seam_pitch: f32 = 0.0
+    pub seam_yaw: f32 = 0.0
+    @std.Json(omit_empty: true)
+    pub seam_shift: Option<f32> = .None
+    pub curvature: f32 = 1.0
+    pub action: bool = true
+    pub format: u64 = 0
+    pub size: u64 = 2
+    pub audio: bool = true
+    pub lut: str = ""
+    pub strength: f32 = 100.0
+    pub grade: Vec<f32> = [0.0,0.0,0.0,0.0,0.0,0.0,0.0]
+    pub tone: Vec<f32> = [0.0,0.0,0.0,0.0,0.0]
+    pub input: u64 = 1
+    pub color: Palette = Palette {}
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Project {
+    pub version: u64 = 1
+    pub revision: u64 = 0
+    pub source: str
+    pub frames: u64
+    pub edit: Edit
+}
+
+priv fn valid(c: Camera) -> bool {
+    std.f32.abs(c.yaw) <= 360.0 && std.f32.abs(c.pitch) <= 90.0 &&
+        std.f32.abs(c.roll) <= 180.0 && c.fov >= 5.0 && c.fov <= 175.0
+}
+
+pub fn validate(project: Project, frames: u64) fails { Issue } {
+    let e = project.edit
+    check_palette(e.color)?
+    check_effects(e.effects,frames)?
+    validate_marks(e.marks,frames)?
+    validate_subjects(e.subjects,frames)?
+    validate_heading(e.heading,frames)?
+    if e.blur>3 { fail .Project }
+    if project.version != 1 || frames != project.frames || e.end > frames || e.start >= e.end ||
+        e.level > 4 || e.format > 3 || e.size > 3 || e.input > 2 || !valid(e.camera) ||
+        !(e.bank >= 0.0 && e.bank <= 100.0 && e.curvature >= 0.0 && e.curvature <= 1.0 &&
+          std.f32.abs(e.seam_pitch)<=1.0 && std.f32.abs(e.seam_yaw)<=1.0 &&
+          std.f32.abs(e.seam_shift ?? 0.0)<=0.5 &&
+          e.strength >= 0.0 && e.strength <= 100.0) ||
+        e.grade.len() != 7 || e.tone.len() != 5 { fail .Project }
+    for k in 0..e.keys.len() {
+        let key = e.keys[k]
+        if key.frame >= frames || !valid(key.view) || !valid_curve(key) ||
+            (k > 0 && key.frame <= e.keys[k - 1].frame) { fail .Project }
+    }
+    for x in e.grade { if !(std.f32.abs(x) <= 100.0) { fail .Project } }
+    for x in e.tone { if !(std.f32.abs(x) <= 360.0) { fail .Project } }
+    if std.f32.abs(e.grade[0]) > 10.0 { fail .Project }
+}
+
+pub fn Edit.dimensions(e: Edit, preview: bool) -> (u64, u64) {
+    let n: u64 = if preview { 160 } else { match e.size { 0 => 80, 1 => 120, 2 => 240, _ => 160 } }
+    match e.format {
+        0 => (16*n, 9*n)
+        1 => (9*n, 16*n)
+        2 if n == 160 => (2048, 2048)
+        2 => (10*n, 10*n)
+        _ if preview => (3072,1536)
+        _ => (32*n,16*n)
+    }
+}
+
+priv fn wrap(a: f32) -> f32 { a - 360.0 * std.f32.floor((a + 180.0) / 360.0) }
+
+pub fn Edit.at(e: Edit, frame: u64) -> Camera {
+    e.follow(frame,e.at_time(frame.to_f64()))
+}
+
+priv fn after(keys: [Key], frame: f64) -> u64 {
+    let i: u64 = 0
+    let hi = keys.len()
+    while i < hi {
+        let m = (i + hi) / 2
+        if keys[m].frame.to_f64() <= frame { i = m + 1 } else { hi = m }
+    }
+    i
+}
+
+pub fn Edit.at_time(e: Edit, frame: f64) -> Camera {
+    if e.keys.is_empty() { return e.camera }
+    let i = after(e.keys,frame)
+    if i == 0 { return e.keys[0].view }
+    let a = e.keys[i - 1]
+    if i == e.keys.len() || a.frame.to_f64() == frame { return a.view }
+    let b = e.keys[i]
+    let t = (frame - a.frame.to_f64()).to_f32() / (b.frame - a.frame).to_f32()
+    let u = progress(a,t)
+    let x = a.view
+    let y = b.view
+    let arc = wrap(y.yaw - x.yaw)
+    if arc == -180.0 && y.yaw > x.yaw { arc = 180.0 }
+    Camera {
+        yaw: wrap(x.yaw + u * arc)
+        pitch: x.pitch + u * (y.pitch - x.pitch)
+        roll: x.roll + u * (y.roll - x.roll)
+        fov: x.fov + u * (y.fov - x.fov)
+    }
+}
+
+pub fn Camera.orientation(c: Camera) -> math.Quat {
+    math.Quat.from_rotation_z(-c.yaw * RAD).mul(math.Quat.from_rotation_x(c.pitch * RAD)).mul(math.Quat.from_rotation_y(c.roll * RAD))
+}
+
+test "keyframes use the shortest arc and the selected outgoing curve" {
+    let e = Edit { start: 0, end: 21, keys: [
+        Key { frame: 0, view: Camera { yaw: 170.0 } },
+        Key { frame: 10, view: Camera { yaw: -170.0 }, easing: 4 },
+        Key { frame: 20, view: Camera { yaw: 40.0 } }
+    ] }
+    assert e.at(5).yaw == -180.0 && e.at(19).yaw == -170.0 && e.at(20).yaw == 40.0
+}

@@ -1,0 +1,377 @@
+namespace bosmo
+
+priv fn ink(value: u32) -> ui.Color {
+    ui.Color.srgb((value>>16).to_u8(),((value>>8)&255).to_u8(),(value&255).to_u8(),1.0)
+}
+
+priv fn face(mut v: ui.View<Control>,size: f32,color: u32,font: u8) -> ui.StyleId {
+    v.style(ui.Style { color:.Some(ink(color)),font:ui.Font { size_pt:size,face:font,explicit_face:true } })
+}
+
+priv fn panel(mut v: ui.View<Control>,bg: u32,radius: f32) -> ui.StyleId {
+    v.style(ui.Style { bg:.Some(ink(bg)),radius })
+}
+
+priv fn tool(mut v: ui.View<Control>,key: str,label: str,width: f32,strong: bool,c: Control) {
+    let style=v.style(ui.Style {
+        bg:.Some(ink(if strong { 0xffb34a } else { 0x2a2e35 }))
+        color:.Some(ink(if strong { 0x18130c } else { 0xe5e8ec }))
+        hover_bg:.Some(ink(if strong { 0xffcc78 } else { 0x3c424c }))
+        pressed_bg:.Some(ink(if strong { 0xf6a12d } else { 0x4a5059 }))
+        pad:if c is .Level { ui.Insets.xy(3.0,4.0) } else { ui.Insets.unset() }
+        text_align:if c is .Level { .Some(.Center) } else { .None }
+        font:ui.Font { size_pt:12.0,face:ui.FACE_SEMIBOLD,explicit_face:true }
+        radius:6.0
+    })
+    v.button_box(key,label,.Fixed {pt:width},.Fixed {pt:30.0},style,c)
+}
+
+priv fn code_time(f: u64,r: Rate) -> str {
+    let fps=std.f64.round(r.value()).to_u64()
+    let second=f/fps
+    "${pad(second/60,2)}:${pad(second%60,2)}:${pad(f%fps,2)}"
+}
+
+priv fn stroke(mut c: ui.canvas.Ctx,x: f32,y: f32,z: f32,t: f32,width: f32,color: u32) {
+    c.line(ui.canvas.Pt.new(x,y),ui.canvas.Pt.new(z,t),ui.canvas.StrokeStyle { width,ink:ink(color) })
+}
+
+priv fn slider(mut v: ui.View<Control>,axis: u64,name: str,value: f32,lo: f32,hi: f32) {
+    let ratio=std.num.clamp((value-lo)/(hi-lo),0.0,1.0)
+    let number=slider_text(axis,value)
+    v.col(name,ui.Box {gap:1.0}) { v =>
+        v.row("label",ui.Box { align:.Center,justify:.SpaceBetween }) { v =>
+            v.text("name",name,face(mut v,13.0,0xc8ced7,ui.FACE_MEDIUM))
+            v.text("degree",number,face(mut v,12.0,0xf5f6f8,ui.FACE_MONO))
+        }
+        v.canvas("range",ui.Size { w:240.0,h:18.0 }) { mut c,_ =>
+            let x=6.0+228.0*ratio
+            stroke(mut c,6.0,9.0,234.0,9.0,2.0,0x3c434e)
+            stroke(mut c,6.0,9.0,x,9.0,2.0,0xffb34a)
+            c.line(ui.canvas.Pt.new(x-0.1,9.0),ui.canvas.Pt.new(x+0.1,9.0),
+                ui.canvas.StrokeStyle { width:10.0,ink:ink(0xf4f6fa),caps:ui.CAP_ROUND })
+        }
+        v.on_drag { e =>
+            let pos=std.num.clamp((e.ratio_x()*240.0-6.0)/228.0,0.0,1.0)
+            if e.kind is .Cancel { .Some(.Cancel) }
+            else { .Some(.Adjust { axis,value:lo+pos*(hi-lo),finish:e.kind is .End }) }
+        }
+    }
+}
+
+priv fn inspector(s: Studio,mut v: ui.View<Control>) {
+    let (i,f)=cursor(s)
+    let shot=s.timeline.clips[i]
+    let e=shot.project.edit
+    let cam=s.preview ?? e.at(f)
+    let hint=face(mut v,11.0,0x939ca9,ui.FACE_SEMIBOLD)
+    v.scroll("inspector",ui.Box { w:.Fixed {pt:280.0},h:.Fill,pad:ui.Insets.all(20.0),
+        gap:8.5,style:panel(mut v,0x1a1d22,8.0) }) { v =>
+        v.row("name",ui.Box { align:.Center,justify:.SpaceBetween }) { v =>
+            v.text("camera","Camera",face(mut v,18.0,0xf1f3f6,ui.FACE_USER))
+            v.text("id","SHOT  ${pad(i+1,2)}",hint)
+        }
+        v.text("source","SOURCE  ${pad(f,5)}    /    ${e.end-e.start} FRAMES",hint)
+        subject_tools(s,mut v,hint)
+        slider(mut v,0,"Yaw",cam.yaw,-180.0,180.0)
+        slider(mut v,1,"Pitch",cam.pitch,-90.0,90.0)
+        slider(mut v,2,"Roll",cam.roll,-180.0,180.0)
+        slider(mut v,3,"Field of view",cam.fov,5.0,175.0)
+        v.row("keyline",ui.Box { align:.Center,justify:.SpaceBetween }) { v =>
+            tool(mut v,"set","◆   Set keyframe",132.0,false,.Key)
+            v.text("count","${e.keys.len()} keys",hint)
+        }
+        v.rect("border",ui.Box { h:.Fixed {pt:1.0},style:panel(mut v,0x363b43,0.0) })
+        v.row("stabilizer",ui.Box {align:.Center,justify:.SpaceBetween}) { v =>
+            v.text("stab","STABILIZATION",hint)
+            if s.timeline.output.format==0 {
+                tool(mut v,"lens",if e.action { "Action lens" } else { "Standard" },104.0,false,.Lens)
+            }
+        }
+        v.row("stabilize",ui.Box { gap:2.0 }) { v =>
+            tool(mut v,"off","Off",34.0,e.level==0,.Level {id:0})
+            tool(mut v,"horizon","Horizon",56.0,e.level==1,.Level {id:1})
+            tool(mut v,"lock","Lock",43.0,e.level==2,.Level {id:2})
+            tool(mut v,"smooth","Smooth",57.0,e.level==3,.Level {id:3})
+            tool(mut v,"ride","Ride",42.0,e.level==4,.Level {id:4})
+        }
+        v.row("motion",ui.Box {gap:8.0}) { v =>
+            tool(mut v,"dips","Mark steep tilts",112.0,false,.MarkTilt)
+            tool(mut v,"flow",if e.flow { "Optical flow" } else { "Fixed seam" },120.0,false,.Flow)
+        }
+        v.row("review",ui.Box { gap:8.0 }) { v =>
+            tool(mut v,"map","Seam map   S",112.0,s.inspection.mode==1,.Inspect {mode:1})
+            tool(mut v,"fixed","Fixed preview   F",120.0,s.inspection.mode==2,.Inspect {mode:2})
+        }
+        v.row("compare",ui.Box { gap:8.0 }) { v =>
+            tool(mut v,"raw-gyro","Gyro bypass   G",112.0,s.inspection.mode==3,.Inspect {mode:3})
+            tool(mut v,"check-detail",if s.inspection.detail { "Fit view   D" } else { "Detail 3×   D" },120.0,s.inspection.detail,.Detail)
+        }
+        if s.inspection.mode==1 {
+            v.text("guide","Lens gap     Teal  ≤2     Gold  8     Red  ≥20",hint)
+        }
+        view_panel(s,i,mut v,hint)
+        for k in e.keys {
+            if k.frame==f { tool(mut v,"deletekey","Remove this keyframe",234.0,false,.DeleteKey);break }
+        }
+        v.text("clip","TRIM TO PLAYHEAD",hint)
+        v.row("trim",ui.Box { gap:8.0 }) { v =>
+            tool(mut v,"in","Set in",112.0,false,.Trim {left:true})
+            tool(mut v,"out","Set out",120.0,false,.Trim {left:false})
+        }
+        v.row("clip-actions",ui.Box { gap:8.0 }) { v =>
+            tool(mut v,"duplicate","Duplicate",112.0,false,.Duplicate)
+            tool(mut v,"remove","Remove",120.0,false,.Remove)
+        }
+    }
+}
+
+priv fn studio_draw(s: Studio,mut v: ui.View<Control>) {
+    let vp=v.vp()
+    let t=s.timeline
+    let n=total(s.spans)
+    let dims=Edit { start:0,end:1,format:t.output.format,size:t.output.size }
+    let (w,h)=dims.dimensions(false)
+    let format=match t.output.format { 0=>"16 : 9",1=>"9 : 16",2=>"1 : 1",_=>"360°" }
+    let subtle=face(mut v,12.0,0x9da7b6,ui.FACE_MEDIUM)
+    let white=face(mut v,14.0,0xf3f4f7,ui.FACE_SEMIBOLD)
+    let clock=face(mut v,13.0,0xffbd65,ui.FACE_TABULAR_MONO)
+    let slot=ui.ExternalSlot {raw:1u32}
+    let width=std.num.max(80.0,vp.w-332.0)
+    let height=std.num.max(80.0,vp.h-312.0)
+    let scale=std.num.min(width/w.to_f32(),height/h.to_f32())
+    let size=ui.Size { w:w.to_f32()*scale,h:h.to_f32()*scale }
+    v.col("studio",ui.Box { h:.Fill,gap:12.0,pad:ui.Insets.all(16.0),style:panel(mut v,0x101216,0.0) }) { v =>
+        v.key(.Space,ui.Mods {},.Toggle)
+        v.key(.Escape,ui.Mods {},.Cancel)
+        v.key(.Left,ui.Mods {},.Step {forward:false})
+        v.key(.Right,ui.Mods {},.Step {forward:true})
+        v.key(.Char {ch:115u32},ui.Mods {},.Inspect {mode:1})
+        v.key(.Char {ch:102u32},ui.Mods {},.Inspect {mode:2})
+        v.key(.Char {ch:103u32},ui.Mods {},.Inspect {mode:3})
+        v.key(.Char {ch:109u32},ui.Mods {},.Inspect {mode:UNMATCHED})
+        v.key(.Char {ch:98u32},ui.Mods {},.Inspect {mode:UNGRADED})
+        v.key(.Char {ch:100u32},ui.Mods {},.Detail)
+        v.key(.Char {ch:91u32},ui.Mods {},.Visit {forward:false})
+        v.key(.Char {ch:93u32},ui.Mods {},.Visit {forward:true})
+        v.key(.Char {ch:122u32},ui.Mods {cmd:true},.Undo)
+        v.key(.Char {ch:122u32},ui.Mods {cmd:true,shift:true},.Redo)
+        v.row("bar",ui.Box { h:.Fixed {pt:34.0},align:.Center,gap:9.0 }) { v =>
+            v.text("wordmark","bosmo",face(mut v,24.0,0xffb34a,ui.FACE_USER))
+            v.text("slash","/",subtle)
+            if s.notice.is_empty() && vp.w>1080.0 { v.text("name",brief(s.name,16),white) }
+            v.text("status",if s.notice.is_empty() { "Saved  ·  r${t.revision}" } else { s.notice },subtle)
+            v.space()
+            tool(mut v,"projects","Projects",78.0,s.pane==2,.Pane { id:2 })
+            tool(mut v,"media","Media",64.0,s.pane==1,.Pane { id:1 })
+            if n>0 { tool(mut v,"camera","Camera",74.0,s.pane==0,.Pane { id:0 }) }
+            if n>0 { tool(mut v,"edit","Edit",54.0,s.pane==4,.Pane { id:4 }) }
+            if n>0 { tool(mut v,"color","Color",62.0,s.pane==3,.Pane { id:3 }) }
+            tool(mut v,"undo","Undo",60.0,false,.Undo)
+            tool(mut v,"redo","Redo",60.0,false,.Redo)
+            if n>0 {
+                tool(mut v,"ratio",format,72.0,false,.Ratio)
+            }
+            if s.exporting is .Some(rev) {
+                if vp.w>=1190.0 { v.text("revision","r$rev",subtle) }
+                tool(mut v,"stop-export",if s.stopping {"Stopping…"} else {"${s.progress}%   ·   Cancel"},116.0,false,.StopExport)
+            } else if n>0 { tool(mut v,"export","Export   ↗",116.0,true,.Export) }
+        }
+        if n==0 && s.pane==1 && !s.folder.videos.is_empty() { contact_sheet(s,mut v) }
+        else if n==0 {
+            v.row("start",ui.Box { h:.Fill,gap:12.0 }) { v =>
+                v.col("landing",ui.Box { h:.Fill,align:.Center,justify:.Center,gap:14.0,style:panel(mut v,0x16191f,8.0) }) { v =>
+                    v.text("empty",if s.pane==2 { "Choose a project folder" } else { "Add your first shot" },
+                        face(mut v,26.0,0xf6f7fa,ui.FACE_USER))
+                    v.text("detail",if s.pane==2 { "Recordings stay in place. Edits and exports live in the project folder." }
+                        else { "Choose a recording in Media or link a DJI Osmo 360 video." },subtle)
+                    if s.pane==2 { tool(mut v,"choose","Open folder…",144.0,true,.OpenFolder {create:false}) }
+                    else { tool(mut v,"link","+  Link videos…",144.0,true,.Link) }
+                }
+                folder_panel(s,mut v)
+            }
+        }
+        else {
+            v.row("workspace",ui.Box {h:.Fill,gap:12.0}) { v =>
+                v.col("viewer",ui.Box {h:.Fill,gap:10.0}) { v =>
+                    v.col("viewport",ui.Box { h:.Fill,align:.Center,justify:.Center,style:panel(mut v,0x08090b,6.0) }) { v =>
+                        if s.offline {
+                            v.text("offline","Preview unavailable",white)
+                            v.text("help","Check the recording and LUT, or relink this shot.",subtle)
+                            tool(mut v,"fix","Relink OSV…",128.0,true,.Asset {kind:.Recording})
+                        } else if s.selecting { tracking_view(s,mut v,size,slot) }
+                        else {
+                            v.stack("picture",ui.Box {w:.Fixed {pt:size.w},h:.Fixed {pt:size.h}}) { v =>
+                                v.image("movie",size,ui.ImageId.external(slot))
+                                if s.target is .Some(mark) && s.show_target && s.pane==0 && mark.frame==s.frame {
+                                    v.canvas("target",size) {mut c,_ => draw_target(mut c,size,mark)}
+                                }
+                            }
+                            v.on_click(.Toggle)
+                            camera_pointer(s,mut v)
+                        }
+                    }
+                    v.row("transport",ui.Box {align:.Center,gap:9.0}) { v =>
+                        v.text("now",code_time(s.frame,t.rate),clock)
+                        v.text("of","/  ${code_time(n,t.rate)}",subtle)
+                        if s.has_audio && !s.menu {
+                            let title=if s.muted { "Unmute" } else if s.mixing { "Mixing…" } else { "Mute" }
+                            tool(mut v,"mute",title,68.0,false,.Mute)
+                        }
+                        v.space()
+                        if s.menu {
+                            if s.pane==0 {
+                                tool(mut v,"detail",if s.inspection.detail {"Fit view"} else {"Detail 3×"},78.0,false,.Detail)
+                            }
+                            tool(mut v,"blade","Split here",78.0,false,.Split)
+                            tool(mut v,"pin","+ Marker",78.0,false,.Mark)
+                            tool(mut v,"key","+ Keyframe",96.0,true,.Key)
+                            tool(mut v,"close","×",30.0,false,.Cancel)
+                        } else {
+                            tool(mut v,"back","‹",38.0,false,.Step {forward:false})
+                            tool(mut v,"play",if s.playing { "Pause" } else { "Play" },76.0,true,.Toggle)
+                            tool(mut v,"next","›",38.0,false,.Step {forward:true})
+                        }
+                        v.space()
+                        if s.inspection.mode!=0 || s.inspection.detail {
+                            if !s.menu { tool(mut v,"restore","${inspection_title(s)}   ×",164.0,true,.Cancel) }
+                        } else { v.text("resolution","$w × $h   ·   HEVC",subtle) }
+                    }
+                }
+                if s.pane==0 { inspector(s,mut v) } else if s.pane==3 { color_panel(s,mut v) }
+                else if s.pane==4 { edit_panel(s,mut v) } else { folder_panel(s,mut v) }
+            }
+            tracks(s,mut v)
+        }
+    }
+}
+
+
+priv fn tracks(s: Studio,mut v: ui.View<Control>) {
+    let n=total(s.spans)
+    let (current,_)=cursor(s)
+    let width=v.vp().w-64.0
+    let scale=width/n.to_f32()
+    let subtle=face(mut v,12.0,0x9fa9b8,ui.FACE_MEDIUM)
+    let t=s.timeline
+    v.col("track",ui.Box { h:.Fixed {pt:178.0},pad:ui.Insets.all(14.0),
+        style:panel(mut v,0x191c21,8.0),gap:9.0 }) { v =>
+        v.row("edit",ui.Box { gap:8.0,align:.Center }) { v =>
+            v.text("timeline","Timeline",face(mut v,16.0,0xf5f7fa,ui.FACE_USER))
+            let shots=if s.spans.len()==1 { "1 shot" } else { "${s.spans.len()} shots" }
+            if s.ghost is .Some(g) { v.text("move","Move to   ${code_time(g.at,t.rate)}",subtle) }
+            else { v.text("length","$shots   ·   ${s.pins.len()} marks",subtle) }
+            v.space()
+            if !s.pins.is_empty() && v.vp().w>=1190.0 {
+                tool(mut v,"prev-pin","‹ Mark",68.0,false,.Visit {forward:false})
+                tool(mut v,"next-pin","Mark ›",68.0,false,.Visit {forward:true})
+            }
+            tool(mut v,"previous","Previous cut",98.0,false,.Cut {forward:false})
+            tool(mut v,"next","Next cut",78.0,false,.Cut {forward:true})
+            tool(mut v,"split","Split",64.0,false,.Split)
+            tool(mut v,"mark","+ Marker",84.0,false,.Mark)
+            tool(mut v,"left","Move left",82.0,false,.Shift {right:false})
+            tool(mut v,"right","Move right",92.0,false,.Shift {right:true})
+        }
+        v.row("time",ui.Box { justify:.SpaceBetween }) { v =>
+            for i in 0..9 {
+                v.text("tick$i",code_time(i*n/8,t.rate),face(mut v,11.0,0x909baa,ui.FACE_MONO))
+            }
+        }
+        v.canvas("ruler",ui.Size {w:width,h:90.0}) { mut c,_ =>
+            for i in 0..81 {
+                let x=i.to_f32()*width/80.0
+                stroke(mut c,x,0.0,x,if i%10==0 { 9.0 } else { 4.0 },1.0,0x525c6c)
+            }
+            for cue in t.captions {
+                if cue.start>=n { break }
+                let x=cue.start.to_f32()*scale
+                let b=std.num.min(n,cue.end).to_f32()*scale
+                stroke(mut c,x+1.0,19.0,b-1.0,19.0,10.0,if t.hide_captions {0x494152} else {0xb9a8e2})
+            }
+            for i in 0..s.spans.len() {
+                let span=s.spans[i]
+                let a=span.start.to_f32()*scale
+                let b=(span.end-span.overlap).to_f32()*scale
+                let bg=if current==i { 0x42779b } else { 0x2c475b }
+                stroke(mut c,a+1.5,47.0,b-1.5,47.0,36.0,bg)
+                let silent=!t.output.audio || !t.clips[i].has_audio || !t.clips[i].project.edit.audio || t.clips[i].volume==0.0
+                stroke(mut c,a+1.5,70.0,b-1.5,70.0,7.0,if silent { 0x34383e } else { 0x366b65 })
+                if current==i { stroke(mut c,a+1.5,29.0,b-1.5,29.0,2.0,0xaddbf9) }
+                if t.output.format!=3 {
+                    let e=t.clips[i].project.edit
+                    for fx in e.effects {
+                        if fx.end<=e.start || fx.start>=e.end { continue }
+                        let x=a+scale*local_frame(t.clips[i],std.num.max(e.start,fx.start),t.rate).to_f32()
+                        let stop=local_frame(t.clips[i],std.num.min(e.end,fx.end)-1,t.rate)+1
+                        stroke(mut c,x,34.0,a+scale*stop.to_f32(),34.0,3.0,0xf7bb76)
+                    }
+                }
+                if span.overlap>0 {
+                    let half=span.overlap.to_f32()*scale*0.5
+                    stroke(mut c,b-half,37.0,b+half,57.0,1.5,0xaccbe3)
+                    stroke(mut c,b-half,57.0,b+half,37.0,1.5,0xaccbe3)
+                }
+                for k in t.clips[i].project.edit.keys {
+                    if k.frame<t.clips[i].project.edit.start || k.frame>=t.clips[i].project.edit.end { continue }
+                    let x=a+scale*local_frame(t.clips[i],k.frame,t.rate).to_f32()
+                    // Lines share the same draw batch as the blue clip strip.
+                    // Filled triangles are painted underneath that batch.
+                    stroke(mut c,x-5.0,47.0,x,41.0,2.2,0xeef6ff)
+                    stroke(mut c,x,41.0,x+5.0,47.0,2.2,0xeef6ff)
+                    stroke(mut c,x+5.0,47.0,x,53.0,2.2,0xeef6ff)
+                    stroke(mut c,x,53.0,x-5.0,47.0,2.2,0xeef6ff)
+                }
+            }
+            let rate=t.rate.value()
+            let selected=std.num.min(s.lane,t.music.len())
+            for turn in 0..t.music.len() {
+                let j=(selected+turn+1)%t.music.len()
+                let m=t.music[j]
+                let a=(m.start*rate).to_f32()*scale
+                if a>=width { continue }
+                let b=std.num.min(width,((m.start+m.duration)*rate).to_f32()*scale)
+                let color=if m.muted || !t.output.audio || m.volume==0.0 { 0x414956 } else if j==selected { 0x54c9af } else { 0x338476 }
+                stroke(mut c,a,82.0,b,82.0,10.0,color)
+                if j==selected && bed(m) && !m.muted && m.volume>0.0 && s.pane==4 && s.section==1 && !s.reduction.is_empty() {
+                    draw_duck_curve(mut c,s,width,a,b)
+                }
+                if m.fade_in>0.0 { stroke(mut c,a,86.0,std.num.min(b,a+(m.fade_in*rate).to_f32()*scale),78.0,1.0,0xc0efe7) }
+                if m.fade_out>0.0 {
+                    let start=((m.start+m.duration-m.fade_out)*rate).to_f32()*scale
+                    if start<b { stroke(mut c,start,78.0,b,86.0,1.0,0xc0efe7) }
+                }
+            }
+            if s.ghost is .Some(g) {
+                let x=g.at.to_f32()*scale
+                let y:f32=match g.kind { .Key=>47.0,.Sound=>82.0,.Title=>19.0 }
+                stroke(mut c,x,y,std.num.min(width,x+std.num.max(3.0,g.length.to_f32()*scale)),y,8.0,0xffc35f)
+            }
+            for span in s.sections {
+                let x=scale*span.start.to_f32()
+                let right=std.num.max(x+1.0,scale*span.end.to_f32())
+                stroke(mut c,x,61.0,right,61.0,4.0,if span.gap { 0xfab970 } else { 0x68e2c5 })
+            }
+            for pin in s.pins {
+                let x=scale*pin.output.to_f32()
+                let color=match pin.marker.color { "mint"=>0x62efc7,"blue"=>0x78c4ff,"rose"=>0xff8b9b,"violet"=>0xc699f1,_=>0xffb34a }
+                c.tri_solid(ui.canvas.Pt.new(x-4.0,2.0),ui.canvas.Pt.new(x+4.0,2.0),ui.canvas.Pt.new(x,10.0),ink(color),0u32)
+            }
+            let x=s.frame.to_f32()*scale
+            if s.drop_at is .Some(at) {
+                let dx=if at<s.spans.len() { s.spans[at].start.to_f32()*scale } else { width-2.0 }
+                stroke(mut c,dx,0.0,dx,89.0,4.0,0x6bfed0)
+            }
+            stroke(mut c,x,1.0,x,87.0,2.0,0xffb34a)
+            stroke(mut c,x-4.0,2.0,x+4.0,2.0,4.0,0xffb34a)
+        }
+        v.on_drag { e =>
+            if e.kind is .Cancel { .Some(.Cancel) }
+            else {
+                let x=e.start_x-e.rect.x
+                let y=e.start_y-e.rect.y
+                .Some(ruler_drag(s,scale,x,y,e.dx,e.ratio_x(),e.kind is .End))
+            }
+        }
+    }
+}

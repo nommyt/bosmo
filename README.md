@@ -1,0 +1,46 @@
+# Bosmo
+
+A local DJI Osmo 360 editor written in [Blood](https://github.com/anomalyco/blood). Reframe two fisheye streams, stabilize from the camera gyro, edit a multi-shot timeline and export 10-bit HEVC. The desktop app and headless CLI share the same timeline and render engine.
+
+**Apple silicon test build · 0.2.7** · [Mac builds](https://github.com/nommyt/bosmo/releases) · [Editor guide](BOSMO.md) · [Timeline API](BOSMO-TIMELINE.md) · [Benchmarks](BOSMO-BENCHMARKS.md)
+
+## Start editing
+
+Install FFmpeg with FFprobe. Open Bosmo, choose a folder of OSV recordings and click a recording in Media to start a timeline. Use separate folders for independent timelines. Bosmo stores edits in `.bosmo` under the project and writes exports alongside it.
+
+- **Frame the shot.** Right-drag to look around during playback. Scroll to zoom. Left-click or press Space to play or pause. Use a saved angle or camera path on the next clip.
+- **Review the stitch.** Compare fixed and optical flow stitching, Horizon, Lock, Smooth and Ride. [Match a reference export](BOSMO-ALIGNMENT.md) and press M to inspect the correction.
+- **Edit.** Trim, split, reorder, crossfade, retime, mix audio and add titles. Duck music under original sound or a voice track. Load a CUBE, adjust a profile and press B to compare with the ungraded image.
+- **Track.** [Box a subject and repair a gap](BOSMO-TRACKING.md) using a compatible local embedding pack. Review estimates through occlusions. Model weights, camera LUTs and test recordings are separate.
+- **Deliver.** Export a landscape, portrait, square or panoramic video. Continue editing while the render runs.
+
+## Agent workflow
+
+```sh
+b=/Applications/Bosmo.app/Contents/MacOS/bosmo
+p="$HOME/Movies/My Project"
+"$b" agent timeline "$p" inspect
+"$b" agent timeline "$p" export "$p/Review.mp4"
+"$b" agent timeline "$p" verify "$p/Review.mp4" --decode
+```
+
+Use `bosmo --help` for commands. The [timeline guide](BOSMO-TIMELINE.md) covers revisioned JSON batches, undo, progress and cancellation.
+
+## Build from source
+
+Use Apple command line tools, Blood 0.0.24, ImageMagick and FFmpeg on an Apple silicon Mac with Metal and hardware HEVC support. See [setup notes](BOSMO.md#build-on-macos) if the linker needs an explicit SDK.
+
+```sh
+export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+blood check --all-errors
+blood lint
+blood test --engine native
+packaging/bosmo-macos.sh
+open target/Bosmo.app
+```
+
+The [build workflow](.github/workflows/macos.yml) tests the non-Metal subset on pushes to main, builds the app and creates a GitHub artifact attestation. Builds are ad hoc signed and have no Apple notarization. GPU, camera and player checks need physical hardware. The scripts named `bosmo-check-*` also require the separate local demo kit.
+
+## Current limits
+
+The editor targets the tested 10-bit dual-lens OSV layout with DJMD metadata on Apple silicon. General MP4/MOV input, Linux and a persistent export queue remain open. Fast trees, nearby objects and long tracking gaps still need visual review. This independent project has no affiliation with DJI. See [credits](THIRD_PARTY.md).

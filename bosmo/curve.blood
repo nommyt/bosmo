@@ -1,0 +1,102 @@
+namespace bosmo
+
+@derive(std.Json, Copy)
+@std.Json(deny_unknown_fields)
+pub struct Handles {
+    pub x1: f32
+    pub y1: f32
+    pub x2: f32
+    pub y2: f32
+}
+
+pub fn valid_curve(k: Key) -> bool {
+    if k.handles is .Some(h) {
+        return k.easing == 8 && h.x1 >= 0.0 && h.x1 <= h.x2 && h.x2 <= 1.0 &&
+            h.y1 >= 0.0 && h.y1 <= 1.0 && h.y2 >= 0.0 && h.y2 <= 1.0
+    }
+    k.easing <= 7
+}
+
+priv fn cubic(a: f32, b: f32, t: f32) -> f32 {
+    let u = 1.0-t
+    t*(3.0*u*(u*a+t*b)+t*t)
+}
+
+priv fn bezier(x: f32, h: Handles) -> f32 {
+    if x <= 0.0 || x >= 1.0 { return x }
+    let lo: f32 = 0.0
+    let hi: f32 = 1.0
+    // Handles can coincide with the endpoints or with each other.
+    for _ in 0..21 {
+        let t = 0.5*(lo+hi)
+        if cubic(h.x1,h.x2,t) < x { lo = t } else { hi = t }
+    }
+    cubic(h.y1,h.y2,0.5*(lo+hi))
+}
+
+pub fn progress(k: Key, t: f32) -> f32 {
+    if t <= 0.0 || t >= 1.0 { return t }
+    if k.handles is .Some(h) { return bezier(t,h) }
+    match k.easing {
+        1 => t
+        2 => t*t
+        3 => t*(2.0-t)
+        4 => 0.0
+        5 => 1.0
+        6 => cubic(0.8,0.2,t)
+        7 => bezier(t,Handles { x1:0.14,y1:0.0,x2:0.86,y2:1.0 })
+        _ => t*t*(3.0-2.0*t)
+    }
+}
+
+pub fn curve_from(k: Key, value: std.json.Cursor) -> Key fails { std.json.Bad, Issue } {
+    let out = k
+    out.handles = .None
+    if value.kind()? is .Object {
+        let points = value.field("custom")?.decode<Vec<f32>>()?
+        if points.len() != 4 { fail .Project }
+        out.easing = 8
+        out.handles = .Some(Handles { x1:points[0],y1:points[1],x2:points[2],y2:points[3] })
+    } else {
+        out.easing = match value.as_str()? {
+            "smooth" => 0
+            "linear" => 1
+            "ease_in" => 2
+            "ease_out" => 3
+            "hold" => 4
+            "jump" => 5
+            "fast_both" => 6
+            "glide" => 7
+            _ => fail .Unsupported
+        }
+    }
+    if !valid_curve(out) { fail .Project }
+    out
+}
+
+pub fn connections(mut keys: Vec<Key>, data: std.json.Cursor) fails { std.json.Bad, Issue } {
+    let cursor = data
+    let positions = Map.new<u64,u64>()
+    for i in 0..keys.len() { positions.insert(keys[i].frame,i) }
+    while cursor.next_field()? is .Some(pair) {
+        let frame = std.num.parse_u64(pair.key_str()?) catch { _ => fail .Project }
+        let pos = positions.get(frame) catch { _ => fail .Project }
+        if pos+1 >= keys.len() { fail .Project }
+        keys[pos] = curve_from(keys[pos],pair.value)?
+        positions.remove(frame)
+    }
+}
+
+test "camera connections preserve glide, fast ends and custom handles" {
+    let keys = Vec.new<Key>()
+    for i in 0..4 { keys.push(Key { frame:i*10,view:Camera {} }) }
+    connections(mut keys,std.json.Cursor.new("""
+        {"20":"fast_both","0":{"custom":[0,0,0,1]},"10":"glide"}
+        """))?
+    assert std.f32.abs(progress(keys[0],0.125)-0.5) < 0.00001
+    assert std.f32.abs(progress(keys[1],0.5)-0.5) < 0.00001
+    assert progress(keys[2],0.1) > 0.19
+    let last: Option<()> = try connections(mut keys,std.json.Cursor.new("{\"30\":\"glide\"}"))
+    let reversed: Option<()> = try connections(mut keys,std.json.Cursor.new("{\"0\":{\"custom\":[1,0,0,1]}}"))
+    assert last.is_none() && reversed.is_none()
+}

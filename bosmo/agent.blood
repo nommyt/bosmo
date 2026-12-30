@@ -1,0 +1,180 @@
+namespace bosmo
+
+/// Input is a snapshot at a specific revision. Edits produce a new snapshot.
+/// A failed batch has no observable effect on the source file.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Changes {
+    pub revision: u64
+    pub edit: Option<Edit> = .None
+    pub start: Option<u64> = .None
+    pub end: Option<u64> = .None
+    pub camera: Option<Camera> = .None
+    pub remove: Vec<u64> = []
+    pub keys: Vec<Key> = []
+    pub subjects: Option<Vec<Subject>> = .None
+    pub follow: Option<FollowEdit> = .None
+    pub level: Option<u64> = .None
+    pub heading:Option<Vec<BearingSample>> = .None
+    pub bank: Option<f32> = .None
+    pub blur: Option<u64> = .None
+    pub effects: Option<Vec<Effect>> = .None
+    pub marks: Vec<Mark> = []
+    pub flow: Option<bool> = .None
+    pub seam_pitch: Option<f32> = .None
+    pub seam_yaw: Option<f32> = .None
+    @std.Json(omit_empty: true)
+    pub seam_shift: Option<f32> = .None
+    pub format: Option<u64> = .None
+    pub size: Option<u64> = .None
+    pub action: Option<bool> = .None
+    pub curvature: Option<f32> = .None
+    pub audio: Option<bool> = .None
+    pub lut: Option<str> = .None
+    pub strength: Option<f32> = .None
+    pub input: Option<u64> = .None
+    pub color: Option<Palette> = .None
+    pub grade: Option<Vec<f32>> = .None
+    pub tone: Option<Vec<f32>> = .None
+}
+
+pub fn change(mut doc: Project, patch: Changes) fails { Issue } {
+    if doc.revision != patch.revision || doc.revision == std.u64.MAX { fail .Revision }
+    if patch.edit is .Some(e) { doc.edit = e.clone() }
+    if patch.start is .Some(v) { doc.edit.start = v }
+    if patch.end is .Some(v) { doc.edit.end = v }
+    if patch.camera is .Some(v) { doc.edit.camera = v }
+    if patch.subjects is .Some(items) { doc.edit.subjects=items.clone() }
+    if patch.follow is .Some(adjust) {
+        validate_subjects(doc.edit.subjects,doc.frames)?
+        let frames=doc.frames
+        adjust_follow(mut doc.edit,adjust,frames)?
+    }
+    if patch.level is .Some(v) {
+        if doc.edit.level!=v && !doc.edit.subjects.is_empty() && patch.subjects.is_none() { fail .Project }
+        doc.edit.level=v
+    }
+    if patch.bank is .Some(v) { doc.edit.bank = v }
+    if patch.heading is .Some(v) { doc.edit.heading=v.clone() }
+    if patch.blur is .Some(v) { doc.edit.blur = v }
+    if patch.effects is .Some(v) { doc.edit.effects = v.clone() }
+    for mark in patch.marks { place_mark(mut doc.edit.marks,mark,0,doc.frames)? }
+    if patch.flow is .Some(v) { doc.edit.flow = v }
+    if patch.seam_pitch is .Some(v) { doc.edit.seam_pitch = v }
+    if patch.seam_yaw is .Some(v) { doc.edit.seam_yaw = v }
+    if patch.seam_shift is .Some(v) { doc.edit.seam_shift=if v==0.0 {.None} else {.Some(v)} }
+    if patch.format is .Some(v) { doc.edit.format = v }
+    if patch.size is .Some(v) { doc.edit.size = v }
+    if patch.action is .Some(v) { doc.edit.action = v }
+    if patch.curvature is .Some(v) { doc.edit.curvature = v }
+    if patch.audio is .Some(v) { doc.edit.audio = v }
+    if patch.input is .Some(v) { doc.edit.input = v }
+    if patch.color is .Some(v) { doc.edit.color = v.clone() }
+    if patch.lut is .Some(v) { doc.edit.lut = v.clone() }
+    if patch.strength is .Some(v) { doc.edit.strength = v }
+    if patch.grade is .Some(v) { doc.edit.grade = v.clone() }
+    if patch.tone is .Some(v) { doc.edit.tone = v.clone() }
+    if !patch.keys.is_empty() || !patch.remove.is_empty() {
+        let updated = Map.new<u64,Key>()
+        for k in doc.edit.keys { updated.insert(k.frame,k) }
+        for i in patch.remove {
+            if !updated.contains(i) { fail .Frame }
+            updated.remove(i)
+        }
+        for k in patch.keys { updated.insert(k.frame,k) }
+        let keys = Vec.with_capacity<Key>(updated.len())
+        for i in updated.keys_view() { keys.push(updated.get(i) catch { _ => fail .Frame }) }
+        keys.sort_by { a,b => if a.frame < b.frame { .Less } else if a.frame == b.frame { .Equal } else { .Greater } }
+        doc.edit.keys = keys
+    }
+    validate(doc,doc.frames)?
+    doc.revision += 1
+}
+
+priv fn camera_from(value: std.json.Cursor) -> Camera fails { std.json.Bad, Issue } {
+    let data = value.decode<Vec<f32>>()?
+    if data.len() != 4 { fail .Project }
+    Camera { yaw: data[0], pitch: data[1], roll: data[2], fov: data[3] }
+}
+
+/// Import only edits that have an equivalent Bosmo representation.
+pub fn import_rosmo(text: str) -> Project fails { std.json.Bad, Issue } {
+    let root = std.json.Cursor.new(text)
+    let edit = import_edit(root.field("edit")?)?
+    let project = Project {
+        version: root.field("version")?.as_u64()?, revision: root.field("revision")?.as_u64()?
+        frames: root.field("frames")?.as_u64()?, source: root.field("source")?.as_str()?, edit
+    }
+    validate(project,project.frames)?
+    project
+}
+
+priv fn import_edit(e: std.json.Cursor) -> Edit fails { std.json.Bad, Issue } {
+    let flow = e.bool_or("flow",true)?
+    if !e.bool_or("hevc",false)? || e.u64_or("quality",1)? != 1 { fail .Unsupported }
+    let effects: Vec<Effect> = if e.opt_field("effects")? is .Some(v) { v.decode<Vec<Effect>>()? } else { [] }
+    let marks: Vec<Marker> = if e.opt_field("marks")? is .Some(v) { v.decode<Vec<Marker>>()? } else { [] }
+    let subjects=Vec.new<Subject>()
+    if e.opt_field("tracking")? is .Some(t) {
+        if t.decode<Option<Subject>>()? is .Some(item) { subjects.push(item) }
+    }
+    if e.opt_field("more_tracks")? is .Some(list) {
+        let rows=list
+        while rows.next_elem()? is .Some(row) { subjects.push(row.decode<Subject>()?) }
+    }
+    if e.opt_field("transition")? is .Some(t) { t.as_null() catch { _ => fail .Unsupported } }
+    if e.opt_field("sound")? is .Some(s) {
+        if s.f64_or("original",100.0)? != 100.0 || s.f64_or("fade_in",0.0)? != 0.0 ||
+            s.f64_or("fade_out",0.0)? != 0.0 { fail .Unsupported }
+        if s.opt_field("track")? is .Some(t) { t.as_null() catch { _ => fail .Unsupported } }
+    }
+    let input: u64 = 0
+    let color = Palette {}
+    if e.opt_field("color")? is .Some(c) {
+        color.profile = c.u64_or("profile",0)?
+        color.mix = c.f64_or("mix",100.0)?.to_f32()
+        color.shoulder = c.f64_or("shoulder",0.0)?.to_f32()
+        color.low = c.f64_or("low",0.0)?.to_f32()
+        color.high = c.f64_or("high",0.0)?.to_f32()
+        if c.opt_field("bands")? is .Some(b) {
+            color.bands = b.decode<Vec<Vec<f32>>>()?
+        }
+        input = c.u64_or("input",0)?
+    }
+    let easing = e.u64_or("easing",0)?
+    let keys = Vec.new<Key>()
+    let items = e.field("keys")?
+    while items.next_elem()? is .Some(k) {
+        keys.push(Key { frame: k.index(0)?.as_u64()?, view: camera_from(k.index(1)?)?, easing })
+    }
+    if e.opt_field("connections")? is .Some(moves) { connections(mut keys,moves)? }
+    let lut = e.field("lut")?.decode<Option<str>>()?
+    Edit {
+        start: e.field("start")?.as_u64()?, end: e.field("end")?.as_u64()?
+        camera: camera_from(e.field("camera")?)?, keys, flow, bank: e.f64_or("bank",0.0)?.to_f32()
+        blur:e.u64_or("blur",0)?,effects,marks,subjects
+        level: e.field("level")?.as_u64()?, format: e.field("format")?.as_u64()?
+        size: e.field("size")?.as_u64()?, audio: e.field("audio")?.as_bool()?
+        action: e.bool_or("action_lens",false)?, curvature: e.f64_or("curvature",0.0)?.to_f32()
+        seam_pitch: e.f64_or("seam_pitch",0.0)?.to_f32(), seam_yaw: e.f64_or("seam_yaw",0.0)?.to_f32()
+        lut: lut ?? "", input, color, strength: e.f64_or("lut_strength",100.0)?.to_f32()
+        grade: e.field("grade")?.decode<Vec<f32>>()?, tone: e.field("tone")?.decode<Vec<f32>>()?
+    }
+}
+
+test "edits reject stale revisions and keep sorted source keys" {
+    let p = Project { source: "run.osv", frames: 60, edit: Edit { start: 0, end: 60 } }
+    let patch = Changes { revision: 0, keys: [Key { frame: 27, view: Camera {} },Key { frame: 4, view: Camera {} }] }
+    change(mut p,patch)?
+    assert p.revision == 1 && p.edit.keys[0].frame == 4
+    assert (try change(mut p,patch)).is_err()
+    change(mut p, Changes { revision: 1, remove: [4] })?
+    assert p.edit.keys.len() == 1 && p.edit.keys[0].frame == 27
+}
+
+test "flow and camera changes are explicit and reject misspelled parameters" {
+    let doc = Project { source: "ride.OSV", frames: 80, edit: Edit { start: 1, end: 70 } }
+    change(mut doc,std.json.decode<Changes>("{\"revision\":0,\"flow\":true}")?)?
+    assert doc.edit.flow
+    assert (try std.json.decode<Changes>("{\"revision\":1,\"camera\":{\"pitc\":1}}")).is_err()
+}

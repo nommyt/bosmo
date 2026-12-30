@@ -1,0 +1,98 @@
+namespace bosmo
+
+priv fn meter_frame(mut m:Monitor,mut s:Studio,mut sh:ui.Window,mut ahead:Ahead,
+    requests:std.sync.Channel<DecoderWork>,responses:std.sync.Channel<Option<Prepared>>,playing:bool)
+    needs { Av,Metal,std.sys.Fs,ui.WindowHost,ui.MacUnsafeHost } fails { Issue,std.sys.IoError } {
+    if s.pane==3 && s.chart!=2 {
+        if m.canvas.meter.is_none() {
+            m.canvas.meter=.Some(meter(m.device,m.canvas.w,m.canvas.h)?)
+        }
+        if m.canvas.meter is .Some(current) {
+            let v=current
+            v.h=if s.area==0 { m.canvas.h } else { m.canvas.h/3 }
+            v.y=if s.area==2 { m.canvas.h-v.h } else { 0 }
+            m.canvas.meter=.Some(v)
+        }
+    } else {
+        release_meter(m.canvas.meter.take())
+        s.meter=.None
+    }
+    let color=s.pane==3 && s.inspection.mode==UNGRADED
+    m.canvas.inspection=if (s.pane==0 || color) && !s.selecting { s.inspection } else { Inspection {} }
+    paint_monitor(mut m,s.timeline,s.spans,s.frame,mut sh,mut ahead,requests,responses,s.folder.root,playing)?
+    s.target=monitor_target(m,s)
+    if m.canvas.meter is .Some(v) { s.meter=.Some(read_meter(v)?) }
+}
+
+priv fn clipped_ratio(value:f64) -> str {
+    let count=std.f64.round(value*10000.0).to_u64()
+    if count==0 && value>0.0 { return "<0.01%" }
+    "${count/100}.${pad(count%100,2)}%"
+}
+
+// Group four codes on screen to keep all three traces inside the canvas
+// stroke budget. Reports and clipping counts always use all 256 bins.
+priv fn four(series:[u64],i:u64) -> f32 {
+    let k=i*4
+    (series[k]+series[k+1]+series[k+2]+series[k+3]).to_f32()
+}
+
+priv fn trace_height(series:[u64],index:u64,peak:f32) -> f32 {
+    70.0-66.0*std.f32.sqrt(four(series,index)/peak)
+}
+
+priv fn histogram_plot(mut v:ui.View<Control>,bands:Vec<Vec<u64>>,rgb:bool) {
+    let peak:f32=1.0
+    for band in bands {
+        for i in 0..64 { peak=std.num.max(peak,four(band,i)) }
+    }
+    v.canvas("distribution",ui.Size {w:240.0,h:74.0}) { mut c,_ =>
+        for i in 0..5 {
+            let x=2.0+59.0*i.to_f32()
+            stroke(mut c,x,3.0,x,70.0,1.0,0x383d45)
+        }
+        for j in 0..3 {
+            let y=4.0+33.0*j.to_f32()
+            stroke(mut c,2.0,y,238.0,y,1.0,0x383d45)
+        }
+        for i in 0..bands.len() {
+            let color:u32=if !rgb { 0xe4e8f1 } else { match i { 0=>0xff7777,1=>0x57dfb2,_=>0x72aaff } }
+            let band=bands[i]
+            let last=trace_height(band,0,peak)
+            for k in 1..64 {
+                let x=2.0+k.to_f32()*236.0/63.0
+                let y=trace_height(band,k,peak)
+                if !rgb { stroke(mut c,x-1.87,(last+y)*0.5,x-1.87,70.0,3.8,0x58616f) }
+                stroke(mut c,x-236.0/63.0,last,x,y,1.5,color)
+                last=y
+            }
+        }
+    }
+}
+
+priv fn scopes_panel(s:Studio,mut v:ui.View<Control>) {
+    v.col("scopes",ui.Box {gap:6.0}) { v =>
+        v.row("title",ui.Box {align:.Center,justify:.SpaceBetween}) { v =>
+            let label=match s.area {0=>"Full frame",1=>"Top third",_=>"Bottom third"}
+            tool(mut v,"area",label,100.0,false,.ScopeArea)
+            v.row("options",ui.Box {gap:4.0}) { v =>
+                tool(mut v,"luma","Y",36.0,s.chart==0,.Chart {id:0})
+                tool(mut v,"rgb","RGB",48.0,s.chart==1,.Chart {id:1})
+                tool(mut v,"off","Off",40.0,s.chart==2,.Chart {id:2})
+            }
+        }
+        if s.chart!=2 && s.meter is .Some(value) {
+            let h=value.histogram
+            if s.chart==0 { histogram_plot(mut v,[h.y.clone()],false) }
+            else { histogram_plot(mut v,[h.r.clone(),h.g.clone(),h.b.clone()],true) }
+            v.row("clipping",ui.Box {align:.Center,justify:.SpaceBetween}) { v =>
+                for k in 0..2 {
+                    let n=if k==0 {value.clip.any_low} else {value.clip.any_high}
+                    let name=if k==0 {"Low"} else {"High"}
+                    let color:u32=if n>=0.01 {0xffb34a} else {0xc8ced7}
+                    v.text(name,"$name  ${clipped_ratio(n)}",face(mut v,11.0,color,ui.FACE_MONO))
+                }
+            }
+        }
+    }
+}

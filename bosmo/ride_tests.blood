@@ -1,0 +1,275 @@
+namespace bosmo
+
+// Direct convolution from 0.2.1 as a test oracle.
+priv fn direct_filter(raw: [f32], weights: [f32], lean: [f32], fps: f32, seconds: f32, delay: f32) -> Vec<f32> {
+    let span = std.num.max(1.0, seconds * fps)
+    let radius = std.f32.ceil(span).to_u64() + 1
+    let lag = delay * fps
+    let back = radius + lag.to_u64()
+    let window = Vec.with_capacity<f32>(radius * 2 + 1)
+    for k in 0..(2 * radius + 1) {
+        let phase = k.to_f32() - radius.to_f32() + (lag - std.f32.floor(lag))
+        let c = std.f32.cos(std.f32.PI * std.num.clamp(phase / span, -1.0, 1.0))
+        window.push(if weights.is_empty() { 1.0 + c } else { (1.0 + c) * (1.0 + 0.25 * (1.0 - c)) })
+    }
+    let result = Vec.with_capacity<f32>(raw.len())
+    for i in 0..raw.len() {
+        let sum: f32 = 0.0
+        let acc: f32 = 0.0
+        let extra: f32 = 0.0
+        let turn: f32 = 0.0
+        for k in 0..window.len() {
+            let j = std.num.min(i + k - std.num.min(back, i + k), raw.len() - 1)
+            let w = if weights.is_empty() { window[k] } else { window[k] * weights[j] }
+            let offset = raw[j] - raw[i]
+            sum += w
+            acc += offset * w
+            if !lean.is_empty() {
+                let add = lean[j] * w
+                extra += add
+                turn += offset * add
+            }
+        }
+        let center = acc / sum
+        // Bound a change in temporal weighting even during a fast spin.
+        // Both estimates use the same unwrapped samples and tapered window.
+        let change = (turn - center * extra) / (sum + extra)
+        let cap = 1.5 * RAD
+        let correction = if extra > 0.0 { cap * std.f32.tanh(change / cap) } else { 0.0 }
+        result.push(raw[i] + center + correction)
+    }
+    result
+}
+
+test "window sum preserves both original kernels across rates, restart and clamp" {
+    for hz in [1.0f32,24.0,29.97,60.0,120.0,240.0] {
+        let raw=Vec.new<f32>()
+        let w=Vec.new<f32>()
+        let lean=Vec.new<f32>()
+        let n:u64=if hz==29.97 { 8421 } else { 251 }
+        for i in 0..n {
+            let t=i.to_f32()
+            raw.push(std.f32.sin(t*0.037)+0.03*std.f32.cos(t*0.31)+0.003*t)
+            w.push(0.08+2.0*square(std.f32.cos(t*0.17)))
+            lean.push(0.7+0.65*std.f32.cos(t*0.04))
+        }
+        let a=window_filter(raw,w,lean,hz,2.45,0.54)
+        let b=direct_filter(raw,w,lean,hz,2.45,0.54)
+        let c=window_filter(raw,[],[],hz,0.56,0.0)
+        let d=direct_filter(raw,[],[],hz,0.56,0.0)
+        let e=window_filter(raw,w,[],hz,2.45,0.54)
+        let f=direct_filter(raw,w,[],hz,2.45,0.54)
+        for i in 0..n {
+            assert std.f32.abs(a[i]-b[i])<0.000004
+            assert std.f32.abs(c[i]-d[i])<0.000004
+            assert std.f32.abs(e[i]-f[i])<0.000004
+        }
+        assert window_filter([3.0],[0.25],[0.8],hz,2.45,0.54)[0]==3.0
+    }
+}
+
+priv fn pitched(deg:f32) -> math.Quat {
+    let (s,c)=std.f32.sin_cos(0.5*deg*RAD)
+    math.Quat.from_xyzw(s,0.0,0.0,c)
+}
+
+test "gyro transport preserves real turns, double cover and crossings at clip edges" {
+    let a=math.Quat.from_rotation_z(-179.0*RAD)
+    let b=math.Quat.from_rotation_z(179.0*RAD)
+    let opposite=math.Quat.from_xyzw(-b.x,-b.y,-b.z,-b.w)
+    assert std.f32.abs(yaw_step(a,b)/RAD-2.0)<0.001
+    assert yaw_step(a,b)==yaw_step(a,opposite)
+    let q=math.Quat.IDENTITY
+    assert yaw_step(q,math.Quat.from_xyzw(0.0,0.0,1.0,0.0))==yaw_step(q,math.Quat.from_xyzw(0.0,0.0,-1.0,0.0))
+    let path=bridge_poles([0.0,0.1,2.2,3.3,0.2],[0.0,1.5,3.0,4.5,6.5],[0.0,0.95,1.0,0.94,0.0])
+    assert path[4]>6.4 && path[2]>2.9
+    for i in 1..path.len() { assert path[i]>path[i-1] }
+    let early=bridge_poles([0.0,2.8,0.5],[0.0,0.1,0.2],[-1.0,-0.98,0.0])
+    let late=bridge_poles([0.3,2.8,1.1],[0.0,0.1,0.2],[0.0,0.98,1.0])
+    for i in 0..3 { assert std.f32.abs(early[i]-late[i])<0.000001 }
+    assert bridge_poles([1.0,0.0],[0.0,0.1],[1.0,1.0])[1]==1.1
+}
+
+test "Ride passes through vertical and paths build on demand without perturbing Smooth" {
+    let poses=Vec.new<math.Quat>()
+    for i in 0..181 { poses.push(pitched(103.0*std.f32.sin(i.to_f32()*RAD))) }
+    let p=selected_path(poses,30.0,.Some(2))?
+    assert p.smooth.is_empty() && p.ride.is_empty() && p.horizon.is_empty()
+    prepare_path(mut p,poses,.Some(4))
+    assert p.smooth.is_empty() && p.horizon.is_empty()
+    assert std.f32.abs(p.raw[90])>3.0
+    for x in p.ride { assert std.f32.abs(x)<0.0001 }
+    prepare_path(mut p,poses,.Some(3))
+    let full=stabilize(poses,30.0)?
+    for i in 0..poses.len() {
+        for mode in [1u64,2,3,4] { assert full.bearing(i,mode)==p.bearing(i,mode) }
+    }
+}
+
+test "Ride can transfer a view across clips and bake a real pan" {
+    let q=Vec.new<math.Quat>()
+    for i in 0..120 { q.push(math.Quat.from_rotation_z(-i.to_f32()*RAD)) }
+    let p=stabilize(q,30.0)?
+    let e=Edit {start:10,end:110,level:4,camera:Camera {yaw:12.0,pitch:-42.0}}
+    let v=capture_view(e,p,45)?
+    let patch=with_view(demo_shot().project,v,false)?
+    assert v.level==4 && (patch.level ?? 0)==4
+    bake(mut e,p,0.03)?
+    assert e.level==2 && e.keys.len()>1
+    for i in e.start..e.end { assert std.f32.abs(e.at(i).yaw-12.0-p.ride[i]/RAD)<0.032 }
+}
+
+test "jitter excludes partial windows, keeps unwrapped pans and honors the selected trim" {
+    let y:Vec<f32>=[23.0,1.0,2.0,3.0,4.0,5.0,-18.0]
+    let a=heading_stats(y,1,6,2)
+    assert a.peak_frame==2 && a.jitter_deg==.Some(0.0)
+    let tiny=heading_stats(y,1,2,2)
+    assert tiny.jitter_deg.is_none() && tiny.peak_step_deg==0.0
+    let bump=heading_stats([0.0,3.0*RAD,0.0],0,3,1)
+    assert std.f64.abs((bump.jitter_deg ?? 0.0)-2.0)<0.00001
+}
+
+test "tilt marks survive speed changes and respect trims, existing markers and revisions" {
+    provide {std.sys.Host} {
+        let s=demo_shot()
+        s.speed=2.0
+        let t=Timeline {revision:7,clips:[s]}
+        let spans=t.plan()?
+        let q=Vec.filled<math.Quat>(620,math.Quat.IDENTITY)
+        q[9]=pitched(90.0)
+        // At 2x the displayed samples are odd source frames.
+        q[111]=pitched(-71.0)
+        q[112]=pitched(-86.0)
+        q[113]=pitched(-61.0)
+        q[430]=pitched(59.0)
+        q[548]=pitched(85.0)
+        q[550]=pitched(89.0)
+        let events=dips(q,10,550)
+        assert events.len()==2 && events[0].frame==112 && events[0].pitch_deg< -85.0
+        assert events[1].end==549
+        let plan=motion_plan(t,spans,0,q)
+        apply_batch(mut t,"",plan)?
+        let m=t.clips[0].project.edit.marks
+        assert m.len()==1 && m[0].color=="violet" && m[0].frame==113
+        assert t.revision==8 && motion_plan(t,spans,0,q)=="null"
+    }
+}
+
+@target(os: "macos")
+@tag("metal")
+test "switching stabilization in a running preview always prepares the requested heading" {
+    let p=selected_path([math.Quat.IDENTITY],30.0,.Some(3))?
+    assert p.ride.is_empty() && p.smooth.len()==1
+    prepare_path(mut p,[math.Quat.IDENTITY],.Some(4))
+    assert p.bearing(0,4)==p.bearing(0,3)
+    provide {std.sys.Host,Metal,Av} {
+        if std.sys.Env.var("BOSMO_TEST_TIMELINE") is .Some(root) {
+            let t=open_sequence("$root/.bosmo/timeline.json")?
+            let spans=t.plan()?
+            let m=monitor(t,true)?
+            defer close_monitor(move m)
+            let pool=Metal.push()
+            defer Metal.pop(pool)
+            let f=std.num.min(55,spans[0].end-1)
+            let first=std.hash.blake3(m.pixels.view_of())
+            let seen=false
+            for level in [3u64,4,1,2,0,4,3] {
+                t.clips[0].project.edit.level=level
+                sync_slot(mut m.left,t)
+                show_frame(mut m.left,mut m.right,t,spans,0,f,total(spans),m.canvas,[],mut m.pixels.view_of_mut())?
+                if level==3 {
+                    let hash=std.hash.blake3(m.pixels.view_of())
+                    if seen { assert first==hash }
+                    first=hash
+                    seen=true
+                }
+            }
+        }
+    }
+}
+
+
+test "stabilization choices select one level directly and the tilt review leaves playback running" {
+    provide {ui.WindowHost} {
+        let s=demo_studio()?
+        s.frame=30
+        s.playing=true
+        let e=s.timeline.clips[0].project.edit
+        assert e.level==3
+        let w=ui.Scene.open<Control>(512,1344.0,848.0)
+        w.prefer(.Instant)
+        let sh=ui.Window.headless(.Dark)
+        let text=ui.OutlineText {}
+        let _=w.step_with(s,mut sh,text,studio_draw)
+        let x:Vec<f32>=[1085.0,1133.0,1185.0,1240.0,1288.0]
+        for id in 0..5 {
+            w.input_with(mut s,.Down {x:x[id],y:448.0},studio_draw,studio_on)
+            w.input_with(mut s,.Up {x:x[id],y:448.0},studio_draw,studio_on)
+            if id==3 { assert s.pending.is_none() }
+            else {
+                let .Some(msg)=s.pending.take() else { fail Issue.Frame }
+                let op=std.json.Cursor.new(operation(s,msg)?)
+                assert op.field("level")?.as_u64()?==id
+            }
+        }
+        w.input_with(mut s,.Down {x:1125.0,y:483.0},studio_draw,studio_on)
+        w.input_with(mut s,.Up {x:1125.0,y:483.0},studio_draw,studio_on)
+        assert s.playing && s.pending.take() is .Some(.MarkTilt)
+    }
+}
+
+@target(os: "macos")
+test "tilt review is undoable and never mutates its source or inserts duplicate pins" {
+    provide {std.sys.Host} {
+        let s=demo_studio()?
+        assert s.pins.is_empty()
+        if std.sys.Env.var("BOSMO_TEST_TIMELINE") is .Some(base) {
+            let tmp=std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let dir=tmp.path()
+            let t=open_sequence("$base/.bosmo/timeline.json")?
+            let shot=t.clips[0].clone()
+            shot.project.edit=Edit {start:0,end:shot.project.frames,level:4}
+            shot.join=Join {}
+            let one=Timeline {clips:[shot]}
+            std.sys.Fs.make_dir_all("$dir/.bosmo")?
+            write_new("$dir/.bosmo/timeline.json",std.json.encode(one))?
+            refresh(mut s,move one)?
+            s.folder.root=dir.clone()
+            s.playing=true
+            let f=s.frame
+            let plan=motion_query(s.timeline,s.spans,0,true)?
+            mark_tilt(mut s)?
+            assert s.playing && s.frame==f
+            if plan=="null" { assert s.timeline.revision==0 }
+            else {
+                assert s.timeline.revision==1 && !s.pins.is_empty()
+                for pin in s.pins { assert pin.marker.color=="violet" }
+                studio_action(mut s,dir,.Undo)?
+                assert s.timeline.revision==2 && s.pins.is_empty()
+            }
+        }
+    }
+}
+
+
+@target(os: "macos")
+@tag("metal")
+test "seam diagnostics need no cached stabilization and sample the same sensor cut in every mode" {
+    provide {std.sys.Host,Av,Metal} {
+        let path=selected_path([math.Quat.IDENTITY],30.0,.Some(0))?
+        assert path.smooth.is_empty() && path.horizon.is_empty() && path.ride.is_empty()
+        if std.sys.Env.var("BOSMO_TEST_TIMELINE") is .Some(base) {
+            let t=open_sequence("$base/.bosmo/timeline.json")?
+            let p=t.clips[0].project.clone()
+            let clip=load_selected(p.source,.Some(0))?
+            let expected=measure_seams(p,clip,["${p.edit.start}","1"],0)?
+            assert expected.len()==1 && expected[0].frame==p.edit.start
+            for level in [0u64,1,2,3,4] {
+                p.edit.level=level
+                let rows=measure_seams(p,clip,["${p.edit.start}","1"],0)?
+                assert std.f64.abs(rows[0].balanced_mae-expected[0].balanced_mae)<0.00001
+            }
+        }
+    }
+}

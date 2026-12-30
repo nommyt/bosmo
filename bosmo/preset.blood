@@ -1,0 +1,152 @@
+namespace bosmo
+
+/// The preset carries only rider-relative angles. It never stores a
+/// recording path, absolute heading, raw attitude samples or a grade.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ViewPreset {
+    pub version: u64 = 1
+    pub frames: u64
+    pub level: u64
+    pub bank: f32 = 0.0
+    pub format: u64
+    pub action: bool
+    pub curvature: f32
+    pub seam_pitch: Option<f32> = .None
+    pub seam_yaw: Option<f32> = .None
+    pub camera: Camera
+    pub keys: Vec<Key>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Look {
+    pub version: u64 = 1
+    pub lut: str
+    pub strength: f32
+    pub input: u64
+    pub color: Palette = Palette {}
+    pub grade: Vec<f32>
+    pub tone: Vec<f32>
+}
+
+pub fn capture_look(e: Edit) -> Look {
+    Look { lut: e.lut.clone(), strength: e.strength, input: e.input, color: e.color.clone(),
+        grade: e.grade.clone(), tone: e.tone.clone() }
+}
+
+pub fn with_look(doc: Project, look: Look) -> Changes fails { Issue } {
+    if look.version != 1 { fail .Project }
+    Changes {
+        revision: doc.revision, lut: .Some(look.lut.clone()), strength: .Some(look.strength)
+        input: .Some(look.input), color: .Some(look.color.clone()), grade: .Some(look.grade.clone()), tone: .Some(look.tone.clone())
+    }
+}
+
+priv fn relative_camera(e: Edit, path: Path, index: u64) -> Camera {
+    let c = e.at(index)
+    if e.level == 2 {
+        // A locked path can contain a baked follow correction. Convert
+        // back to the moving frame before transferring it to a new ride.
+        c.yaw = angle(c.yaw + (path.raw[0]-path.smooth[index])/RAD)
+    }
+    c
+}
+
+pub fn capture_view(e: Edit, path: Path, frame: u64) -> ViewPreset fails { Issue } {
+    if e.level == 0 || e.format == 3 || frame < e.start || frame >= e.end ||
+       e.end > path.smooth.len() || path.raw.is_empty() { fail .Project }
+    let samples = Vec.with_capacity<Camera>(e.end-e.start)
+    if e.level == 2 || !e.keys.is_empty() || !e.subjects.is_empty() {
+        for i in e.start..e.end { samples.push(relative_camera(e,path,i)) }
+    }
+    ViewPreset {
+        frames: e.end-e.start, level: if e.level == 2 { 3 } else { e.level }
+        action: e.action, curvature: e.curvature, format: e.format, bank: e.bank
+        seam_pitch: .Some(e.seam_pitch), seam_yaw: .Some(e.seam_yaw)
+        camera: relative_camera(e,path,frame), keys: reduce(samples,0,0.015)
+    }
+}
+
+pub fn with_view(doc: Project, preset: ViewPreset, motion: bool) -> Changes fails { Issue } {
+    let e = doc.edit
+    if !e.keys.is_empty() || !e.subjects.is_empty() || preset.version != 1 || preset.frames == 0 || preset.frames > 4294967295 ||
+       (preset.level != 4 && preset.level != 3 && preset.level != 1) || preset.format >= 3 { fail .Project }
+    let original = Edit {
+        start: 0, end: preset.frames, level: preset.level, action: preset.action, curvature: preset.curvature
+        format: preset.format, camera: preset.camera, keys: preset.keys.clone(), bank: preset.bank
+        seam_pitch: preset.seam_pitch ?? 0.0, seam_yaw: preset.seam_yaw ?? 0.0
+    }
+    validate(Project { source: "", frames: preset.frames, edit: original.clone() },preset.frames)?
+    let keys = Vec.new<Key>()
+    if motion {
+        if preset.frames < 2 || original.keys.len() < 2 || e.end-e.start < 2 ||
+           original.keys[0].frame != 0 || original.keys[original.keys.len()-1].frame != preset.frames-1 {
+            fail .Project
+        }
+        // Interpolate in continuous source time to avoid collisions and
+        // stair steps when the receiving trim has a different duration.
+        let samples = Vec.with_capacity<Camera>(e.end-e.start)
+        let duration = (e.end-e.start-1).to_f64()
+        for i in 0..(e.end-e.start) {
+            let src = i.to_f64() * (preset.frames-1).to_f64() / duration
+            samples.push(original.at_time(src))
+        }
+        keys = reduce(samples,e.start,0.015)
+    }
+    Changes {
+        revision: doc.revision, level: .Some(preset.level), format: .Some(preset.format), bank: .Some(preset.bank)
+        action: .Some(preset.action), curvature: .Some(preset.curvature), camera: .Some(preset.camera), keys
+        seam_pitch: preset.seam_pitch, seam_yaw: preset.seam_yaw
+    }
+}
+
+test "view transfer rescales a wrapped camera move and preserves the target grade" {
+    let path = Path { raw: [0.0], horizon: [0.0], smooth: Vec.filled<f32>(30,0.0) }
+    let e = Edit { start: 11,end: 30, keys: [
+        Key { frame: 11,view: Camera {yaw:170.0},easing:1 },
+        Key { frame: 29,view: Camera {yaw:-170.0} }
+    ] }
+    let preset = capture_view(e,path,20)?
+    let doc = Project { source:"b",frames:80,edit:Edit { start:4,end:15,lut:"snow.cube" } }
+    let apply = with_view(doc,preset,true)?
+    change(mut doc,apply)?
+    assert doc.edit.keys.len() == 2 && doc.edit.keys[1].frame == 14
+    assert doc.edit.at(9).yaw == -180.0 && doc.edit.lut == "snow.cube"
+    assert (try with_view(doc,preset,false)).is_err()
+}
+
+test "transferring a baked path removes the prior ride heading" {
+    let path = Path { raw:[1.0,1.1,1.2],horizon:[1.0,1.1,1.2],smooth:[1.0,1.1,1.2] }
+    let e = Edit { start:0,end:3,camera:Camera { yaw:8.0 } }
+    bake(mut e,path,0.0)?
+    let preset = capture_view(e,path,2)?
+    assert std.f32.abs(preset.camera.yaw-8.0) < 0.001 && preset.level == 3
+    for k in preset.keys { assert std.f32.abs(k.view.yaw-8.0) < 0.001 }
+}
+
+test "a view carries bounded optical trim and legacy views leave it intact" {
+    let path=Path {raw:[0.0,0.0],horizon:[0.0,0.0],smooth:[0.0,0.0]}
+    let e=Edit {start:0,end:2,seam_pitch:-0.31,seam_yaw:0.48,flow:true}
+    let view=capture_view(e,path,0)?
+    let target=Project {source:"test",frames:2,edit:Edit {start:0,end:2,flow:true}}
+    let patch=with_view(target,view,false)?
+    change(mut target,patch)?
+    assert target.edit.seam_pitch== -0.31 && target.edit.seam_yaw==0.48
+    view.seam_pitch=.None
+    view.seam_yaw=.None
+    let old=with_view(target,view,false)?
+    change(mut target,old)?
+    assert target.edit.seam_pitch== -0.31 && target.edit.seam_yaw==0.48
+    view.seam_yaw=.Some(1.01)
+    assert (try with_view(target,view,false)).is_err()
+}
+
+test "a saved look does not replace the view, trim or audio" {
+    let doc = Project { source:"demo",frames:8,edit:Edit { start:1,end:5,audio:false,format:1 } }
+    let look = capture_look(Edit { start:0,end:8,lut:"forest.cube",strength:81.0 })
+    let apply = with_look(doc,look)?
+    change(mut doc,apply)?
+    assert doc.edit.lut == "forest.cube" && doc.edit.strength == 81.0
+    assert doc.edit.start == 1 && doc.edit.end == 5 && doc.edit.format == 1 && !doc.edit.audio
+}

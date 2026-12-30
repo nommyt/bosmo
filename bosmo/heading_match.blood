@@ -1,0 +1,148 @@
+namespace bosmo
+
+// Small corrections in the stabilized horizontal plane, separate from
+// user-authored framing. Times are absolute source frames, as for Key.
+@derive(Copy,std.Json)
+@std.Json(deny_unknown_fields)
+pub struct BearingSample {
+    pub frame:u64
+    pub yaw:f32
+    // Profiles written before Ride matching always refer to Smooth.
+    @std.Json(omit_empty: true)
+    pub level:Option<u64> = .None
+}
+
+priv fn heading_level(track:[BearingSample]) -> u64 {
+    if track.is_empty() {0} else {track[0].level ?? 3}
+}
+
+priv fn can_match_motion(edit:Edit) -> bool {
+    (edit.level==3 || edit.level==4) && edit.subjects.is_empty() && edit.end-edit.start<=900
+}
+
+priv fn validate_heading(track:[BearingSample],frames:u64) fails { Issue } {
+    if track.is_empty() { return }
+    if track.len()<2 || track.len()>120 { fail .Project }
+    let level=heading_level(track)
+    if level!=3 && level!=4 {fail .Project}
+    for i in 0..track.len() {
+        let a=track[i]
+        if (a.level ?? 3)!=level {fail .Project}
+        if a.frame>=frames || !(std.f32.abs(a.yaw)<=1.5) { fail .Project }
+        if i>0 {
+            let b=track[i-1]
+            if b.frame>=a.frame || std.f32.abs(a.yaw-b.yaw)>0.14*(a.frame-b.frame).to_f32() { fail .Project }
+        }
+    }
+}
+
+priv fn bearing_slope(a:BearingSample,b:BearingSample) -> f32 {
+    (b.yaw-a.yaw)/(b.frame-a.frame).to_f32()
+}
+
+// Monotone Hermite interpolation prevents a new overshoot at each reversal.
+priv fn tangent(a:f32,b:f32) -> f32 {
+    if a*b<=0.0 { return 0.0 }
+    2.0*a*b/(a+b)
+}
+
+priv fn heading_value(track:[BearingSample],f:u64) -> f32 {
+    if track.is_empty() { return 0.0 }
+    let lo:u64=0
+    let hi=track.len()-1
+    if f<=track[0].frame { return track[0].yaw }
+    if f>=track[hi].frame { return track[hi].yaw }
+    while hi>lo+1 {
+        let j=(lo+hi)/2
+        if track[j].frame<=f { lo=j } else { hi=j }
+    }
+    let a=track[lo]
+    let b=track[hi]
+    let span=(b.frame-a.frame).to_f32()
+    let t=(f-a.frame).to_f32()/span
+    let slope=bearing_slope(a,b)
+    let left=if lo==0 {0.0} else {tangent(bearing_slope(track[lo-1],a),slope)}
+    let right=if hi+1==track.len() {0.0} else {tangent(slope,bearing_slope(b,track[hi+1]))}
+    a.yaw+(b.yaw-a.yaw)*ease(t)+span*t*(1.0-t)*((1.0-t)*left-t*right)
+}
+
+pub fn Edit.heading_adjustment(e:Edit,f:u64) -> f32 {
+    if e.heading.is_empty() || e.level!=heading_level(e.heading) { return 0.0 }
+    let end=e.heading[e.heading.len()-1].frame
+    // Extending a trim past the measured region fades to the gyro solution.
+    let gap=std.num.max(f,end)-end+(std.num.max(f,e.heading[0].frame)-f)
+    if gap>24 { return 0.0 }
+    // Subject observations use the original gyro basis. Ease out before
+    // the first observation and back in after the active follow range.
+    let reach:u64=12
+    for t in e.subjects {
+        if f<t.start { reach=std.num.min(reach,t.start-f);break }
+        if f<t.end { return 0.0 }
+        reach=std.num.min(12,f-t.end+1)
+    }
+    heading_value(e.heading,f)*(1.0-ease(gap.to_f32()/24.0))*ease(reach.to_f32()/12.0)
+}
+
+pub fn Edit.pose(e:Edit,path:Path,cam:Rig,f:u64) -> math.Quat {
+    let base=path.pose(cam,f,e.level)
+    let yaw=e.heading_adjustment(f)
+    if yaw==0.0 { return base }
+    base.mul(math.Quat.from_rotation_z(-yaw*RAD))
+}
+
+priv fn heading_source(p:Project) -> str {
+    digest("${p.frames}/${p.edit.start}/${p.edit.end}/${p.source}")
+}
+
+@derive(Copy)
+priv struct Drift { lever:f64,turn:f64 }
+
+// Changes in yaw rotate each ray about gravity. Rays near the poles carry
+// little information. Use squared horizontal reach as the fitting weight.
+priv fn fit_turn(points:[Drift],frame:u64) -> Option<BearingSample> {
+    if points.len()<15 { return .None }
+    let yaw:f64=0.0
+    for _ in 0..5 {
+        let sum:f64=0.0
+        let mass:f64=0.0
+        for p in points {
+            let err=(p.turn-yaw)/0.22
+            let w=p.lever/(1.0+err*err)
+            sum+=p.turn*w
+            mass+=w
+        }
+        if mass<0.001 { return .None }
+        yaw=sum/mass
+    }
+    let count:u64=0
+    for p in points { if std.f64.abs(p.turn-yaw)<0.33 { count+=1 } }
+    if count*2<points.len() || std.f64.abs(yaw)>1.5 { return .None }
+    .Some(BearingSample {frame,yaw:yaw.to_f32()})
+}
+
+priv fn checked_heading(e:Evidence,step:u64,p:Project) -> Vec<BearingSample> {
+    let path=e.turns
+    if path.len()<10 || e.validation.len()<5 || !can_match_motion(p.edit) ||
+        (try validate_heading(path,p.frames)).is_err() { return [] }
+    if path[0].frame-p.edit.start>2*step || p.edit.end-1-path[path.len()-1].frame>3*step { return [] }
+    for i in 1..path.len() {
+        if path[i].frame-path[i-1].frame>4*step { return [] }
+    }
+    let before:f32=0.0
+    let after:f32=0.0
+    for a in e.validation {
+        before+=std.f32.abs(a.yaw)
+        after+=std.f32.abs(a.yaw-heading_value(path,a.frame))
+    }
+    if !(after<0.6*before && before-after>0.04*e.validation.len().to_f32()) { return [] }
+    let out=path.clone()
+    if path[0].frame>p.edit.start {
+        out.insert(0,BearingSample {frame:p.edit.start,yaw:path[0].yaw}) ?? ()
+    }
+    let last=path[path.len()-1]
+    if last.frame<p.edit.end-1 { out.push(BearingSample {frame:p.edit.end-1,yaw:last.yaw}) }
+    if p.edit.level==4 {
+        for i in 0..out.len() {out[i].level=.Some(4)}
+    }
+    out
+}

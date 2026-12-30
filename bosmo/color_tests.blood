@@ -1,0 +1,149 @@
+namespace bosmo
+
+test "portable looks include the cube, detect damaged payloads and enforce the host slider limits" {
+    provide { std.sys.Host } {
+        let tmp=std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let lut=tmp.join("original.cube")?
+        let text="LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n"
+        write_new(lut,text)?
+        let e=Edit { start:1,end:20,lut:lut.clone(),strength:82.0 }
+        e.color.bands[4][1]=23.0
+        e.grade[0]=0.22
+        let file=tmp.join("test.rosmolook")?
+        let _=save_portable_look(e,file)?
+        let dup:Option<str> = try save_portable_look(e,file)
+        assert dup.is_none()
+        let a=load_portable_look(file,tmp.path())?
+        assert a.lut!=lut && read_json(a.lut)?==text && a.strength==82.0
+        assert a.grade[0]==0.22 && a.color.bands[4][1]==23.0
+        let b=load_portable_look(file,tmp.path())?
+        assert b.lut==a.lut
+        let raw=read_json(file)?
+        assert (try unpack(raw,"tracking.embedding.v1")).is_err()
+        let bad=tmp.join("bad.rosmolook")?
+        write_new(bad,"$raw " )?
+        let corrupt:Option<Look> = try load_portable_look(bad,tmp.path())
+        assert corrupt.is_none()
+        e.lut=""
+        let clean=tmp.join("clean.rosmolook")?
+        let _=save_portable_look(e,clean)?
+        assert load_portable_look(clean,tmp.path())?.lut.is_empty()
+        e.grade[0]=3.5
+        let invalid:Option<str> = try save_portable_look(e,tmp.join("invalid.rosmolook")?)
+        assert invalid.is_none()
+    }
+}
+
+test "color adjustment stays on the selected shot when playback crosses a cut" {
+    let s=demo_studio()?
+    s.playing=true
+    s.tweak=.Some(Adjustment {index:0,axis:4,value:1.5})
+    let op=operation(s,.CommitColor)?
+    let first=std.json.Cursor.new(op)
+    assert first.field("index")?.as_u64()?==0
+    change(mut s.timeline.clips[0].project,first.field("changes")?.decode<Changes>()?)?
+    assert s.timeline.clips[0].project.edit.grade[0]==1.5
+    assert s.timeline.clips[1].project.edit.grade[0]==0.0
+    assert s.playing
+    assert slider_text(4,-0.075)=="-0.08 EV"
+    let e=Edit {start:1,end:2}
+    tune(mut e,Adjustment {index:0,axis:38,value:-17.0})
+    assert e.color.bands[5][2]== -17.0
+}
+
+@tag("metal")
+test "live grade on an OSV matches a fresh stream and cancel restores all pixels" {
+    let a=Adjustment {index:0,axis:4,value:1.25}
+    let canvas=Canvas {w:640,h:360,preview:true,layer:Handle {raw:0},tweak:.Some(a)}
+    let draft=active_adjustment(canvas,0u64)
+    assert draft.is_some() && active_adjustment(canvas,1u64).is_none()
+    provide { std.sys.Host,Metal,Av } {
+        if std.sys.Env.var("BOSMO_TEST_TIMELINE") is .Some(root) {
+            let t=open_sequence("$root/.bosmo/timeline.json")?
+            let spans=t.plan()?
+            let m=monitor(t,true)?
+            defer close_monitor(move m)
+            let ref=monitor(t,true)?
+            defer close_monitor(move ref)
+            let n=total(spans)
+            let pool=Metal.push()
+            defer Metal.pop(pool)
+            let before=std.hash.blake3(m.pixels.view_of())
+            for i in 0..3 {
+                m.canvas.tweak=if i==1 { .Some(a) } else { .None }
+                show_frame(mut m.left,mut m.right,t,spans,0,0,n,m.canvas,[],mut m.pixels.view_of_mut())?
+                if i==0 { before=std.hash.blake3(m.pixels.view_of()) }
+                if i==1 {
+                    let changed=t.clone()
+                    tune(mut changed.clips[0].project.edit,a)
+                    show_frame(mut ref.left,mut ref.right,changed,spans,0,0,n,ref.canvas,[],mut ref.pixels.view_of_mut())?
+                    assert std.hash.blake3(m.pixels.view_of())==std.hash.blake3(ref.pixels.view_of())
+                }
+                assert (std.hash.blake3(m.pixels.view_of())==before)==(i!=1)
+            }
+        }
+    }
+}
+
+
+@target(os: "macos")
+@tag("metal")
+test "a color cut preserves the seam and swaps the look even when revisions match" {
+    let cut=demo_shot()
+    cut.project.edit.color.profile=1
+    let other=cut.clone()
+    other.project.edit.color.profile=3
+    assert same_setup(cut,other)
+    let program=grade_program(cut.project.edit,Cube {})
+    assert same_program(program,program)
+    assert !same_program(program,grade_program(other.project.edit,Cube {}))
+    assert !same_program(program,[])
+    provide {std.sys.Host,Metal,Av} {
+        if std.sys.Env.var("BOSMO_TEST_TIMELINE") is .Some(root) {
+            let fixture=open_sequence("$root/.bosmo/timeline.json")?
+            let t=Timeline {rate:fixture.rate,clips:[fixture.clips[0].clone()]}
+            let first=t.clips[0].project.edit.start
+            t.clips[0].project.edit.end=first+6
+            t.clips[0].project.edit.flow=true
+            t.clips[0].project.edit.color.profile=1
+            t.clips[0].project.edit.color.mix=100.0
+            let control=t.clone()
+            control.clips[0].project.edit.color.profile=3
+            t.split(0,first+3)?
+            t.clips[1].project.edit.color.profile=3
+            let spans=t.plan()?
+            let original=control.plan()?
+            let n=total(spans)
+            assert n==6 && shares_video(t.clips[0],t.clips[1])
+            assert t.clips[0].project.revision==t.clips[1].project.revision
+            let m=monitor(t,true)?
+            defer close_monitor(move m)
+            let ref=monitor(control,true)?
+            defer close_monitor(move ref)
+            let requests=std.sync.Channel.new<DecoderWork>(2)
+            defer drain_work(move requests)
+            for f in 0..n {
+                let pool=Metal.push()
+                defer Metal.pop(pool)
+                if f==3 { handoff(mut m.left,mut m.right,t,0,requests) }
+                show_frame(mut m.left,mut m.right,t,spans,f/3,f,n,m.canvas,[],mut m.pixels.view_of_mut())?
+                show_frame(mut ref.left,mut ref.right,control,original,0,f,n,ref.canvas,[],mut ref.pixels.view_of_mut())?
+                let a=std.hash.blake3(m.pixels.view_of())
+                let b=std.hash.blake3(ref.pixels.view_of())
+                assert (a==b)==(f>=3)
+                if f==2 {
+                    m.canvas.inspection.mode=UNGRADED
+                    ref.canvas.inspection.mode=UNGRADED
+                    show_frame(mut m.left,mut m.right,t,spans,0,f,n,m.canvas,[],mut m.pixels.view_of_mut())?
+                    show_frame(mut ref.left,mut ref.right,control,original,0,f,n,ref.canvas,[],mut ref.pixels.view_of_mut())?
+                    assert std.hash.blake3(m.pixels.view_of())!=a
+                    assert std.hash.blake3(m.pixels.view_of())==std.hash.blake3(ref.pixels.view_of())
+                    m.canvas.inspection.mode=0
+                    ref.canvas.inspection.mode=0
+                }
+            }
+            assert requests.len()==0
+        }
+    }
+}

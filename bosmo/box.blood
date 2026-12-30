@@ -1,0 +1,190 @@
+namespace bosmo
+
+@derive(std.Json,Copy)
+@std.Json(deny_unknown_fields)
+priv struct Selection {
+    frame:u64
+    left:f32
+    top:f32
+    right:f32
+    bottom:f32
+    view:Option<Camera> = .None
+}
+
+priv fn action_scale(l:LensView,x:f32,y:f32) -> (f32,f32) {
+    let a=x*x
+    let b=y*y
+    let taper=square(std.num.max(0.0,1.0-1.25*a))
+    // Keep the ray used for subject picking in lockstep with Metal body().
+    (1.0+l.action*(0.072-0.016*(1.0-b)*taper-0.258*b+0.034*b*b+a*(0.112*b-0.035)),
+        1.0+l.action*(0.050-0.112*b+0.049*b*b+a*(0.019*b-0.029)))
+}
+
+priv fn view_ray(l:LensView,format:u64,aspect:f32,u:f32,v:f32) -> math.Vec3 {
+    if format==3 { return direction((u-0.5)*360.0,(0.5-v)*180.0) }
+    let x=2.0*u-1.0
+    let y=1.0-2.0*v
+    let (sx,sy)=action_scale(l,x,y)
+    let dx=x*l.radius()*sx
+    let dy=y*l.radius()*aspect*sy
+    let k=l.curvature
+    let r=dx*dx+dy*dy
+    let t=(k+std.f32.sqrt(1.0+(1.0-k*k)*r))/(1.0+r)
+    math.Vec3 { x:dx*t,y:t-k,z:dy*t }
+}
+
+priv fn separation(a:math.Vec3,b:math.Vec3) -> f32 {
+    let d=std.f32.sqrt(square(a.x-b.x)+square(a.y-b.y)+square(a.z-b.z))
+    2.0*std.f32.asin(std.num.min(1.0,0.5*d))/RAD
+}
+
+/// Resolve the displayed rectangle in the stabilized world, including
+/// user keys, banking, lens taper, reframing effects and output aspect.
+priv fn pick_subject(e:Edit,c:Clip,box:Selection) -> Guide fails { Issue } {
+    let f=box.frame
+    if f<e.start || f>=e.end || !(box.left>=0.0 && box.right<=1.0 && box.top>=0.0 &&
+        box.bottom<=1.0 && box.right-box.left>=0.003 && box.bottom-box.top>=0.005) { fail .Frame }
+    if box.view is .Some(v) && !valid(v) { fail .Project }
+    let l=e.lens(c.path,f,Layer {},box.view)
+    let (w,h)=e.dimensions(true)
+    let aspect=h.to_f32()/w.to_f32()
+    let x=(box.left+box.right)*0.5
+    let y=(box.top+box.bottom)*0.5
+    let ray=view_ray(l,e.format,aspect,x,y)
+    let width=separation(view_ray(l,e.format,aspect,box.left,y),view_ray(l,e.format,aspect,box.right,y))
+    let height=separation(view_ray(l,e.format,aspect,x,box.top),view_ray(l,e.format,aspect,x,box.bottom))
+    if !(height>=0.3 && height<=85.0 && width>=0.2 && width<=85.0) { fail .Frame }
+    let q=c.path.pose(c.cam,f,2).conjugate().mul(e.pose(c.path,c.cam,f)).mul(l.camera.orientation())
+    let (pan,tilt)=lon_lat(q.mul_vec3(ray))
+    Guide { frame:f,pan,tilt,height,aspect:std.num.clamp(width/height,0.2,4.0) }
+}
+
+priv struct Search {
+    point: Guide
+    anchor: Vec<f32>
+    recent: Vec<f32>
+    vx:f32=0.0
+    vy:f32=0.0
+    missed:u64=0
+    confirming:bool=false
+}
+
+priv fn seed_search(g:Guide,codes:[f32]) -> Search {
+    let anchor=Vec.new<f32>()
+    for i in 0..24 { anchor.push(codes[12*24+i]) }
+    Search { point:g,anchor:anchor.clone(),recent:anchor }
+}
+
+priv fn predict(s:Search) -> Guide {
+    let (pan,tilt)=shift_guide(s.point,s.vx,s.vy)
+    Guide { frame:s.point.frame+1,pan,tilt,height:s.point.height,aspect:s.point.aspect }
+}
+
+// Bloodshot's recovery rule keeps the original appearance immutable.
+// Here a second, recent descriptor helps through a turn. A miss freezes
+// learning and two consecutive proposals are required to confirm recovery.
+priv fn advance_search(mut s:Search,p:Guide,features:[f32],step:f32) -> Observation {
+    let best:f32= -2.0
+    let dx:f32=0.0
+    let dy:f32=0.0
+    let found:u64=12
+    let initial:f32=0.0
+    for i in 0..25 {
+        let x=((i%5).to_f32()-2.0)*step*p.aspect/16.0
+        let y=((i/5).to_f32()-2.0)*step/16.0
+        let a=similarity(s.anchor,0,features,i)
+        let b=similarity(s.recent,0,features,i)
+        let cost=0.20*(x*x+y*y)
+        let score=if s.missed>0 { 0.75*a+0.25*b-cost } else { 0.32*a+0.68*b-cost }
+        if score>best {
+            dx=x
+            dy=y
+            best=score
+            initial=a
+            found=i
+        }
+    }
+    let accepted=if s.missed>0 { initial>=0.79 && best>=0.78 } else { initial>=0.53 && best>=0.72 }
+    let quality:f32=0.0
+    s.point=p
+    if accepted && (s.missed==0 || s.confirming) {
+        let (a,b)=shift_guide(p,dx,dy)
+        s.point.pan=a
+        s.point.tilt=b
+        s.vx=std.num.clamp(s.vx+dx*0.33,-0.17,0.17)
+        s.vy=std.num.clamp(s.vy+dy*0.33,-0.17,0.17)
+        s.missed=0
+        s.confirming=false
+        quality=best
+        for j in 0..24 { s.recent[j]=features[found*24+j] }
+    } else {
+        s.missed+=1
+        s.confirming=accepted
+        s.vx*=0.82
+        s.vy*=0.82
+    }
+    Observation { data:[s.point.pan,s.point.tilt,p.height,quality] }
+}
+
+priv fn box_track(p:Project,c:Clip,box:Selection,end:u64,model:str) -> Subject
+    needs { std.sys.Fs,Av,Metal } fails { Issue,std.sys.IoError } {
+    if end<=box.frame || end>p.edit.end { fail .Frame }
+    let g=pick_subject(p.edit,c,box)?
+    let path=proxy_file(p.source)?
+    let proxy=path!=p.source
+    let m=matcher(model)?
+    defer close_matcher(move m)
+    let reader=video_reader(path,c.video,g.frame,end-g.frame,proxy)?
+    defer Reader.close(move reader)
+    let seed=infer(m,reader,proxy,c,g.frame,g,1.0)?
+    let search=seed_search(g,seed)
+    let t=empty_subject(g.frame,end,g.aspect,c.path.fps)
+    t.samples.push(Observation { data:[g.pan,g.tilt,g.height,1.0] })
+    for f in (g.frame+1)..end {
+        let prior=predict(search)
+        let step:f32=if search.missed>0 { 3.0 } else { 1.0 }
+        let scores=infer(m,reader,proxy,c,f,prior,step)?
+        t.samples.push(advance_search(mut search,prior,scores,step))
+    }
+    if p.edit.level==2 { return t }
+    let e=Edit { start:g.frame,end,level:2,subjects:[t] }
+    rebase_subjects(mut e,c,p.edit.level)?
+    e.subjects[0].clone()
+}
+
+priv fn normalized_box(args:[str],start:u64) -> Selection fails { Issue } {
+    let v=Vec.new<f32>()
+    for i in (start+1)..(start+5) {
+        let x=std.num.parse_f64(args[i]) catch { _ => fail .Usage }
+        v.push(x.to_f32())
+    }
+    Selection { frame:integer(args[start])?,left:v[0],top:v[1],right:v[2],bottom:v[3] }
+}
+
+priv fn insert_subject(mut e:Edit,t:Subject) fails { Issue } {
+    let i:u64=0
+    while i<e.subjects.len() && e.subjects[i].end<=t.start { i+=1 }
+    if i<e.subjects.len() && e.subjects[i].start<t.end {
+        if t.start<e.subjects[i].start || (i+1<e.subjects.len() && e.subjects[i+1].start<t.end) { fail .Frame }
+        let old=e.subjects.remove(i) catch { _ => fail .Frame }
+        // Replacing the active interval must not erase the remainder
+        // of an imported recording-length follow on either side.
+        if t.end<old.end {
+            let tail=old.clone()
+            let n=t.end-tail.first
+            tail.samples=tail.samples.slice(n,tail.samples.len())
+            tail.bearing=tail.bearing.slice(n,tail.bearing.len())
+            tail.start=t.end
+            tail.first=t.end
+            e.subjects.insert(i,tail) catch { _ => fail .Frame }
+        }
+        if old.start<t.start {
+            old.end=t.start
+            old.samples.truncate(t.start-old.first)
+            old.bearing.truncate(t.start-old.first)
+            e.subjects.insert(i,old) catch { _ => fail .Frame }
+            i+=1
+        }
+    }
+    e.subjects.insert(i,t.clone()) catch { _ => fail .Frame }
+}

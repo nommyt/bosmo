@@ -1,0 +1,143 @@
+namespace bosmo
+
+@derive(std.Json, Copy)
+@std.Json(deny_unknown_fields)
+pub struct Guide {
+    pub frame:u64
+    pub pan:f32
+    pub tilt:f32
+    pub height:f32
+    pub aspect:f32=0.63
+    pub visible:bool=true
+}
+
+
+priv fn check_guides(mut g: Vec<Guide>,frames: u64,range:bool=false) fails { Issue } {
+    if g.len()<2 || g[g.len()-1].frame>=frames { fail .Frame }
+    for i in 0..g.len() {
+        let a=g[i]
+        let maximum:f32=if range {85.0} else {75.0}
+        if !(a.height>=0.2 && a.height<=maximum && std.f32.abs(a.pan)<3600.0 &&
+            std.f32.abs(a.tilt)<87.0 && a.aspect>=0.1 && a.aspect<=5.0) { fail .Project }
+        if i>0 {
+            if g[i-1].frame>=a.frame || (!range && a.aspect!=g[i-1].aspect) { fail .Project }
+            g[i].pan=g[i-1].pan+angle(a.pan-g[i-1].pan)
+        }
+    }
+}
+
+priv fn monotone(a:f32,b:f32) -> f32 {
+    if a*b>0.0 { 2.0*a*b/(a+b) } else { 0.0 }
+}
+
+priv fn between(a:f32,b:f32,c:f32,d:f32,left:f32,span:f32,right:f32,t:f32) -> f32 {
+    let m=(c-b)/span
+    let u=if left==0.0 { m } else { monotone((b-a)/left,m) }
+    let v=if right==0.0 { m } else { monotone(m,(d-c)/right) }
+    b+(c-b)*t*t*(3.0-2.0*t)+span*t*(1.0-t)*((1.0-t)*u-t*v)
+}
+
+priv fn guide_at(g:[Guide],k:u64,f:u64) -> Guide {
+    let a=g[k-std.num.min(k,1)]
+    let b=g[k]
+    let c=g[k+1]
+    let d=g[std.num.min(k+2,g.len()-1)]
+    let left=(b.frame-a.frame).to_f32()
+    let span=(c.frame-b.frame).to_f32()
+    let right=(d.frame-c.frame).to_f32()
+    let t=(f-b.frame).to_f32()/span
+    Guide {
+        frame:f,pan:between(a.pan,b.pan,c.pan,d.pan,left,span,right,t)
+        tilt:between(a.tilt,b.tilt,c.tilt,d.tilt,left,span,right,t)
+        height:between(a.height,b.height,c.height,d.height,left,span,right,t)
+        aspect:b.aspect,visible:f==b.frame && b.visible
+    }
+}
+
+priv fn scan_guides(g:[Guide],k:u64,fps:f32) -> bool {
+    g[k].visible && g[k+1].visible && (g[k+1].frame-g[k].frame).to_f32()<=4.0*fps
+}
+
+priv fn empty_subject(first:u64,end:u64,aspect:f32,fps:f32) -> Subject {
+    Subject { first,start:first,end,fps,extent:[aspect*RAD,RAD],
+        bearing:Vec.filled<f32>(end-first,0.0),samples:Vec.with_capacity<Observation>(end-first) }
+}
+
+priv fn shift_guide(a:Guide,x:f32,y:f32) -> (f32,f32) {
+    let v=Camera { yaw:a.pan,pitch:a.tilt }.orientation()
+    lon_lat(v.mul_vec3(math.Vec3 { x:x*a.height*RAD,y:1.0,z:-y*a.height*RAD }))
+}
+
+// Compare every proposal to both bracketing appearances. Keep the motion
+// prior if neither endpoint supports a match. Never learn from a miss.
+priv fn solve_span(mut subject:Subject,g:[Guide],k:u64,codes:[Vec<f32>]) {
+    let sx:f32=0.0
+    let sy:f32=0.0
+    let n=g[k+1].frame-g[k].frame
+    for i in 0..n {
+        let a=guide_at(g,k,g[k].frame+i)
+        let quality:f32=if a.visible { 1.0 } else { 0.0 }
+        if !codes.is_empty() && i>0 {
+            let t=i.to_f32()/n.to_f32()
+            let dx:f32=0.0
+            let dy:f32=0.0
+            let best:f32=0.36
+            for j in 0..25 {
+                let x=((j%5).to_f32()-2.0)*3.0*a.aspect/16.0
+                let y=((j/5).to_f32()-2.0)*3.0/16.0
+                let sim=(1.0-t)*similarity(codes[0],12,codes[i],j)+t*similarity(codes[n],12,codes[i],j)
+                let score=sim-0.42*std.f32.sqrt(x*x+y*y)-0.38*std.f32.sqrt(square(x-sx)+square(y-sy))
+                if score>best { best=score
+                    dx=x
+                    dy=y
+                    quality=sim }
+            }
+            sx+=0.55*(dx-sx)
+            sy+=0.55*(dy-sy)
+        }
+        let (pan,tilt)=shift_guide(a,sx,sy)
+        subject.samples.push(Observation { data:[pan,tilt,a.height,quality] })
+        let scale=a.height/guide_at(g,k,a.frame+1).height
+        sx*=scale
+        sy*=scale
+    }
+}
+
+priv fn guided_run(mut t:Subject,m:Matcher,c:Clip,path:str,proxy:bool,g:[Guide],first:u64,last:u64)
+    needs { Av,Metal } fails { Issue } {
+    let reader=video_reader(path,c.video,g[first].frame,g[last].frame-g[first].frame+1,proxy)?
+    defer Reader.close(move reader)
+    let prior=infer(m,reader,proxy,c,g[first].frame,g[first],3.0)?
+    for k in first..last {
+        let codes=Vec.new<Vec<f32>>()
+        codes.push(prior)
+        for f in (g[k].frame+1)..(g[k+1].frame+1) {
+            codes.push(infer(m,reader,proxy,c,f,guide_at(g,k,f),3.0)?)
+        }
+        solve_span(mut t,g,k,codes)
+        prior=codes[codes.len()-1].clone()
+    }
+}
+
+priv fn guide_source(source:str,c:Clip,move g:Vec<Guide>,model:str) -> Subject
+    needs { std.sys.Fs,Av,Metal } fails { std.sys.IoError,Issue } {
+    check_guides(mut g,c.video.frames)?
+    let file=proxy_file(source)?
+    let m=matcher(model)?
+    defer close_matcher(move m)
+    let last=g[g.len()-1]
+    let t=empty_subject(g[0].frame,last.frame+1,g[0].aspect,c.path.fps)
+    let i:u64=0
+    while i+1<g.len() {
+        if !scan_guides(g,i,t.fps) {
+            solve_span(mut t,g,i,[])
+            i+=1
+            continue
+        }
+        let start=i
+        while i+1<g.len() && scan_guides(g,i,t.fps) { i+=1 }
+        guided_run(mut t,m,c,file,file!=source,g,start,i)?
+    }
+    t.samples.push(Observation { data:[angle(last.pan),last.tilt,last.height,if last.visible { 1.0 } else { 0.0 }] })
+    t
+}

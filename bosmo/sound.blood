@@ -1,0 +1,220 @@
+namespace bosmo
+
+priv fn sample_count(t: f64) -> u64 { std.f64.round(t*48000.0).to_u64() }
+
+priv fn at_sample(rate: Rate, f: u64) -> u64 {
+    sample_count(f.to_f64()/rate.value())
+}
+
+priv fn time_string(t: f64) -> str {
+    let us = std.f64.round(t*1000000.0).to_u64()
+    let rem = 1000000+us%1000000
+    let text = "$rem"
+    "${us/1000000}.${text[1..7]}"
+}
+
+priv fn continues(a: Shot,b: Shot) -> bool {
+    if a.project.source!=b.project.source || a.project.edit.end!=b.project.edit.start ||
+       a.join.frames!=0 || a.volume!=b.volume || a.speed!=b.speed || a.rate!=b.rate ||
+       a.curve.len()!=b.curve.len() || a.has_audio!=b.has_audio ||
+       a.project.edit.audio!=b.project.edit.audio { return false }
+    for i in 0..a.curve.len() {
+        if a.curve[i].frame!=b.curve[i].frame || a.curve[i].speed!=b.curve[i].speed { return false }
+    }
+    true
+}
+
+priv struct AudioPlan {
+    args: Vec<str> = []
+    graph: str = ""
+    inputs: str = ""
+    tracks: u64 = 0
+    key: Bus = Bus {}
+    bed: Bus = Bus {}
+    keep: Bus = Bus {}
+    stride: u64 = 0
+    reused:u64=0
+}
+
+priv struct Bus {
+    inputs:str=""
+    count:u64=0
+}
+
+priv fn route_bus(mut b:Bus,n:u64) {
+    b.inputs.push("[t$n]")
+    b.count+=1
+}
+
+priv fn bus_graph(b:Bus,name:str,length:u64) -> str {
+    "${b.inputs}amix=inputs=${b.count}:duration=longest:normalize=0,apad=whole_len=$length,atrim=end_sample=$length[$name];"
+}
+
+// Explicit pair mapping avoids implicit upmix/downmix. Each pipe frame is
+// key L/R, bed L/R, then an optional pair which bypasses the detector.
+priv fn joined_buses(mut a:AudioPlan,length:u64) {
+    a.graph.push(bus_graph(a.key,"key",length))
+    a.graph.push(bus_graph(a.bed,"bed",length))
+    if a.keep.count==0 {
+        a.stride=16
+        a.graph.push("[key][bed]join=inputs=2:channel_layout=quad:map=0.0-FL|0.1-FR|1.0-BL|1.1-BR[stems]")
+    } else {
+        a.stride=24
+        a.graph.push(bus_graph(a.keep,"keep",length))
+        a.graph.push("[key][bed][keep]join=inputs=3:channel_layout=5.1:map=0.0-FL|0.1-FR|1.0-FC|1.1-LFE|2.0-BL|2.1-BR[stems]")
+    }
+}
+
+priv fn limiter(length:u64) -> str {
+    "alimiter=limit=0.97:latency=1,apad=whole_len=$length,atrim=end_sample=$length"
+}
+
+priv fn aac(mut args:Vec<str>,file:str) {
+    for arg in ["-c:a","aac","-b:a","256k","-movie_timescale","48000","-movflags","+faststart",file.clone()] {
+        args.push(arg.clone())
+    }
+}
+
+priv struct Voice {
+    path: str
+    offset: f64
+    start: u64
+    length: u64
+    speed: f64 = 1.0
+    volume: f64
+    fade_in: u64
+    fade_out: u64
+    pcm: bool = false
+}
+
+priv fn add_voice(mut a: AudioPlan, v: Voice) {
+    if v.length==0 || v.volume==0.0 { return }
+    if v.pcm {
+        for arg in ["-f","f32le","-ar","48000","-ac","2"] { a.args.push(arg.clone()) }
+    } else {
+        let duration = v.length.to_f64()*v.speed/48000.0
+        for arg in ["-ss",time_string(v.offset),"-t",time_string(duration)] { a.args.push(arg.clone()) }
+    }
+    a.args.push("-i")
+    a.args.push(v.path.clone())
+    a.tracks+=1
+    let n = a.tracks
+    let index=n-1
+    a.graph.push("[$index:a:0]aresample=48000,aformat=channel_layouts=stereo,asetpts=PTS-STARTPTS")
+    let speed = v.speed
+    while speed!=1.0 {
+        let step = std.num.clamp(speed,0.5,2.0)
+        a.graph.push(",atempo=$step")
+        speed /= step
+    }
+    a.graph.push(",apad=whole_len=${v.length},atrim=end_sample=${v.length},asetpts=PTS-STARTPTS,volume=${v.volume/100.0}")
+    if v.fade_in>0 { a.graph.push(",afade=t=in:ss=0:ns=${v.fade_in}") }
+    if v.fade_out>0 {
+        let fade = std.num.min(v.length,v.fade_out)
+        a.graph.push(",afade=t=out:ss=${v.length-fade}:ns=$fade")
+    }
+    a.graph.push(",adelay=${v.start}S:all=1[t$n];")
+    a.inputs.push("[t$n]")
+}
+
+priv fn plan_mix(t: Timeline, spans: [Span], file: str,cache_dir:str="") -> AudioPlan
+    needs { std.sys.Process,std.sys.Fs } fails { Issue,std.sys.IoError } {
+    let a = AudioPlan { args:["-nostdin","-v","error","-n"] }
+    let length = at_sample(t.rate,total(spans))
+    let auto=duck_on(t)
+    let d=t.output.ducking ?? Ducking {}
+    let cache=ramp_cache(cache_dir) ?? RampCache {}
+    if t.output.audio {
+        let i: u64 = 0
+        while i<t.clips.len() {
+            let first = i
+            let s = t.clips[i]
+            let from = at_sample(t.rate,spans[first].start)
+            let fade_in = if i==0 { 0 } else { at_sample(t.rate,spans[first-1].end)-from }
+            while i+1<t.clips.len() && continues(t.clips[i],t.clips[i+1]) { i+=1 }
+            let to = at_sample(t.rate,spans[i].end)
+            let fade_out = to-at_sample(t.rate,spans[i].end-spans[i].overlap)
+            if s.has_audio && s.project.edit.audio && s.volume>0.0 {
+                let voice = Voice { path:s.project.source.clone(),offset:s.project.edit.start.to_f64()/s.rate.value(),
+                    speed:s.speed,start:from,length:to-from,volume:s.volume,fade_in,fade_out }
+                if !s.curve.is_empty() {
+                    voice.pcm = true
+                    voice.path=ramp_pcm(mut cache,s,t.clips[i].project.edit.end,voice.length,"$file-$first.f32")?
+                }
+                add_voice(mut a,voice)
+                if auto {
+                    if d.camera { route_bus(mut a.key,a.tracks) } else { route_bus(mut a.keep,a.tracks) }
+                }
+            }
+            i+=1
+        }
+        for m in t.music {
+            let start = sample_count(m.start)
+            if m.muted || m.volume==0.0 || start>=length { continue }
+            // Round both boundaries, so adjacent pieces never disagree by a sample.
+            let count = if m.duration>0.0 { std.num.min(sample_count(m.start+m.duration),length)-start } else { length-start }
+            if count==0 { continue }
+            add_voice(mut a,Voice { path:m.path.clone(),offset:m.offset,start,length:count,volume:m.volume,
+                fade_in:sample_count(m.fade_in),fade_out:sample_count(m.fade_out) })
+            if auto {
+                if bed(m) { route_bus(mut a.bed,a.tracks) }
+                else if m.role=="voice" { route_bus(mut a.key,a.tracks) }
+                else { route_bus(mut a.keep,a.tracks) }
+            }
+        }
+    }
+    if a.tracks==0 { fail .Sample }
+    a.reused=cache.hits
+    if a.key.count>0 && a.bed.count>0 {
+        joined_buses(mut a,length)
+    } else {
+        a.graph.push("${a.inputs}amix=inputs=${a.tracks}:duration=longest:normalize=0,${limiter(length)}[mix]")
+    }
+    a.args.push("-filter_complex")
+    a.args.push(a.graph.clone())
+    a.args.push("-map")
+    if a.stride==0 {
+        a.args.push("[mix]")
+        aac(mut a.args,file)
+    } else {
+        for arg in ["[stems]","-f","f32le","pipe:1"] { a.args.push(arg.clone()) }
+    }
+    a
+}
+
+priv fn mix_command(move a:AudioPlan) -> std.sys.Command needs { std.sys.Fs } {
+    let cmd=media_tool("ffmpeg")
+    cmd.args=a.args
+    cmd.stderr = .Inherit
+    move cmd
+}
+
+// Render AAC beside the video while Metal is working. Keep the worker
+// inside the export's temporary directory lifetime, including on failure.
+priv fn audio_worker(move cmd:std.sys.Command) -> std.sys.IoChild
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let opts=std.sys.SpawnOptions.piped()
+    opts.stdin=.Null
+    opts.stdout=.Null
+    opts.stderr=.Inherit
+    std.sys.spawn_io(cmd,opts)?
+}
+
+priv fn join_movie(video:str,audio:str,move worker:Option<std.sys.IoChild>,file:str)
+    needs { std.sys.Fs,std.sys.Process } fails { Issue,std.sys.IoError } {
+    let sound=worker.is_some()
+    match move worker {
+        .None => ()
+        .Some(child) => {
+            if child.close_exit()? != std.sys.Exit.Code(0) { fail .Output }
+        }
+    }
+    let cmd=media_tool("ffmpeg")
+    cmd.args=["-nostdin","-v","error","-n","-i",video.clone()]
+    if sound {
+        for arg in ["-i",audio.clone(),"-map","0:v:0","-map","1:a:0"] { cmd.args.push(arg.clone()) }
+    }
+    for arg in ["-c","copy","-tag:v","hvc1","-movflags","+faststart",file.clone()] { cmd.args.push(arg.clone()) }
+    cmd.stderr=.Inherit
+    let _ = std.sys.Process.run(cmd) catch { _ => fail .Output }
+}

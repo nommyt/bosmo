@@ -1,0 +1,91 @@
+namespace bosmo
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct LensTrim {
+    pub rig:str
+    pub yaw:f32
+    pub pitch:f32
+}
+
+priv fn valid_trim(a:LensTrim) -> bool {
+    a.rig.len()==64 && std.f32.abs(a.yaw)<=1.0 && std.f32.abs(a.pitch)<=1.0
+}
+
+priv fn validate_trims(list:[LensTrim]) fails {Issue} {
+    if list.len()>32 { fail .Project }
+    for i in 0..list.len() {
+        if !valid_trim(list[i]) { fail .Project }
+        for j in 0..i {
+            if list[i].rig==list[j].rig { fail .Project }
+        }
+    }
+}
+
+// Import already has the DJMD buffer. Stop at the first calibrated pair
+// instead of decoding all poses and building a second stabilization path.
+priv fn read_rig_id(data:[u8]) -> str fails {Issue,proto.Error} {
+    let reader=proto.Reader.new(data,proto.Options {max_message_bytes:128_000_000,max_fields:8_000_000})?
+    while reader.next(data)? is .Some(item) {
+        if item.number()!=2 { continue }
+        let cal=field(reader.bytes_view(data,item)?,6)?
+        if cal.is_empty() { continue }
+        let pair=Rig {left:optics(field(cal,1)?)?,right:optics(field(cal,2)?)?,poses:[],measured:0}
+        return rig_signature(pair)
+    }
+    fail .Lens
+}
+
+priv fn rig_id(data:[u8]) -> str fails {Issue} {
+    read_rig_id(data) catch { proto.Error {..} => fail .Lens, _ => ? }
+}
+
+priv fn import_trim(mut e:Edit,list:[LensTrim],id:str) {
+    for a in list {
+        if a.rig==id {
+            e.seam_yaw=a.yaw
+            e.seam_pitch=a.pitch
+            return
+        }
+    }
+}
+
+priv fn remember_trim(mut t:Timeline,i:u64) needs {std.sys.Fs} fails {Issue,std.sys.IoError} {
+    let p=t.clips[i].project
+    if !p.edit.flow { fail .Alignment }
+    let data=open_osv(p.source)?
+    let id=rig_id(data.metadata.view_of())?
+    let entry=LensTrim {rig:id.clone(),yaw:p.edit.seam_yaw,pitch:p.edit.seam_pitch}
+    for j in 0..t.lens_trims.len() {
+        if t.lens_trims[j].rig==id {
+            t.lens_trims[j]=entry
+            return
+        }
+    }
+    t.lens_trims.push(entry)
+}
+
+priv fn with_alignment(p:Project,profile:Alignment,id:str) -> Changes fails {Issue} {
+    if profile.version!=1 || profile.rig!=id || id.len()!=64 ||
+        !(std.f32.abs(profile.pitch)<=1.0 && std.f32.abs(profile.yaw)<=1.0 &&
+          std.f32.abs(profile.shift ?? 0.0)<=0.5) { fail .Alignment }
+    let patch=Changes {revision:p.revision,flow:.Some(true),seam_pitch:.Some(profile.pitch),seam_yaw:.Some(profile.yaw)}
+    let same=profile.source==heading_source(p)
+    // A common shift depends on the scene and projection. Never copy
+    // it as a camera default or carry it forward from a previous match.
+    patch.seam_shift=.Some(if same {profile.shift ?? 0.0} else {0.0})
+    if !profile.heading.is_empty() && p.edit.level==heading_level(profile.heading) && p.edit.subjects.is_empty() && same {
+        validate_heading(profile.heading,p.frames)?
+        patch.heading=.Some(profile.heading.clone())
+    }
+    patch
+}
+
+priv fn alignment_shot(t:Timeline,i:u64) -> Project fails {Issue} {
+    if i>=t.clips.len() { fail .Frame }
+    let s=t.clips[i]
+    if s.speed!=1.0 || !s.curve.is_empty() { fail .Reference }
+    let p=s.project.clone()
+    settings(mut p.edit,t.output)
+    p
+}

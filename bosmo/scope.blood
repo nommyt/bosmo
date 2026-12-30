@@ -1,0 +1,200 @@
+/// Bloodshot project/render/scopes.blood conventions, applied to Bosmo's
+/// post-composite RGBA8 monitor. RGB order, integer Rec.709 luma codes and
+/// opaque-only sampling must agree with the visible pixels, including titles.
+namespace bosmo
+
+priv const BUCKETS:u64=1037
+@derive(Copy)
+priv struct Meter {
+    pipe:Handle
+    bins:Handle
+    x:u64=0
+    y:u64=0
+    w:u64
+    h:u64
+    only:bool=false
+}
+
+priv fn histogram_source() -> str {
+    """
+    #include <metal_stdlib>
+    using namespace metal;
+    kernel void histogram(device const uchar4 *rgba [[buffer(0)]],
+                          device atomic_uint *out [[buffer(1)]],
+                          constant float *box [[buffer(2)]],
+                          uint lane [[thread_index_in_threadgroup]],
+                          uint id [[thread_position_in_grid]]) {
+        threadgroup atomic_uint bins[1037];
+        for (uint i=lane;i<1037;i+=256) atomic_store_explicit(&bins[i],0,memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint w=uint(box[2]), n=w*uint(box[3]),pitch=uint(box[4]);
+        uint origin=uint(box[1])*pitch+uint(box[0]);
+        for (uint i=id;i<n;i+=65536) {
+            uchar4 p=rgba[origin+(i/w)*pitch+i%w];
+            if (p.a!=255) continue;
+            uint y=(2126u*p.r+7152u*p.g+722u*p.b+5000u)/10000u;
+            atomic_fetch_add_explicit(&bins[y],1,memory_order_relaxed);
+            atomic_fetch_add_explicit(&bins[256u+p.r],1,memory_order_relaxed);
+            atomic_fetch_add_explicit(&bins[512u+p.g],1,memory_order_relaxed);
+            atomic_fetch_add_explicit(&bins[768u+p.b],1,memory_order_relaxed);
+            // Base-four counts of channels at 0 and 255. Don't serialize
+            // well-exposed pixels on the most common (zero) bucket.
+            if (min3(p.r,p.g,p.b)==0 || max3(p.r,p.g,p.b)==255) {
+                uint flags=uint(p.r==0)+uint(p.g==0)+uint(p.b==0)
+                    +4u*(uint(p.r==255)+uint(p.g==255)+uint(p.b==255));
+                atomic_fetch_add_explicit(&bins[1024u+flags],1,memory_order_relaxed);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i=lane;i<1037;i+=256) {
+            uint v=atomic_load_explicit(&bins[i],memory_order_relaxed);
+            if (v) atomic_fetch_add_explicit(&out[i],v,memory_order_relaxed);
+        }
+    }
+    """
+}
+
+priv fn meter(device:Handle,w:u64,h:u64) -> Meter needs { Metal } fails { Issue } {
+    let pool=Metal.push()
+    defer Metal.pop(pool)
+    let code=histogram_source()
+    let text=provide { std.mem.Arena } {
+        let c=std.ffi.CStr.from_str(code) catch { _ => fail .Codec }
+        Metal.text(Metal.string(),c)
+    }
+    let .Some(lib)=Metal.compile(device,text,.None,.None) else { fail .Codec }
+    defer Metal.release(lib)
+    let pipe=build_kernel(lib,device,c"histogram")?
+    errdefer Metal.release(pipe)
+    let .Some(bins)=Metal.buffer(device,BUCKETS*4,0) else { fail .Surface }
+    Meter {pipe,bins,w,h}
+}
+
+priv fn release_meter(move m:Option<Meter>) needs { Metal } {
+    if m is .Some(v) { Metal.release(v.pipe);Metal.release(v.bins) }
+}
+
+priv fn encode_histogram(cmd:Handle,rgba:Handle,v:Meter,pitch:u64,h:u64) needs { Metal } fails { Issue } {
+    if v.x>=pitch || v.y>=h || v.w==0 || v.h==0 || v.w>pitch-v.x || v.h>h-v.y { fail .Frame }
+    let zero=Vec.filled<u8>(BUCKETS*4,0)
+    let _=Metal.upload(Metal.data(v.bins),zero.view_of(),BUCKETS*4)
+    let .Some(enc)=Metal.compute(cmd) else { fail .Codec }
+    Metal.bind(enc,v.pipe)
+    Metal.attach(enc,rgba,0,0)
+    Metal.attach(enc,v.bins,0,1)
+    Metal.constants(enc,[v.x.to_f32(),v.y.to_f32(),v.w.to_f32(),v.h.to_f32(),pitch.to_f32()],20,2)
+    Metal.dispatch(enc,Size {x:65536,y:1},Size {x:256,y:1})
+    Metal.end(enc)
+}
+
+@derive(Copy, std.Json)
+priv struct Levels { min:u64,p01:u64,p10:u64,p50:u64,p90:u64,p99:u64,max:u64,mean:f64 }
+@derive(Copy, std.Json)
+priv struct Limits { black:f64,white:f64,any_low:f64,any_high:f64,dark:f64,light:f64 }
+@derive(std.Json)
+priv struct Distribution { y:Vec<u64>,r:Vec<u64>,g:Vec<u64>,b:Vec<u64> }
+@derive(std.Json)
+priv struct Photometry {
+    n:u64
+    roi:Vec<u64>
+    y:Levels
+    rgb:Vec<Levels>
+    clip:Limits
+    tint:Vec<f64>
+    rms:f64
+    p90_p10:u64
+    histogram:Distribution
+}
+
+priv fn percentile(hist:[u64],n:u64,percent:u64) -> u64 {
+    let target=std.num.max(1,(n*percent+99)/100)
+    let count:u64=0
+    for i in 0..256 {
+        count+=hist[i]
+        if count>=target { return i }
+    }
+    255
+}
+
+priv fn levels(hist:[u64],n:u64) -> Levels fails { Issue } {
+    let sum:u64=0
+    let count:u64=0
+    for i in 0..256 { count+=hist[i];sum+=hist[i]*i }
+    if count!=n || n==0 { fail .Frame }
+    Levels {min:percentile(hist,n,0),max:percentile(hist,n,100),p01:percentile(hist,n,1),
+        p10:percentile(hist,n,10),p50:percentile(hist,n,50),p90:percentile(hist,n,90),
+        p99:percentile(hist,n,99),mean:sum.to_f64()/n.to_f64()}
+}
+
+priv fn analyze_bins(bins:Vec<u64>,roi:Vec<u64>) -> Photometry fails { Issue } {
+    if bins.len()!=BUCKETS { fail .Frame }
+    let h=Distribution {y:bins.slice(0,256),r:bins.slice(256,512),g:bins.slice(512,768),b:bins.slice(768,1024)}
+    let n:u64=0
+    for count in h.y { n+=count }
+    let y=levels(h.y,n)?
+    let r=levels(h.r,n)?
+    let g=levels(h.g,n)?
+    let b=levels(h.b,n)?
+    let low:u64=0
+    let high:u64=0
+    for i in 1..13 {
+        if i%4!=0 { low+=bins[1024+i] }
+        if i>=4 { high+=bins[1024+i] }
+    }
+    let nf=n.to_f64()
+    let squared=0.0
+    for i in 0..256 {
+        let d=i.to_f64()-y.mean
+        squared+=d*d*h.y[i].to_f64()
+    }
+    let clip=Limits {
+        black:bins[1027].to_f64()/nf,white:bins[1036].to_f64()/nf
+        any_low:low.to_f64()/nf,any_high:high.to_f64()/nf
+        dark:(h.y[0]+h.y[1]+h.y[2]).to_f64()/nf,light:(h.y[253]+h.y[254]+h.y[255]).to_f64()/nf
+    }
+    Photometry {n,roi:roi.clone(),y,rgb:[r,g,b],tint:[r.mean-g.mean,b.mean-g.mean],clip,
+        rms:std.f64.sqrt(squared/nf),p90_p10:y.p90-y.p10,histogram:h}
+}
+
+priv fn read_meter(v:Meter) -> Photometry needs { Metal } fails { Issue } {
+    let raw=Vec.filled<u8>(BUCKETS*4,0)
+    let _=Metal.download(mut raw.view_of_mut(),Metal.data(v.bins),BUCKETS*4)
+    let bins=Vec.with_capacity<u64>(BUCKETS)
+    for i in 0..BUCKETS { bins.push(std.bytes.load_u32_le(raw.view_of(),i*4).to_u64()) }
+    analyze_bins(bins,[v.x,v.y,v.w,v.h])?
+}
+
+
+priv fn scope_command(t:Timeline,spans:[Span],frame:u64,args:Vec<str>,offset:u64)
+    needs { std.sys.Fs,std.sys.Stdio,Metal,Av } fails { std.sys.IoError,Issue } {
+    let n=total(spans)
+    if frame>=n || (args.len()!=offset && args.len()!=offset+4) { fail .Usage }
+    let pool=Metal.push()
+    defer Metal.pop(pool)
+    let m=monitor(t)?
+    defer close_monitor(move m)
+    let w=m.canvas.w
+    let h=m.canvas.h
+    let v=meter(m.device,w,h)?
+    v.only=true
+    m.canvas.meter=.Some(v)
+    if args.len()>offset {
+        v.x=integer(args[offset])?
+        v.y=integer(args[offset+1])?
+        v.w=integer(args[offset+2])?
+        v.h=integer(args[offset+3])?
+        if v.x>=w || v.y>=h || v.w==0 || v.h==0 || v.w>w-v.x || v.h>h-v.y { fail .Frame }
+        m.canvas.meter=.Some(v)
+    }
+    if !t.hide_captions && t.output.format!=3 && !t.captions.is_empty() {
+        update_title(mut m.canvas,t.captions,frame,m.device)?
+    }
+    // The inspector selects the incoming shot. Rendering a dissolve must
+    // start with the outgoing one and measure only the completed composite.
+    let index:u64=0
+    while spans[index].end<=frame { index+=1 }
+    show_frame(mut m.left,mut m.right,t,spans,index,frame,n,m.canvas,[],mut m.pixels.view_of_mut())?
+    let stats=read_meter(v)?
+    let requested=integer(args[offset-1])?
+    print_line("{\"frame\":$requested,\"revision\":${t.revision},\"width\":$w,\"height\":$h,\"encoding\":\"rgba8\",\"scopes\":${std.json.encode(stats)}}")?
+}

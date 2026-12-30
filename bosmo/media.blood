@@ -1,0 +1,232 @@
+namespace bosmo
+
+pub struct Clip { pub video: Video, pub cam: Rig, pub path: Path }
+
+pub fn load(path: str) -> Clip needs { std.sys.Fs } fails { Issue, std.sys.IoError } {
+    load_selected(path,.None)?
+}
+
+priv fn load_selected(path:str,mode:Option<u64>) -> Clip needs {std.sys.Fs} fails {Issue,std.sys.IoError} {
+    let source = open_osv(path)?
+    let cam = rig(source.metadata.view_of(), source.video.frames) catch {
+        proto.Error { .. } => fail .Motion
+        _ => ?
+    }
+    let path_data = if mode.is_none() { stabilize(cam.poses,source.video.rate.fps())? }
+        else { selected_path(cam.poses,source.video.rate.fps(),mode)? }
+    Clip { video: source.video, cam, path: path_data }
+}
+
+priv fn seconds(rate: Rate, frame: u64) -> str fails { Issue } {
+    let ns = rate.ns(frame)?
+    let frac = 1000000000 + ns % 1000000000
+    let text = "$frac"
+    "${ns / 1000000000}.${text[1..10]}"
+}
+
+priv fn decoder(project: Project, clip: Clip, start: u64, count: u64) -> std.sys.IoChild
+    needs { std.sys.Process,std.sys.Fs } fails { Issue, std.sys.IoError } {
+    let cmd = media_tool("ffmpeg")
+    cmd.args = ["-nostdin", "-v", "error"]
+    if std.os.target() is .MacOs {
+        cmd.args.push("-hwaccel")
+        cmd.args.push("videotoolbox")
+    }
+    let seek = seconds(clip.video.rate, start)?
+    for arg in ["-ss", seek, "-i", project.source.clone(), "-filter_complex",
+        "[0:v:0][0:v:1]hstack=inputs=2:shortest=1,format=p010le[v]",
+        "-map", "[v]", "-frames:v", "$count", "-fps_mode", "passthrough",
+        "-threads:v", "1", "-f", "rawvideo", "pipe:1"] { cmd.args.push(arg.clone()) }
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.stderr = .Inherit
+    std.sys.spawn_io(cmd, options)?
+}
+
+priv fn encoder(project: Project, clip: Clip, start: u64, count: u64, output: str, still: bool)
+    -> std.sys.IoChild needs { std.sys.Process,std.sys.Fs } fails { Issue, std.sys.IoError } {
+    if output.starts_with("-") || output.contains(":") || output == "" { fail .Output }
+    let (w,h) = project.edit.dimensions(still)
+    let rate = clip.video.rate
+    let cmd = media_tool("ffmpeg")
+    let pix = if still { "rgba" } else { "p010le" }
+    cmd.args = ["-nostdin", "-v","error","-n","-f","rawvideo","-pixel_format",pix,
+        "-video_size","${w}x$h","-framerate","${rate.num}/${rate.den}","-i","pipe:0"]
+    if still {
+        if !output.ends_with(".png") { fail .Output }
+        for a in ["-frames:v","1","-update","1","-f","image2","-c:v","png"] { cmd.args.push(a.clone()) }
+    } else {
+        if !output.ends_with(".mp4") { fail .Output }
+        if clip.video.audio && project.edit.audio {
+            for a in ["-ss", seconds(rate,start)?, "-t", seconds(rate,count)?, "-i",project.source.clone(),
+                "-map","0:v:0","-map","1:a:0","-c:a","aac","-b:a","256k"] { cmd.args.push(a.clone()) }
+        }
+        if std.os.target() is .MacOs {
+            for a in ["-c:v","hevc_videotoolbox","-profile:v","main10","-b:v","80M"] { cmd.args.push(a.clone()) }
+        } else {
+            for a in ["-c:v","libx265","-pix_fmt","yuv420p10le","-preset","fast","-crf","17"] { cmd.args.push(a.clone()) }
+        }
+        for a in ["-colorspace","bt709","-color_primaries","bt709","-color_trc","bt709",
+             "-color_range","tv","-tag:v","hvc1","-movflags","+faststart","-f","mp4"] { cmd.args.push(a.clone()) }
+    }
+    cmd.args.push(output.clone())
+    let options = std.sys.SpawnOptions.piped()
+    options.stdout = .Null
+    options.stderr = .Inherit
+    std.sys.spawn_io(cmd, options)?
+}
+
+@derive(std.Json)
+pub struct Report {
+    pub frames: u64
+    pub width: u64
+    pub height: u64
+    pub direct: bool
+    pub first_ns: u64
+    pub elapsed_ns: u64
+    pub steady_fps: f64
+    pub median_ns: u64
+    pub p95_ns: u64
+    @std.Json(omit_empty: true)
+    pub timing:Option<FrameTiming> = .None
+}
+
+@derive(Copy)
+pub enum Mode { Still, Playback, Export }
+
+priv fn process(project: Project, clip: Clip, start: u64, count: u64, mode: Mode, send: |[u8]| -> bool)
+    -> Report needs { std.sys.Process, std.sys.Fs, Metal, Av } fails { Issue, std.sys.IoError } {
+    let preview = !(mode is .Export)
+    let (w,h) = project.edit.dimensions(preview)
+    let n = clip.video.width
+    let input = n*n*6
+    let output = w*h*(if preview { 4 } else { 3 })
+    let begin = std.perf.now_ns()
+    let table = read_table(project.edit)?
+    let program = grade_program(project.edit,table)
+    let code = projection_source(project.edit.flow,!program.is_empty())
+    let result = Vec.filled<u8>(output, 0)
+    let times = Vec.with_capacity<u64>(count)
+    let last = begin
+    let first: u64 = 0
+    let used_native = false
+    let native: Option<Reader> = try native_reader(project.source,clip.video,start,count)
+    match move native {
+    .Some(direct) => {
+        used_native = true
+        defer Reader.close(move direct)
+        let g = gpu("#define NATIVE 1\n$code", 4, output, table.values,project.edit.flow,program)?
+        defer Gpu.close(move g)
+        for frame in start..(start+count) {
+            let args = constants(clip.cam,clip.path,project.edit,frame,n,preview,table)
+            direct.draw(mut g, [], frame, mut result.view_of_mut(),args,w,h)?
+            if !send(result) { fail .Output }
+            let now = std.perf.now_ns()
+            if frame == start { first = now - begin } else { times.push(now-last) }
+            last = now
+        }
+    }
+    .None => {
+        let reader = decoder(project,clip,start,count)?
+        defer std.sys.IoChild.abort(move reader)
+        let g = gpu(code, input, output, table.values,project.edit.flow,program)?
+        defer Gpu.close(move g)
+        let picture = std.bytes.Bytes.with_capacity(input+262144)
+        for frame in start..(start+count) {
+            while picture.len() < input {
+                if reader.read_stdout_some(mut picture)? == 0 { fail .Frame }
+            }
+            let args = constants(clip.cam, clip.path, project.edit, frame, n, preview, table)
+            g.draw(picture.view_of()[0..input], mut result.view_of_mut(), args, w, h)?
+            picture.consume(input)
+            if !send(result) { fail .Output }
+            let now = std.perf.now_ns()
+            if frame == start { first = now - begin } else { times.push(now-last) }
+            last = now
+        }
+        if reader.wait_within(5000000000)? != .Some(std.sys.Exit.Code(0)) { fail .Codec }
+    }
+    }
+    report(used_native,count,w,h,begin,first,last,move times)
+}
+
+pub fn report(used_native: bool,count: u64,w: u64,h: u64,begin: u64,first: u64,last: u64,move times: Vec<u64>) -> Report {
+    times.sort()
+    let dt = last - begin - first
+    Report {
+        direct: used_native, frames: count, width: w, height: h, first_ns: first, elapsed_ns: last - begin,
+        steady_fps: if dt > 0 { (count - 1).to_f64() * 1.0e9 / dt.to_f64() } else { 0.0 }
+        median_ns: if times.is_empty() { 0 } else { times[times.len() / 2] }
+        p95_ns: if times.is_empty() { 0 } else { times[times.len() * 95 / 100] }
+    }
+}
+
+
+pub fn render(project: Project, clip: Clip, start: u64, count: u64, mode: Mode, output: str)
+    -> Report needs { std.sys.Process, std.sys.Fs, Metal, Av, Writer, objc.BlockRuntime } fails { Issue, std.sys.IoError } {
+    validate(project, clip.video.frames)?
+    if count == 0 || start < project.edit.start || start >= project.edit.end || count > project.edit.end - start { fail .Frame }
+    if mode is .Playback {
+        return process(project, clip, start, count, mode) { _ => true }?
+    }
+    if !output.ends_with(if mode is .Still { ".png" } else { ".mp4" }) || std.sys.Fs.exists(output)? { fail .Output }
+    let base = std.path.parent(output) ?? "."
+    let parent = std.sys.Fs.resolve(if base.is_empty() { "." } else { base })?
+    let temp = std.r#test.TempDir.new_in(parent,"bosmo")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let file = temp.join(if mode is .Still { "frame.png" } else { "render.mp4" })?
+    let result = if mode is .Export {
+        let video = temp.join("picture.mp4")?
+        let audio = temp.join("audio.m4a")?
+        let worker:Option<std.sys.IoChild> = if project.edit.audio && clip.video.audio {
+            let cmd = media_tool("ffmpeg")
+            let rate = clip.video.rate
+            cmd.args=["-nostdin","-v","error","-n","-ss",seconds(rate,start)?,"-t",seconds(rate,count)?,
+                "-i",project.source.clone(),"-map","0:a:0","-c:a","aac","-b:a","256k",
+                "-movie_timescale","48000",audio.clone()]
+            .Some(audio_worker(move cmd)?)
+        } else { .None }
+        defer stop_mix(move worker)
+        let summary = movie_render(project,clip,start,count,video)?
+        join_movie(video,audio,worker.take(),file)?
+        summary
+    } else { encode_pipe(project,clip,start,count,mode,file)? }
+    std.sys.Fs.link_os(std.path.OsPath.from_str(file),std.path.OsPath.from_str(output))?
+    result
+}
+
+priv fn read_cube_file(path:str,limit:u64) -> str needs { std.sys.Fs } fails { Issue, std.sys.IoError } {
+    let fd=std.sys.Fs.open(path,.Read)?
+    defer { std.sys.Fs.close(move fd) ?? () }
+    let n=std.sys.Fs.size(fd)?
+    if n>=limit { fail .Project }
+    let bytes=std.bytes.Bytes.with_capacity(n)
+    read_at(fd,0,n,mut bytes)?
+    std.bytes.to_str(bytes.view_of()) catch { _ => fail .Project }
+}
+
+pub fn read_table(edit: Edit) -> Cube needs { std.sys.Fs } fails { Issue, std.sys.IoError } {
+    if edit.lut.is_empty() { Cube {} } else { parse_cube(read_cube_file(edit.lut,83886081)?)? }
+}
+
+priv fn encode_pipe(project: Project, clip: Clip, start: u64, count: u64, mode: Mode, output: str)
+    -> Report needs { std.sys.Process, std.sys.Fs, Metal, Av } fails { Issue, std.sys.IoError } {
+    let writer = encoder(project, clip, start, count, output, mode is .Still)?
+    let report = process(project, clip, start, count, mode) { bytes => (try writer.write_all(bytes)).is_ok() } catch {
+        e => { std.sys.IoChild.abort(move writer); fail e }
+    }
+    if writer.close_exit()? != std.sys.Exit.Code(0) { fail .Output }
+    report
+}
+
+// Finder supplies a short PATH. Find Homebrew tools there and in the
+// standard installation prefixes, just as Rosmo does on macOS.
+priv fn media_tool(name: str) -> std.sys.Command needs { std.sys.Fs } {
+    if std.os.target() is .MacOs {
+        for base in ["/opt/homebrew/bin","/usr/local/bin"] {
+            let file="$base/$name"
+            if std.sys.Fs.exists(file) ?? false { return std.sys.command(file) }
+        }
+    }
+    std.sys.command(name)
+}

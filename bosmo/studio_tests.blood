@@ -1,0 +1,99 @@
+namespace bosmo
+
+priv fn demo_studio() -> Studio fails { Issue } {
+    let t=Timeline { clips:[demo_shot()] }
+    t.split(0,130)?
+    t.clips[0].join=Join { kind:"dissolve",frames:8 }
+    let spans=t.plan()?
+    Studio { name:"Board",timeline:t,spans,pins:[],frame:115 }
+}
+
+test "edit gestures select the incoming shot during a transition and update one existing key" {
+    {
+        let s=demo_studio()?
+        assert cursor(s)==(1u64,133u64)
+        let op=operation(s,.Key)?
+        let first=std.json.Cursor.new(op)
+        assert first.field("index")?.as_u64()?==1
+        change(mut s.timeline.clips[1].project,first.field("changes")?.decode<Changes>()?)?
+        s.preview=.Some(Camera {yaw:14.0})
+        let change=operation(s,.Key)?
+        let update=std.json.Cursor.new(change)
+        let patch=update.field("changes")?.decode<Changes>()?
+        bosmo.change(mut s.timeline.clips[1].project,patch)?
+        assert s.timeline.clips[0].project.edit.keys.is_empty()
+        let keys=s.timeline.clips[1].project.edit.keys
+        assert keys.len()==1 && keys[0].frame==133 && keys[0].view.yaw==14.0
+    }
+}
+
+test "left toggles, right drag previews one key without pausing, wheel zoom and escape cancel" {
+    provide { ui.WindowHost } {
+        let s=demo_studio()?
+        let w=ui.Scene.open<Control>(512,1344.0,848.0)
+        w.prefer(.Instant)
+        let sh=ui.Window.headless(.Dark)
+        let text=ui.OutlineText {}
+        let _=w.step_with(s,mut sh,text,studio_draw)
+        w.input_with(mut s,.Down {x:300.0,y:265.0},studio_draw,studio_on)
+        w.input_with(mut s,.Up {x:300.0,y:265.0},studio_draw,studio_on)
+        assert s.playing
+        let time:u64=120000000
+        for k in [ui.engine.EV_DOWN,ui.engine.EV_MOVE,ui.engine.EV_UP] {
+            let ev=ui.engine.HostEvent { kind:k,mods:1u32<<ui.engine.BUTTON_SHIFT,
+                a:if k==ui.engine.EV_DOWN { 4800 } else { 6400 },b:4240,t_ns:time }
+            assert sh.route_event_with(ev,mut w,mut s,studio_draw,studio_on)
+            let _=w.step_with(s,mut sh,text,studio_draw)
+            if k==ui.engine.EV_MOVE {
+                assert s.preview.is_some() && s.pending.is_none()
+                assert current_view(s).yaw < -10.0
+            }
+            time+=50000000
+        }
+        assert s.playing && s.pending.take() is .Some(.Key)
+        reset_gesture(mut s)
+        w.input_with(mut s,.Wheel {x:300.0,y:265.0,dy:-50.0},studio_draw,studio_on)
+        assert current_view(s).fov < 170.0 && s.zoom_deadline!=0
+        w.input_with(mut s,.Key {key:.Escape,mods:ui.Mods {}},studio_draw,studio_on)
+        assert s.playing && s.preview.is_none() && s.zoom_deadline==0
+        w.input_with(mut s,.Down {x:850.0,y:787.0},studio_draw,studio_on)
+        w.input_with(mut s,.Up {x:850.0,y:787.0},studio_draw,studio_on)
+        assert s.frame>300 && s.playing
+    }
+}
+test "file labels and drag positions respect the incoming side of a dissolve" {
+    let (name,stamp)=clip_label("CAM_20250102030405_0014_D.OSV")
+    assert name=="0014_D.OSV" && stamp=="2025-01-02    03:04:05"
+    assert brief("Snow ❄️",3)=="Sno…"
+    let s=demo_studio()?
+    assert insertion(s.spans,0.0)==0
+    assert insertion(s.spans,0.2)==1
+    assert insertion(s.spans,1.0)==2
+}
+
+test "select from the recording grid and drag a second source onto a cut" {
+    provide { ui.WindowHost } {
+        let s=demo_studio()?
+        s.pane=1
+        s.folder.videos.push(Medium { name:"Board.OSV",path:"/movie/Board.OSV",osv:true,available:true,linked:false })
+        let w=ui.Scene.open<Control>(512,1344.0,848.0)
+        w.prefer(.Instant)
+        let sh=ui.Window.headless(.Dark)
+        let text=ui.OutlineText {}
+        let _=w.step_with(s,mut sh,text,studio_draw)
+        w.input_with(mut s,.Down {x:1130.0,y:208.0},studio_draw,studio_on)
+        w.input_with(mut s,.Move {x:312.0,y:781.0},studio_draw,studio_on)
+        assert s.drop_at==.Some(1u64)
+        w.input_with(mut s,.Up {x:312.0,y:781.0},studio_draw,studio_on)
+        assert s.pending.take() is .Some(.Insert {media:0,at:1})
+        assert s.drop_at.is_none()
+        refresh(mut s,Timeline {})?
+        w.invalidate()
+        let _=w.step_with(s,mut sh,text,studio_draw)
+        w.input_with(mut s,.Down {x:142.0,y:188.0},studio_draw,studio_on)
+        w.input_with(mut s,.Up {x:142.0,y:188.0},studio_draw,studio_on)
+        assert s.pending.take() is .Some(.Insert {media:0,at:0})
+        let add=operation(s,.Insert {media:0,at:0})?
+        assert std.json.Cursor.new(add).field("source")?.as_str()?=="/movie/Board.OSV"
+    }
+}

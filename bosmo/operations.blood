@@ -1,0 +1,302 @@
+namespace bosmo
+
+priv fn fields(value: std.json.Cursor, names: str) fails { std.json.Bad, Issue } {
+    let c = value
+    let allowed = names.split(" ")
+    while c.next_field()? is .Some(f) {
+        let name = f.key_str()?
+        if name != "op" && !allowed.contains(name) { fail .Project }
+    }
+}
+
+priv fn source_file(root: str, path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError,Issue } {
+    if path.is_empty() { fail .Project }
+    std.sys.Fs.resolve(if path.starts_with("/") { path } else { "$root/$path" })?
+}
+
+priv fn checked_shot(move p: Project) -> Shot needs { std.sys.Fs } fails { std.sys.IoError,Issue } {
+    let file = open_osv(p.source)?
+    validate(p,file.video.frames)?
+    Shot { rate:file.video.rate,has_audio:file.video.audio,project:move p }
+}
+
+priv fn new_shot(root: str, op: std.json.Cursor,trims:[LensTrim]) -> Shot
+    needs { std.sys.Fs } fails { std.sys.IoError,std.json.Bad,Issue } {
+    fields(op,"index source project start end")?
+    let shot = if op.opt_field("project")? is .Some(document) {
+        if op.opt_field("source")?.is_some() { fail .Project }
+        let path = document.as_str()?
+        let data = read_json(path)?
+        let p = if path.ends_with(".rosmo") { import_rosmo(data)? } else { std.json.decode<Project>(data)? }
+        p.source = std.sys.Fs.resolve(p.source)?
+        if !p.edit.lut.is_empty() { p.edit.lut = std.sys.Fs.resolve(p.edit.lut)? }
+        checked_shot(move p)?
+    } else {
+        let path = source_file(root,op.field("source")?.as_str()?)?
+        let source=open_osv(path)?
+        let v=source.video
+        let p = Project { source:path,frames:v.frames,edit:Edit { start:0,end:v.frames,flow:true } }
+        if !trims.is_empty() { import_trim(mut p.edit,trims,rig_id(source.metadata.view_of())?) }
+        Shot { project:p,rate:v.rate,has_audio:v.audio }
+    }
+    shot.project.edit.start = op.u64_or("start",shot.project.edit.start)?
+    shot.project.edit.end = op.u64_or("end",shot.project.edit.end)?
+    shot
+}
+
+priv fn knots(data: std.json.Cursor) -> Vec<Knot> fails { std.json.Bad,Issue } {
+    let cursor = data
+    let out = Vec.new<Knot>()
+    while cursor.next_elem()? is .Some(p) {
+        if out.len() >= 32 { fail .Timing }
+        let pair = p
+        let .Some(x) = pair.next_elem()? else { fail .Timing }
+        let .Some(y) = pair.next_elem()? else { fail .Timing }
+        if pair.next_elem()?.is_some() { fail .Timing }
+        out.push(Knot { frame:x.as_u64()?,speed:y.as_f64()? })
+    }
+    if out.len()<2 { fail .Timing }
+    out
+}
+
+priv fn output_settings(op: std.json.Cursor, old: Output) -> Output fails { std.json.Bad,Issue } {
+    fields(op,"format size audio quality hevc hardware")?
+    if !op.bool_or("hevc",true)? || !op.bool_or("hardware",true)? || op.u64_or("quality",1)? != 1 { fail .Unsupported }
+    Output { format:op.u64_or("format",old.format)?,size:op.u64_or("size",old.size)?,audio:op.bool_or("audio",old.audio)?,ducking:old.ducking }
+}
+
+priv fn music_data(root: str,op: std.json.Cursor) -> Song
+    needs { std.sys.Fs,std.sys.Process } fails { std.sys.IoError,std.json.Bad,Issue } {
+    fields(op,"path lane start offset duration volume fade_in fade_out muted role")?
+    let m = Song { path:source_file(root,op.field("path")?.as_str()?)? }
+    update_voice(mut m,op)?
+    m
+}
+
+priv fn apply_one(mut t: Timeline, root: str, op: std.json.Cursor)
+    needs { std.sys.Fs,std.sys.Process } fails { std.sys.IoError,std.json.Bad,Issue } {
+    let kind = op.field("op")?.as_str()?
+    if kind=="mark" {
+        fields(op,"index mark")?
+        let change=op.field("mark")?.decode<Mark>()?
+        if op.opt_field("index")? is .Some(which) {
+            let i=which.as_u64()?
+            if i>=t.clips.len() { fail .Frame }
+            let a=t.clips[i].project.edit.start
+            let b=t.clips[i].project.edit.end
+            if change.frame<a || change.frame>=b { fail .Frame }
+            place_mark(mut t.clips[i].project.edit.marks,change,a,b)?
+        } else {
+            let n=total(t.plan()?)
+            place_mark(mut t.marks,change,0,n)?
+        }
+        return
+    }
+    if kind=="caption" || kind.ends_with("_caption") || kind.starts_with("caption_") || kind=="import_srt" {
+        caption_op(mut t,kind,root,op)?
+        return
+    }
+    if kind == "add" {
+        let i = op.u64_or("index",t.clips.len())?
+        let shot=new_shot(root,op,t.lens_trims)?
+        t.add(i,move shot)?
+        return
+    }
+    if kind=="clear_lens_trims" {
+        fields(op,"")?
+        t.lens_trims=[]
+        return
+    }
+    if kind == "output" { t.output = output_settings(op,t.output)?; return }
+    if kind=="ducking" {
+        fields(op,"settings")?
+        t.output.ducking=.Some(duck_edit(t.output.ducking ?? Ducking {},op.field("settings")?)?)
+        return
+    }
+    if kind == "music" || kind == "add_audio" {
+        let index = op.u64_or("lane",if kind == "music" { 0 } else { t.music.len() })?
+        if index > t.music.len() || (kind=="add_audio" && index!=t.music.len()) { fail .Frame }
+        let song = music_data(root,op)?
+        if index == t.music.len() { t.music.push(song) } else { t.music[index] = song }
+        return
+    }
+    if kind=="audio" {
+        fields(op,"lane settings")?
+        let lane = op.field("lane")?.as_u64()?
+        if lane>=t.music.len() { fail .Frame }
+        let options = op.field("settings")?
+        fields(options,"start offset duration volume fade_in fade_out muted role")?
+        update_voice(mut t.music[lane],options)?
+        return
+    }
+    if kind=="split_audio" {
+        fields(op,"lane frame")?
+        split_voice(mut t,op.field("lane")?.as_u64()?,op.field("frame")?.as_u64()?)?
+        return
+    }
+    if kind == "clear_music" || kind == "remove_audio" {
+        fields(op,"lane")?
+        let _ = t.music.remove(op.u64_or("lane",0)?) catch { _ => fail .Frame }
+        return
+    }
+    let i = op.field("index")?.as_u64()?
+    if i >= t.clips.len() { fail .Frame }
+    match kind {
+        "relink" => {
+            fields(op,"index source")?
+            let path=source_file(root,op.field("source")?.as_str()?)?
+            let video=open_osv(path)?.video
+            let old=t.clips[i].rate
+            if video.frames!=t.clips[i].project.frames || video.rate.num!=old.num || video.rate.den!=old.den { fail .Timing }
+            t.clips[i].project.source=path
+            t.clips[i].has_audio=video.audio
+        }
+        "highlights" => {
+            fields(op,"index before after color")?
+            highlights(mut t,i,op.field("before")?.as_u64()?,op.field("after")?.as_u64()?,op.opt_str("color")?)?
+        }
+        "split" => {
+            fields(op,"index frame")?
+            t.split(i,op.field("frame")?.as_u64()?)?
+        }
+        "move" => {
+            fields(op,"index to")?
+            t.reorder(i,op.field("to")?.as_u64()?)?
+        }
+        "duplicate" => {
+            fields(op,"index")?
+            let copy = t.clips[i].clone()
+            t.clips[i].join = Join {}
+            t.add(i+1,copy)?
+        }
+        "remove" => {
+            fields(op,"index")?
+            let _ = t.clips.remove(i) catch { _ => fail .Frame }
+            let n = t.clips.len()
+            if n>0 { t.clips[n-1].join = Join {} }
+        }
+        "trim" => {
+            fields(op,"index start end")?
+            t.clips[i].project.edit.start = op.u64_or("start",t.clips[i].project.edit.start)?
+            t.clips[i].project.edit.end = op.u64_or("end",t.clips[i].project.edit.end)?
+        }
+        "transition" => {
+            fields(op,"index kind frames")?
+            t.clips[i].join = Join { kind:op.field("kind")?.as_str()?,frames:op.field("frames")?.as_u64()? }
+        }
+        "speed" => {
+            fields(op,"index speed")?
+            t.clips[i].speed = op.field("speed")?.as_f64()?
+            t.clips[i].curve = []
+        }
+        "speed_ramp" => {
+            fields(op,"index points preset")?
+            let e = t.clips[i].project.edit
+            let points = if op.opt_field("points")? is .Some(p) {
+                if op.opt_field("preset")?.is_some() { fail .Timing }
+                knots(p)?
+            } else { ramp(op.field("preset")?.as_str()?,e.start,e.end)? }
+            t.clips[i].curve = points
+            t.clips[i].speed = 1.0
+        }
+        "volume" => {
+            fields(op,"index volume")?
+            t.clips[i].volume = op.field("volume")?.as_f64()?
+        }
+        "stabilize" => {
+            fields(op,"index level flow")?
+            let level=op.u64_or("level",t.clips[i].project.edit.level)?
+            shot_level(mut t.clips[i].project,level)?
+            t.clips[i].project.edit.flow = op.bool_or("flow",t.clips[i].project.edit.flow)?
+        }
+        "bank" => {
+            fields(op,"index strength")?
+            t.clips[i].project.edit.bank = op.field("strength")?.as_f64()?.to_f32()
+        }
+        "motion" => {
+            fields(op,"index easing blur")?
+            t.clips[i].project.edit.blur = op.u64_or("blur",t.clips[i].project.edit.blur)?
+            if op.opt_field("easing")? is .Some(v) {
+                let mode = v.as_u64()?
+                if mode>7 { fail .Project }
+                for j in 0..t.clips[i].project.edit.keys.len() {
+                    t.clips[i].project.edit.keys[j].easing = mode
+                    t.clips[i].project.edit.keys[j].handles = .None
+                }
+            }
+        }
+        "remember_seam" => {
+            fields(op,"index")?
+            remember_trim(mut t,i)?
+        }
+        "alignment" => {
+            fields(op,"index path")?
+            let path=source_file(root,op.field("path")?.as_str()?)?
+            let profile=std.json.decode<Alignment>(read_json(path)?)?
+            let file=open_osv(t.clips[i].project.source)?
+            let patch=with_alignment(t.clips[i].project,profile,rig_id(file.metadata.view_of())?)?
+            change(mut t.clips[i].project,patch)?
+        }
+        "view" => {
+            fields(op,"index path mode")?
+            let mode=op.field("mode")?.as_str()?
+            if (mode!="angle" && mode!="path") || t.output.format==3 { fail .Project }
+            let path=source_file(root,op.field("path")?.as_str()?)?
+            let preset=std.json.decode<ViewPreset>(read_json(path)?)?
+            let patch=with_view(t.clips[i].project,preset,mode=="path")?
+            change(mut t.clips[i].project,patch)?
+        }
+        "look" => {
+            fields(op,"index path")?
+            let path=source_file(root,op.field("path")?.as_str()?)?
+            if !path.ends_with(".rosmolook") { fail .Project }
+            let look=load_portable_look(path,root)?
+            let patch=with_look(t.clips[i].project,look)?
+            change(mut t.clips[i].project,patch)?
+        }
+        "copy_color" => {
+            fields(op,"index from")?
+            let from = op.field("from")?.as_u64()?
+            if from>=t.clips.len() || from==i { fail .Frame }
+            let look = capture_look(t.clips[from].project.edit)
+            let patch = with_look(t.clips[i].project,look)?
+            change(mut t.clips[i].project,patch)?
+        }
+        "shot" => {
+            fields(op,"index changes")?
+            let patch=op.field("changes")?.decode<Changes>()?
+            if patch.level is .Some(level) {
+                if patch.subjects.is_none() && patch.edit.is_none() { shot_level(mut t.clips[i].project,level)? }
+            }
+            change(mut t.clips[i].project,patch)?
+        }
+        _ => fail .Unsupported
+    }
+}
+
+priv fn shot_level(mut p: Project,level: u64) needs { std.sys.Fs } fails { std.sys.IoError,Issue } {
+    if p.edit.level==level { return }
+    if p.edit.subjects.is_empty() { p.edit.level=level
+        return }
+    let c=load(p.source)?
+    rebase_subjects(mut p.edit,c,level)?
+}
+
+/// Validate against the current snapshot after every operation. On failure
+/// the caller discards the entire candidate without touching the saved file.
+priv fn apply_batch(mut t: Timeline, root: str, data: str)
+    needs { std.sys.Fs,std.sys.Process } fails { std.sys.IoError,std.json.Bad,Issue } {
+    let batch = std.json.Cursor.new(data)
+    fields(batch,"revision ops")?
+    if batch.field("revision")?.as_u64()? != t.revision || t.revision == std.u64.MAX { fail .Revision }
+    let ops = batch.field("ops")?
+    let count: u64 = 0
+    while ops.next_elem()? is .Some(op) {
+        if count>=1024 { fail .Project }
+        apply_one(mut t,root,op)?
+        let _ = t.plan()?
+        count += 1
+    }
+    if count==0 { fail .Project }
+    t.revision += 1
+}

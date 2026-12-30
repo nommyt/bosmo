@@ -1,0 +1,176 @@
+namespace bosmo
+
+priv fn show_frame(mut a: Option<Stream>,mut b: Option<Stream>,t: Timeline,spans: [Span],
+    i: u64,f: u64,end: u64,canvas: Canvas,planes: [Handle],mut pixels: [u8])
+    needs { Av,Metal,std.sys.Fs } fails { Issue,std.sys.IoError } {
+    if i%2==0 {
+        composite(mut a,mut b,t,spans,i,f,end,canvas,planes,mut pixels)?
+    } else {
+        composite(mut b,mut a,t,spans,i,f,end,canvas,planes,mut pixels)?
+    }
+}
+
+priv fn encode_tick(mut a: Option<Stream>,mut b: Option<Stream>,t: Timeline,spans: [Span],
+    i: u64,f: u64,start: u64,end: u64,canvas: Canvas,sink: MovieSink,cache: Handle)
+    needs { Av,Writer,Metal,std.sys.Fs } fails { Issue,std.sys.IoError } {
+    let pixel=output_pixel(sink.adapter,canvas.w,canvas.h)?
+    defer Av.release(pixel)
+    let y = plane(cache,pixel,canvas.w,canvas.h,0)?
+    defer Av.release(y)
+    let uv = plane(cache,pixel,canvas.w,canvas.h,1)?
+    defer Av.release(uv)
+    let bytes: Vec<u8> = []
+    show_frame(mut a,mut b,t,spans,i,f,end,canvas,[y,uv],mut bytes.view_of_mut())?
+    if !Writer.send(sink.adapter,pixel,stamp(f-start,t.rate)) { fail .Output }
+}
+
+priv fn write_png(path: str,w: u64,h: u64,rgba: [u8])
+    needs { std.sys.Process,std.sys.Fs } fails { std.sys.IoError,Issue } {
+    let cmd = media_tool("ffmpeg")
+    cmd.args = ["-nostdin","-v","error","-n","-f","rawvideo","-pixel_format","rgba",
+        "-video_size","${w}x$h","-i","pipe:0","-frames:v","1","-update","1","-f","image2","-c:v","png",path.clone()]
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stdout = .Null
+    opts.stderr = .Inherit
+    let pipe = std.sys.spawn_io(cmd,opts)?
+    pipe.write_all(rgba) catch { e => { std.sys.IoChild.abort(move pipe);fail e } }
+    if pipe.close_exit()? != std.sys.Exit.Code(0) { fail .Output }
+}
+
+priv fn sequence_picture(t: Timeline,spans: [Span],first: u64,count: u64,mode: Mode,file: str)
+    -> Report needs { std.tasks.Tasks, std.sys.Env, Av,Writer,Metal,objc.BlockRuntime,std.sys.Fs,std.sys.Process } fails { Issue,std.sys.IoError } {
+    let channel:Option<std.os.Fd> = .None
+    defer close_log(move channel)
+    render_sequence(t,spans,first,count,mode,file,channel,"")?
+}
+
+priv fn render_sequence(t: Timeline,spans: [Span],first: u64,count: u64,mode: Mode,file: str,channel:Option<std.os.Fd>,stop:str)
+    -> Report needs { std.tasks.Tasks, std.sys.Env, Av,Writer,Metal,objc.BlockRuntime,std.sys.Fs,std.sys.Process } fails { Issue,std.sys.IoError } {
+    let requests=std.sync.Channel.new<DecoderWork>(2)
+    defer drain_work(move requests)
+    let responses=std.sync.Channel.new<Option<Prepared>>(1)
+    defer end_preroll(move responses)
+    if count<2 || spans.len()<2 || (std.sys.Env.var("BOSMO_PREROLL") ?? "")=="0" {
+        requests.close()
+        return render_ordered(t,spans,first,count,mode,file,channel,stop,requests,responses)?
+    }
+    scope {
+        let task=fork {read_ahead(requests,responses)}
+        defer { requests.close();task.join_ok() }
+        render_ordered(t,spans,first,count,mode,file,channel,stop,requests,responses)?
+    }
+}
+
+priv fn render_ordered(t: Timeline,spans: [Span],first: u64,count: u64,mode: Mode,file: str,channel:Option<std.os.Fd>,stop:str,
+    requests:std.sync.Channel<DecoderWork>,responses:std.sync.Channel<Option<Prepared>>)
+    -> Report needs { Av,Writer,Metal,objc.BlockRuntime,std.sys.Fs,std.sys.Process } fails { Issue,std.sys.IoError } {
+    let begin = std.perf.now_ns()
+    let n = total(spans)
+    if first>=n || count==0 || count>n-first { fail .Frame }
+    let end = first+count
+    let preview = !(mode is .Export)
+    let e = Edit { start:0,end:n,format:t.output.format,size:t.output.size }
+    let (w,h) = e.dimensions(preview)
+    let pool = Metal.push()
+    defer Metal.pop(pool)
+    let .Some(device) = Metal.device() else { fail .Codec }
+    defer Metal.release(device)
+    let overlapping = for span in spans {
+        if span.overlap>0 && first<span.end && end>span.end-span.overlap { break true }
+    } else { false }
+    let .Some(layer) = Metal.buffer(device,if overlapping { w*h*8 } else { 16 },32) else { fail .Surface }
+    defer Metal.release(layer)
+    let canvas = Canvas { w,h,preview,layer }
+    defer release_title(canvas.title)
+    let raw: u64 = 0
+    if Av.cache(.None,.None,device,.None,mut raw)!=0 || raw==0 { fail .Surface }
+    let cache = Handle { raw }
+    defer Av.release(cache)
+    let writer: Option<MovieSink> = if preview { .None } else { .Some(start_writer(file,w,h,t.rate)?) }
+    errdefer { if writer is .Some(sink) { abort_writer(sink) } }
+    let pixels = Vec.filled<u8>(if preview {w*h*4} else {0},0)
+    let a: Option<Stream> = .None
+    defer retire(move a)
+    let b: Option<Stream> = .None
+    defer retire(move b)
+    let times = Vec.with_capacity<u64>(std.num.min(count,100000))
+    let latency: u64 = 0
+    let last = begin
+    let checked=begin
+    let sent:u64=0
+    let ahead=Ahead {}
+    let i: u64 = 0
+    while spans[i].end<=first { i+=1 }
+    for f in first..end {
+        if f==spans[i].end {
+            if i%2==0 { handoff(mut a,mut b,t,i,requests) } else { handoff(mut b,mut a,t,i,requests) }
+            i+=1
+        }
+        let local = Metal.push()
+        defer Metal.pop(local)
+        prepare_next(mut ahead,requests,responses,t,spans,i,f,end,canvas,"",true,mut a,mut b)
+        if !t.hide_captions && t.output.format!=3 && !t.captions.is_empty() {
+            update_title(mut canvas,t.captions,f,device)?
+        }
+        if writer is .Some(sink) {
+            capacity(sink,last)?
+            encode_tick(mut a,mut b,t,spans,i,f,first,end,canvas,sink,cache)?
+        } else {
+            show_frame(mut a,mut b,t,spans,i,f,end,canvas,[],mut pixels.view_of_mut())?
+        }
+        let now = std.perf.now_ns()
+        if !stop.is_empty() && (f+1==end || now-checked>=100000000) {
+            if canceled(stop) { fail .Canceled }
+            checked=now
+            let pct=(f+1-first)*99/count
+            if pct>sent {
+                if !progress_line(channel,t.revision,"rendering",pct) { fail .Output }
+                sent=pct
+            }
+        }
+        if f==first { latency = now-begin } else { times.push(now-last) }
+        last = now
+    }
+    if writer is .Some(sink) { finish_writer(sink,count,t.rate)? }
+    if mode is .Still { write_png(file,w,h,pixels)? }
+    sequence_report(true,count,w,h,begin,latency,last,move times,spans,t.rate,first,ahead)
+}
+
+priv fn sequence_output(t: Timeline,spans: [Span],frame: u64,mode: Mode,output: str,progress:str="")
+    -> Report needs { std.tasks.Tasks, std.sys.Env, Av,Writer,Metal,objc.BlockRuntime,std.sys.Fs,std.sys.Process } fails { Issue,std.sys.IoError } {
+    if !output.ends_with(if mode is .Still { ".png" } else { ".mp4" }) || std.sys.Fs.exists(output)? { fail .Output }
+    if !progress.is_empty() && !progress.ends_with(".jsonl") { fail .Output }
+    let channel:Option<std.os.Fd> = if progress.is_empty() { .None } else { .Some(std.sys.Fs.open(progress,.CreateNew)?) }
+    defer close_log(move channel)
+    let stop=if progress.is_empty() { "" } else { "$progress.cancel" }
+    if !progress_line(channel,t.revision,"starting",0) { fail .Output }
+    errdefer { let _=progress_line(channel,t.revision,if canceled(stop) { "canceled" } else { "failed" },0) }
+    if canceled(stop) { fail .Canceled }
+    let base = std.path.parent(output) ?? "."
+    let dir = std.sys.Fs.resolve(if base.is_empty() { "." } else { base })?
+    let temp = std.r#test.TempDir.new_in(dir,"bosmo-sequence")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let file = temp.join(if mode is .Still { "frame.png" } else { "render.mp4" })?
+    let stats = if mode is .Still { sequence_picture(t,spans,frame,1,mode,file)? }
+    else {
+        let movie = temp.join("video.mp4")?
+        let audio = temp.join("mix.m4a")?
+        let worker:Option<std.sys.IoChild> = if audible(t,total(spans)) {
+            // Variable speed audio requires WSOLA before the AAC encode.
+            // Keep that work off the picture thread as well.
+            let stretch=for s in t.clips { if !s.curve.is_empty() { break true } } else { false }
+            if stretch || duck_on(t) { .Some(start_job(t,audio)?) }
+            else { .Some(audio_worker(mix_command(plan_mix(t,spans,audio)?))?) }
+        } else { .None }
+        defer stop_mix(move worker)
+        let result = render_sequence(t,spans,0,total(spans),mode,movie,channel,stop)?
+        if canceled(stop) { fail .Canceled }
+        if !progress_line(channel,t.revision,"finalizing",99) { fail .Output }
+        join_movie(movie,audio,worker.take(),file)?
+        result
+    }
+    if canceled(stop) { fail .Canceled }
+    std.sys.Fs.link_os(std.path.OsPath.from_str(file),std.path.OsPath.from_str(output))?
+    let _=progress_line(channel,t.revision,"complete",100)
+    stats
+}

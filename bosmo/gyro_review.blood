@@ -1,0 +1,130 @@
+namespace bosmo
+
+// Detect one excursion per continuous interval beyond 55 degrees. The
+// higher entry threshold keeps small movements at the boundary out.
+priv fn tilted(z:f32) -> bool { std.f32.abs(z)>=0.819152 }
+priv fn steep_tilt(z:f32) -> bool { std.f32.abs(z)>0.906308 }
+
+@derive(std.Json,Copy)
+priv struct Dip {
+    start:u64
+    frame:u64
+    end:u64
+    pitch_deg:f32
+}
+
+@derive(std.Json,Copy)
+priv struct HeadingStats {
+    peak_step_deg:f64
+    peak_frame:u64
+    extent_deg:f64
+    jitter_deg:Option<f64>
+}
+
+@derive(std.Json)
+priv struct MotionReport {
+    start:u64
+    end:u64
+    radius_frames:u64
+    raw:HeadingStats
+    smooth:HeadingStats
+    ride:HeadingStats
+    dips:Vec<Dip>
+}
+
+// Bloodshot's centered-window RMS jitter, on continuous unwrapped
+// headings instead of screen-space positions. Exclude incomplete windows.
+priv fn heading_stats(y:[f32],start:u64,end:u64,r:u64) -> HeadingStats {
+    let low=y[start]
+    let high=low
+    let peak=0.0
+    let frame=start
+    let sum=0.0
+    let energy=0.0
+    let width=2*r+1
+    let count:u64=0
+    for i in start..end {
+        let x=y[i].to_f64()
+        low=std.num.min(low,y[i])
+        high=std.num.max(high,y[i])
+        if i>start {
+            let step=std.f64.abs(x-y[i-1].to_f64())
+            if step>peak { peak=step;frame=i }
+        }
+        sum+=x
+        if i-start>=width { sum-=y[i-width].to_f64() }
+        if i-start>=2*r {
+            let d=y[i-r].to_f64()-sum/width.to_f64()
+            energy+=d*d
+            count+=1
+        }
+    }
+    let unit=180.0/std.f64.PI
+    let jitter:Option<f64> = if count==0 { .None } else { .Some(std.f64.sqrt(energy/count.to_f64())*unit) }
+    HeadingStats {peak_step_deg:peak*unit,peak_frame:frame,extent_deg:(high-low).to_f64()*unit,jitter_deg:jitter}
+}
+
+priv fn dips(poses:[math.Quat],start:u64,end:u64) -> Vec<Dip> {
+    let out=Vec.new<Dip>()
+    let begin=start
+    let peak:f32=0.0
+    let frame=start
+    for i in start..(end+1) {
+        let z=if i==end {0.0} else {poses[i].mul_vec3(math.Vec3.Y).z}
+        if !tilted(z) {
+            if steep_tilt(peak) {
+                out.push(Dip {start:begin,frame,end:i,pitch_deg:std.f32.asin(std.num.clamp(peak,-1.0,1.0))/RAD})
+            }
+            begin=i+1
+            peak=0.0
+        } else if std.f32.abs(z)>std.f32.abs(peak) { peak=z;frame=i }
+    }
+    out
+}
+
+priv fn motion_report(e:Edit,c:Clip) -> MotionReport {
+    let r=std.num.max(1,std.f32.round(c.path.fps*0.2).to_u64())
+    MotionReport {start:e.start,end:e.end,radius_frames:r,
+        raw:heading_stats(c.path.raw,e.start,e.end,r),
+        smooth:heading_stats(c.path.smooth,e.start,e.end,r),
+        ride:heading_stats(c.path.ride,e.start,e.end,r),
+        dips:dips(c.cam.poses,e.start,e.end)}
+}
+
+priv fn motion_plan(t:Timeline,spans:[Span],i:u64,poses:[math.Quat]) -> str {
+    let shot=t.clips[i]
+    let e=shot.project.edit
+    let peaks=Vec.new<ReviewPeak>()
+    for d in dips(poses,e.start,e.end) {
+        // Speed changes can skip the peak. Mark the nearest shown sample
+        // only if it still belongs to the same steep interval.
+        let f=shot.sample(local_frame(shot,d.frame,t.rate),t.rate)
+        if f<d.start || f>=d.end { continue }
+        peaks.push(ReviewPeak {frame:f,score:std.f64.abs(d.pitch_deg.to_f64())})
+    }
+    review_plan(t,spans,i,move peaks,"Check steep tilt","violet")
+}
+
+priv fn motion_query(t:Timeline,spans:[Span],i:u64,plan:bool) -> str
+    needs {std.sys.Fs} fails {std.sys.IoError,Issue} {
+    if i>=t.clips.len() { fail .Frame }
+    let shot=t.clips[i]
+    let c=load_selected(shot.project.source,if plan { .Some(0) } else { .None })?
+    if shot.project.frames!=c.video.frames || shot.rate!=c.video.rate { fail .Timing }
+    if plan { motion_plan(t,spans,i,c.cam.poses) }
+    else { std.json.encode(motion_report(shot.project.edit,c)) }
+}
+
+priv fn mark_tilt(mut s:Studio)
+    needs { std.sys.Fs,std.sys.Stdio,std.sys.Process } fails { std.sys.IoError,Issue,std.json.Bad } {
+    let (i,_)=cursor(s)
+    let plan=motion_query(s.timeline,s.spans,i,true)?
+    if plan=="null" { s.notice="No new steep tilts in this shot";return }
+    let t=save_sequence(s.folder.root,"studio",plan)?
+    let before=s.pins.len()
+    s.pins=markers(t,s.spans)
+    let n=s.pins.len()-before
+    s.timeline=t
+    s.range_start=.None
+    s.notice=if n==1 { "Added one tilt marker" } else { "Added $n tilt markers" }
+}

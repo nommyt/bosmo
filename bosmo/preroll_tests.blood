@@ -1,0 +1,155 @@
+namespace bosmo
+
+test "timing charges the first blended frame and excludes startup and earlier cuts" {
+    let t=Timeline { clips:[demo_shot(),demo_shot(),demo_shot()] }
+    t.clips[0].join=Join { kind:"dissolve",frames:12 }
+    let spans=t.plan()?
+    let first=spans[1].start-1
+    let times:Vec<u64>=[33366666,33366667,7]
+    let a=sequence_timing(spans,t.rate,first,times)
+    assert a.worst_frame==first+2 && a.worst_ns==33366667
+    assert a.over_budget==1 && a.cuts.len()==1
+    assert a.cuts[0].shot==1 && a.cuts[0].frame==first+1 && a.cuts[0].overlap==12
+    assert a.cuts[0].ns==33366666
+    let b=sequence_timing(spans,t.rate,spans[1].start,times)
+    assert b.cuts.is_empty()
+    let c=sequence_timing(spans,t.rate,spans[2].start-2,times)
+    assert c.cuts.len()==1 && c.cuts[0].shot==2 && c.cuts[0].overlap==0 && c.cuts[0].ns==33366667
+}
+
+test "seeks and project edits cannot pick up another prepared shot" {
+    let t=Timeline { revision:5,clips:[demo_shot(),demo_shot()] }
+    let spans=t.plan()?
+    let f=spans[1].start
+    let ticket=Ticket {root:"/project",revision:5,index:1,start:f}
+    assert ready_for(ticket,t,spans,"/project",f-80)
+    assert ready_for(ticket,t,spans,"/project",f+1)
+    assert !ready_for(ticket,t,spans,"/project",f-150)
+    assert !ready_for(ticket,t,spans,"/project",f+13)
+    assert !ready_for(ticket,t,spans,"/another",f)
+    t.revision+=1
+    assert !ready_for(ticket,t,spans,"/project",f)
+    t.revision=5
+    ticket.canceled=true
+    assert !ready_for(ticket,t,spans,"/project",f)
+    ticket.canceled=false
+    t.clips[0].project.edit.end-=1
+    assert !ready_for(ticket,t,t.plan()?,"/project",f)
+    assert !ready_for(ticket,t,[],"/project",f)
+}
+
+@tag("metal")
+test "a contiguous blade, paused monitor or range ending at the cut needs no new reader" {
+    provide {Av,Metal} {
+        let requests=std.sync.Channel.new<DecoderWork>(2)
+        defer drain_work(move requests)
+        let responses=std.sync.Channel.new<Option<Prepared>>(1)
+        defer end_preroll(move responses)
+        let a:Option<Stream> = .None
+        let b:Option<Stream> = .None
+        defer retire(move a)
+        defer retire(move b)
+        let t=Timeline {clips:[demo_shot()]}
+        t.split(0,257)?
+        let spans=t.plan()?
+        let cut=spans[1].start
+        let canvas=Canvas {w:32,h:32,preview:true,layer:Handle {raw:0}}
+        let state=Ahead {}
+        prepare_next(mut state,requests,responses,t,spans,0,cut-1,total(spans),canvas,"",true,mut a,mut b)
+        assert requests.len()==0
+        t.clips[1].project.source="other.osv"
+        t.revision+=1
+        prepare_next(mut state,requests,responses,t,spans,0,cut-1,total(spans),canvas,"",false,mut a,mut b)
+        prepare_next(mut state,requests,responses,t,spans,0,cut-1,cut,canvas,"",true,mut a,mut b)
+        prepare_next(mut state,requests,responses,t,spans,0,cut-81,total(spans),canvas,"",true,mut a,mut b)
+        assert requests.len()==0
+        prepare_next(mut state,requests,responses,t,spans,0,cut-80,total(spans),canvas,"",true,mut a,mut b)
+        prepare_next(mut state,requests,responses,t,spans,0,cut-60,total(spans),canvas,"",true,mut a,mut b)
+        assert state.submitted==1 && requests.len()==1
+        // A seek cancels the ticket before the worker can finish. Even
+        // a jump back onto the same cut cannot resurrect this result.
+        prepare_next(mut state,requests,responses,t,spans,0,0,total(spans),canvas,"",true,mut a,mut b)
+        match responses.try_send(.None) {
+            .Ok(_) => ()
+            .Err(.Closed {item}) => {release_prepared(move item);assert false}
+            .Err(.Full {item}) => {release_prepared(move item);assert false}
+        }
+        prepare_next(mut state,requests,responses,t,spans,1,cut,total(spans),canvas,"",true,mut a,mut b)
+        assert state.used==0 && state.discarded==1 && state.pending.is_none()
+    }
+}
+
+@tag("metal")
+test "a failed speculative reader can be retried without blocking shutdown" {
+    provide {std.sys.Host,std.tasks.PoolTasks,Av,Metal} {
+        let requests=std.sync.Channel.new<DecoderWork>(2)
+        defer drain_work(move requests)
+        let responses=std.sync.Channel.new<Option<Prepared>>(1)
+        defer end_preroll(move responses)
+        let tmp=std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        scope {
+            let task=fork { read_ahead(requests,responses) }
+            defer {requests.close();task.join_ok()}
+            for i in 0..2 {
+                let shot=demo_shot()
+                shot.project.source=tmp.join("missing.osv")?
+                let request=Request {shot,index:i,first:10,stop:20,preview:true,size:32}
+                assert enqueue(requests,.Open {request:move request})
+                let value=responses.recv() catch { std.sync.ChannelClosed {} => fail Issue.Reader }
+                assert value.is_none()
+                release_prepared(move value)
+            }
+        }
+    }
+}
+
+@target(os: "macos")
+@tag("metal")
+test "a warm seam agrees with a cold decoder through a dissolve and after skipping its first pair" {
+    assert reusable_pair(true,false,true,201,200)
+    assert !reusable_pair(true,false,true,201,202)
+    assert !reusable_pair(true,false,false,201,200)
+    assert !reusable_pair(false,false,true,201,200)
+    assert reusable_pair(false,true,true,201,200)
+    provide {std.sys.Host,std.tasks.PoolTasks,Metal,Av} {
+        if std.sys.Env.var("BOSMO_TEST_TIMELINE") is .Some(root) {
+            let sample=open_sequence("$root/.bosmo/timeline.json")?
+            let t=Timeline {rate:sample.rate,clips:[sample.clips[0].clone(),sample.clips[0].clone()]}
+            t.clips[0].join=Join {kind:"dissolve",frames:6}
+            t.clips[1].project.edit.flow=true
+            let spans=t.plan()?
+            let cut=spans[1].start
+            let n=total(spans)
+            for skip in [0u64,2u64] {
+                let requests=std.sync.Channel.new<DecoderWork>(2)
+                defer drain_work(move requests)
+                let responses=std.sync.Channel.new<Option<Prepared>>(1)
+                defer end_preroll(move responses)
+                let warm=monitor(t,true)?
+                defer close_monitor(move warm)
+                let cold=monitor(t,true)?
+                defer close_monitor(move cold)
+                let state=Ahead {}
+                scope {
+                    let task=fork {read_ahead(requests,responses)}
+                    defer {requests.close();task.join_ok()}
+                    for frame in (cut-1)..(cut+6) {
+                        if frame>=cut && frame<cut+skip {continue}
+                        let pool=Metal.push()
+                        defer Metal.pop(pool)
+                        prepare_next(mut state,requests,responses,t,spans,0,frame,n,warm.canvas,root,true,mut warm.left,mut warm.right)
+                        if frame==cut+skip {
+                            let .Some(incoming)=warm.right else {fail Issue.Sample}
+                            assert incoming.primed && !incoming.gpu.history
+                        }
+                        show_frame(mut warm.left,mut warm.right,t,spans,0,frame,n,warm.canvas,[],mut warm.pixels.view_of_mut())?
+                        show_frame(mut cold.left,mut cold.right,t,spans,0,frame,n,cold.canvas,[],mut cold.pixels.view_of_mut())?
+                        assert std.hash.blake3(warm.pixels.view_of())==std.hash.blake3(cold.pixels.view_of())
+                    }
+                    assert state.used==1 && state.discarded==0
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,187 @@
+namespace bosmo
+
+// Store the part between an unchanged prefix and suffix. As in Bloodshot's
+// edit/inverse, undoing a blade recovers the single original clip. Spans
+// and mixed-rate positions are always derived again from the restored cuts.
+@derive(std.Json,Copy)
+@std.Json(deny_unknown_fields)
+priv struct Region { first: u64, remove: u64 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Restore {
+    clips: Region
+    shots: Vec<Shot>
+    lanes: Region
+    songs: Vec<Song>
+    cues: Region
+    titles: Vec<Caption>
+    hide_captions: bool
+    pins: Region
+    marks: Vec<Marker>
+    output: Output
+    rate: Rate
+    @std.Json(omit_empty: true)
+    lens_trims:Vec<LensTrim> = []
+}
+
+priv fn changed_region<T: std.Json>(old: Vec<T>, current: Vec<T>) -> (Region,u64) {
+    let n = std.num.min(old.len(),current.len())
+    let first: u64 = 0
+    while first<n && std.json.encode(old[first])==std.json.encode(current[first]) { first+=1 }
+    let end = old.len()
+    let stop = current.len()
+    while end>first && stop>first && std.json.encode(old[end-1])==std.json.encode(current[stop-1]) {
+        end-=1
+        stop-=1
+    }
+    (Region { first,remove:stop-first },end)
+}
+
+priv fn inverse(old: Timeline,current: Timeline) -> Restore {
+    let (clips,end) = changed_region(old.clips,current.clips)
+    let (lanes,last) = changed_region(old.music,current.music)
+    let (cues,stop) = changed_region(old.captions,current.captions)
+    let (pins,at) = changed_region(old.marks,current.marks)
+    Restore { clips,shots:old.clips.slice(clips.first,end),lanes,songs:old.music.slice(lanes.first,last),
+        cues,titles:old.captions.slice(cues.first,stop),hide_captions:old.hide_captions
+        pins,marks:old.marks.slice(pins.first,at)
+        output:old.output.clone(),rate:old.rate,lens_trims:old.lens_trims.clone() }
+}
+
+priv fn splice<T: std.Clone>(mut items: Vec<T>,r: Region,values: Vec<T>) fails { Issue } {
+    if r.first>items.len() || r.remove>items.len()-r.first { fail .Project }
+    if r.remove==0 && values.is_empty() { return }
+    let result = Vec.with_capacity<T>(items.len()-r.remove+values.len())
+    for i in 0..r.first { result.push(items[i].clone()) }
+    for value in values { result.push(value.clone()) }
+    for i in r.first+r.remove..items.len() { result.push(items[i].clone()) }
+    items = result
+}
+
+priv fn restore(mut current: Timeline,d: Restore) fails { Issue } {
+    if current.revision==std.u64.MAX { fail .Revision }
+    if d.shots.len()>512 || d.songs.len()>32 { fail .Project }
+    splice(mut current.clips,d.clips,d.shots)?
+    splice(mut current.music,d.lanes,d.songs)?
+    splice(mut current.captions,d.cues,d.titles)?
+    splice(mut current.marks,d.pins,d.marks)?
+    current.hide_captions=d.hide_captions
+    current.rate=d.rate
+    current.output=d.output.clone()
+    current.lens_trims=d.lens_trims.clone()
+    current.revision+=1
+    let _ = current.plan()?
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct UndoStep {
+    revision: u64
+    action: str
+    bytes: u64
+    digest: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Journal {
+    revision: u64
+    head: str
+    undo: Vec<UndoStep> = []
+    redo: Vec<UndoStep> = []
+}
+
+priv fn digest(data: str) -> str { std.enc.hex_32(std.hash.blake3(data)) }
+
+priv fn journal(dir: str,t: Timeline) -> Journal needs { std.sys.Fs }
+    fails { std.sys.IoError,Issue,std.json.Bad } {
+    let path = "$dir/index-${t.revision}.json"
+    let head = digest(std.json.encode(t))
+    if std.sys.Fs.exists(path)? {
+        let log = std.json.decode<Journal>(read_json(path)?)?
+        if log.revision!=t.revision || log.undo.len()+log.redo.len()>50 { fail .Project }
+        for stack in [log.undo.clone(),log.redo.clone()] {
+            for entry in stack {
+                if entry.revision>=t.revision || entry.bytes>16000000 { fail .Project }
+            }
+        }
+        if head==log.head { return log }
+    }
+    // Copies and external replacements do not inherit another edit's undo.
+    Journal { revision:t.revision,head }
+}
+
+priv fn pop_step(mut j: Journal,redo: bool) -> UndoStep fails { Issue } {
+    if redo { j.redo.pop() catch { _ => fail .Revision } }
+    else { j.undo.pop() catch { _ => fail .Revision } }
+}
+
+priv fn load_step(dir: str,s: UndoStep) -> Restore needs { std.sys.Fs }
+    fails { std.sys.IoError,Issue,std.json.Bad } {
+    let raw = read_json("$dir/change-${s.revision}.json")?
+    if raw.len()!=s.bytes || digest(raw)!=s.digest { fail .Project }
+    std.json.decode<Restore>(raw)?
+}
+
+priv fn trim_journal(mut j: Journal,mut expired: Vec<u64>) {
+    let size: u64 = 0
+    for v in j.undo { size+=v.bytes }
+    for v in j.redo { size+=v.bytes }
+    let left: u64 = 0
+    let right: u64 = 0
+    while j.undo.len()-left+j.redo.len()-right>50 || size>256*1024*1024 {
+        let entry = if j.undo.len()-left>=j.redo.len()-right {
+            left+=1
+            j.undo[left-1]
+        } else { right+=1; j.redo[right-1] }
+        expired.push(entry.revision)
+        size-=entry.bytes
+    }
+    if left!=0 { j.undo=j.undo.slice(left,j.undo.len()) }
+    if right!=0 { j.redo=j.redo.slice(right,j.redo.len()) }
+}
+
+priv fn forget(path: str) needs { std.sys.Fs,std.sys.Stdio } {
+    std.sys.Fs.remove(path) catch { _ => std.sys.Stdio.eprintln("Could not prune $path") }
+}
+
+// All callers hold the same timeline lock. Write the inverse and the new
+// index first. Only the atomic rename of timeline.json publishes a revision.
+priv fn publish(dir: str,path: str,old: Timeline,t: Timeline,mut j: Journal,action: str,
+    undo: bool,mut expired: Vec<u64>) needs { std.sys.Fs,std.sys.Stdio } fails { std.sys.IoError,Issue } {
+    let data = std.json.encode(t)
+    let change = std.json.encode(inverse(old,t))
+    if data.len()>16000000 || change.len()>16000000 { fail .Output }
+    let entry = UndoStep { revision:old.revision,action:action.clone(),bytes:change.len(),digest:digest(change) }
+    if undo { j.redo.push(entry) } else { j.undo.push(entry) }
+    trim_journal(mut j,mut expired)
+    j.head=digest(data)
+    j.revision=t.revision
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.write_atomic("$dir/change-${old.revision}.json",change)?
+    std.sys.Fs.write_atomic("$dir/index-${t.revision}.json",std.json.encode(j))?
+    std.sys.Fs.write_atomic(path,data)?
+    if !expired.is_empty() || j.redo.len()+j.undo.len()>1 { forget("$dir/index-${old.revision}.json") }
+    for rev in expired { forget("$dir/change-$rev.json") }
+}
+
+test "inverse trims just the changed middle and restores speed, join and music without a new seam" {
+    let a = Timeline { revision:7,clips:[demo_shot(),demo_shot(),demo_shot()] }
+    a.clips[1].curve=ramp("rush",10,550)?
+    a.clips[1].join=Join { kind:"planet",frames:8 }
+    let b = a.clone()
+    b.split(1,230)?
+    b.music.push(Song { path:"live.wav",duration:3.0 })
+    b.revision+=1
+    let delta = inverse(a,b)
+    assert delta.clips.first==1 && delta.clips.remove==2 && delta.shots.len()==1
+    let saved = b.clone()
+    restore(mut b,delta)?
+    a.revision=9
+    assert std.json.encode(a)==std.json.encode(b)
+    let redo = inverse(saved,b)
+    restore(mut b,redo)?
+    saved.revision=10
+    assert std.json.encode(b)==std.json.encode(saved)
+}

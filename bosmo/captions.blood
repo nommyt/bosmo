@@ -1,0 +1,205 @@
+namespace bosmo
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct CaptionStyle {
+    pub look: str = "box"
+    pub size: u64 = 5
+    pub y: u64 = 80
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Caption {
+    pub start: u64
+    pub end: u64
+    pub text: str
+    pub style: CaptionStyle = CaptionStyle {}
+}
+
+priv fn check_style(s: CaptionStyle) fails { Issue } {
+    let allowed: Vec<str> = ["box","outline","yellow","title","mono"]
+    if !allowed.contains(s.look) ||
+       s.size<3 || s.size>12 || s.y<5 || s.y>95 { fail .Project }
+}
+
+priv fn validate_captions(rows: [Caption]) fails { Issue } {
+    if rows.len()>10000 { fail .Project }
+    let end: u64 = 0
+    for c in rows {
+        if c.start<end || c.end<=c.start || c.end>1000000000000 { fail .Timing }
+        if c.text.is_empty() || c.text.len()>1600 || c.text.ends_with("\n") { fail .Project }
+        check_style(c.style)?
+        let count: u64 = 0
+        for ch: u32 in c.text.chars() {
+            if (ch<32 && ch!=10) || (ch>=127 && ch<160) { fail .Project }
+            count+=1
+        }
+        let lines=c.text.lines()
+        if count>400 || lines.len()>6 { fail .Project }
+        for line in lines { if line.trim().is_empty() { fail .Project } }
+        end=c.end
+    }
+}
+
+// Lower bound on exclusive cue ends. Works on random seeks and in gaps.
+priv fn cue_at(rows: [Caption],f: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi=rows.len()
+    while lo<hi {
+        let mid=(lo+hi)/2
+        if rows[mid].end<=f { lo=mid+1 } else { hi=mid }
+    }
+    if lo<rows.len() && rows[lo].start<=f { .Some(lo) } else { .None }
+}
+
+priv fn cue_index(rows: [Caption],start: u64) -> u64 fails { Issue } {
+    let .Some(i)=cue_at(rows,start) else { fail .Frame }
+    if rows[i].start!=start { fail .Frame }
+    i
+}
+
+priv fn sort_cues(mut rows: Vec<Caption>) {
+    rows.sort_by { a,b => if a.start<b.start { .Less } else if a.start==b.start { .Equal } else { .Greater } }
+}
+
+priv fn caption_op(mut t: Timeline,kind: str,root: str,c: std.json.Cursor)
+    needs { std.sys.Fs } fails { Issue,std.json.Bad,std.sys.IoError } {
+    let n = total(t.plan()?)
+    match kind {
+        "caption" => {
+            fields(c,"from cue")?
+            let cue = c.field("cue")?.decode<Caption>()?
+            if cue.end>n { fail .Frame }
+            if c.opt_field("from")? is .Some(f) {
+                let i=cue_index(t.captions,f.as_u64()?)?
+                let _=t.captions.remove(i) catch { _ => fail .Frame }
+            }
+            t.captions.push(cue)
+            sort_cues(mut t.captions)
+        }
+        "split_caption" => {
+            fields(c,"start frame")?
+            let start=c.field("start")?.as_u64()?
+            let frame=c.field("frame")?.as_u64()?
+            let i=cue_index(t.captions,start)?
+            if frame<=start || frame>=t.captions[i].end || frame>=n { fail .Frame }
+            let right=t.captions[i].clone()
+            right.start=frame
+            t.captions[i].end=frame
+            t.captions.insert(i+1,right) catch { _ => fail .Frame }
+        }
+        "remove_caption" => {
+            fields(c,"start")?
+            let i=cue_index(t.captions,c.field("start")?.as_u64()?)?
+            let _=t.captions.remove(i) catch { _ => fail .Frame }
+        }
+        "caption_style" => {
+            fields(c,"style")?
+            let style=c.field("style")?.decode<CaptionStyle>()?
+            check_style(style)?
+            for i in 0..t.captions.len() { t.captions[i].style=style.clone() }
+        }
+        "caption_visibility" => {
+            fields(c,"visible")?
+            t.hide_captions = !c.field("visible")?.as_bool()?
+        }
+        "import_srt" => {
+            fields(c,"path replace style")?
+            let file=source_file(root,c.field("path")?.as_str()?)?
+            let style=if c.opt_field("style")? is .Some(s) { s.decode<CaptionStyle>()? } else { CaptionStyle {} }
+            let list=parse_srt(read_json(file)?,t.rate,style)?
+            if c.bool_or("replace",false)? { t.captions.clear() }
+            for cue in list { t.captions.push(cue.clone()) }
+            sort_cues(mut t.captions)
+        }
+        _ => fail .Unsupported
+    }
+}
+
+priv fn time_field(s: str,min: u64,max: u64) -> u64 fails { Issue } {
+    if s.len()<min || s.len()>max { fail .Timing }
+    for i in 0..s.len() { if s.byte(i)<'0' || s.byte(i)>'9' { fail .Timing } }
+    std.num.parse_u64(s) catch { _ => fail .Timing }
+}
+
+priv fn srt_frame(text: str,rate: Rate) -> u64 fails { Issue } {
+    let fields=text.trim().replace(".",",").split(",")
+    if fields.len()!=2 { fail .Timing }
+    let clock=fields[0].split(":")
+    if clock.len()!=3 { fail .Timing }
+    let h=time_field(clock[0],1,9)?
+    let m=time_field(clock[1],2,2)?
+    let s=time_field(clock[2],2,2)?
+    let ms=time_field(fields[1],3,3)?
+    if m>=60 || s>=60 { fail .Timing }
+    let millis=((h*60+m)*60+s)*1000+ms
+    std.f64.round(millis.to_f64()*rate.value()/1000.0).to_u64()
+}
+
+priv fn parse_srt(text: str,rate: Rate,style: CaptionStyle) -> Vec<Caption> fails { Issue } {
+    let clean=text.strip_prefix("﻿") ?? text
+    let lines=clean.replace("\r\n","\n").replace("\r","\n").lines()
+    let rows=Vec.new<Caption>()
+    let i: u64 = 0
+    while i<lines.len() {
+        if lines[i].trim().is_empty() { i+=1; continue }
+        if (try time_field(lines[i].trim(),1,12)).is_ok() { i+=1 }
+        if i>=lines.len() || rows.len()>=10000 { fail .Project }
+        let times=lines[i].split("-->")
+        if times.len()!=2 { fail .Timing }
+        let start=srt_frame(times[0],rate)?
+        let end=srt_frame(times[1],rate)?
+        i+=1
+        let content=""
+        while i<lines.len() && !lines[i].trim().is_empty() {
+            if !content.is_empty() { content.push("\n") }
+            content.push(lines[i].trim())
+            if content.len()>1600 { fail .Project }
+            i+=1
+        }
+        rows.push(Caption { start,end,text:content,style:style.clone() })
+    }
+    if rows.is_empty() { fail .Project }
+    sort_cues(mut rows)
+    validate_captions(rows)?
+    rows
+}
+
+priv fn pad(n: u64,width: u64) -> str {
+    let s="$n"
+    let zeros=""
+    while zeros.len()+s.len()<width { zeros.push("0") }
+    zeros.push(s)
+    zeros
+}
+
+priv fn srt_stamp(f: u64,r: Rate) -> str {
+    let t=std.f64.round(1000.0*f.to_f64()/r.value()).to_u64()
+    "${pad(t/3600000,2)}:${pad(t/60000%60,2)}:${pad(t/1000%60,2)},${pad(t%1000,3)}"
+}
+
+priv fn subtitles(t: Timeline,n: u64) -> (str,u64) fails { Issue } {
+    let text=""
+    let count: u64 = 0
+    for c in t.captions {
+        if c.start>=n { break }
+        count+=1
+        let a=srt_stamp(c.start,t.rate)
+        let b=srt_stamp(std.num.min(c.end,n),t.rate)
+        text.push("$count\n$a --> $b\n${c.text}\n\n")
+    }
+    if count==0 { fail .Frame }
+    (text,count)
+}
+
+test "SRT round trips fractional clocks, multibyte cues, blank lines and missing numbers" {
+    let r=Rate {num:30000,den:1001}
+    for f in [0u64,1,29,30,7912,8545,12345678] { assert srt_frame(srt_stamp(f,r),r)?==f }
+    let text="1\r\n00:00:00,000 --> 00:00:01,001\r\nNeige 雪\r\n\r\n00:00:01.001 --> 00:00:02.002\nRun 2"
+    let rows=parse_srt(text,r,CaptionStyle {})?
+    assert rows.len()==2 && rows[0].end==30 && rows[0].text=="Neige 雪"
+    assert cue_at(rows,29)==.Some(0) && cue_at(rows,30)==.Some(1) && cue_at(rows,60).is_none()
+    assert (try parse_srt("00:00:00,300 --> 00:00:00,301\nInvalid",r,CaptionStyle {})).is_err()
+    assert (try srt_frame("00:99:19,200",r)).is_err()
+}

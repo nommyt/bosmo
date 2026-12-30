@@ -1,0 +1,229 @@
+namespace bosmo
+
+priv fn try_button(mut s:Studio,c:Control) needs {std.sys.Fs,std.sys.Process} fails {Issue,std.sys.IoError,std.json.Bad} {
+    let op=operation(s,c)?
+    let t=s.timeline.clone()
+    apply_batch(mut t,"","{\"revision\":${t.revision},\"ops\":[$op]}")?
+    refresh(mut s,move t)?
+}
+
+test "every cut control round trips through the timeline validator" {
+    provide { std.sys.Host } {
+        let s=demo_studio()?
+        s.frame=15
+        for i in 0..20 {
+            try_button(mut s,.JoinShot {id:i,frames:11})?
+            assert s.spans[0].kind==i && s.spans[0].overlap==if i==0 {0} else {11}
+        }
+        try_button(mut s,.JoinShot {id:0,frames:30})?
+        for i in 0..6 {
+            try_button(mut s,.Ramp {id:i})?
+            assert s.timeline.clips[0].curve.len()>=4
+        }
+        try_button(mut s,.Speed {value:2.0})?
+        assert s.timeline.clips[0].curve.is_empty() && s.spans[0].end==60
+        try_button(mut s,.Blur {id:3})?
+        try_button(mut s,.Resolution {id:3})?
+        try_button(mut s,.Gain {value:205.0})?
+        try_button(mut s,.MixOutput)?
+        assert s.timeline.clips[0].project.edit.blur==3 && s.timeline.clips[0].volume==200.0
+        assert s.timeline.output.size==3 && !s.timeline.output.audio
+    }
+}
+
+test "dragging a title clamps its duration between neighbors and protects quotes" {
+    provide { std.sys.Host } {
+        let s=demo_studio()?
+        s.timeline.captions=[Caption {start:0,end:20,text:"First"},Caption {start:100,end:135,text:"Last"}]
+        s.frame=30
+        let op=put_title(s,"A \"line\" on 雪")
+        apply_batch(mut s.timeline,"","{\"revision\":0,\"ops\":[$op]}")?
+        assert s.timeline.captions[1].text=="A \"line\" on 雪"
+        let left=ruler_drag(s,2.0,64.0,19.0,-100.0,0.0,true)
+        assert left is .Slide {part:Part {at:20,..},finish:true}
+        try_button(mut s,left)?
+        let right=ruler_drag(s,2.0,64.0,19.0,400.0,1.0,true)
+        try_button(mut s,right)?
+        assert s.timeline.captions[1].start==40 && s.timeline.captions[1].end==100
+        s.frame=64
+        for i in 0..5 { try_button(mut s,.Cue {action:.Look,value:i})? }
+        try_button(mut s,.Cue {action:.Size,value:8})?
+        try_button(mut s,.Cue {action:.Position,value:45})?
+        try_button(mut s,.Cue {action:.ApplyStyle})?
+        assert s.timeline.captions[0].style.look=="mono" && s.timeline.captions[2].style.y==45
+        try_button(mut s,.Cue {action:.Split})?
+        assert s.timeline.captions[2].start==64
+        try_button(mut s,.Cue {action:.Remove})?
+        try_button(mut s,.Cue {action:.Visibility})?
+        assert s.timeline.hide_captions && s.timeline.captions.len()==3
+    }
+}
+
+test "drag key across retimed samples, keep easing and refuse collisions" {
+    provide { std.sys.Host } {
+        let s=demo_studio()?
+        s.frame=5
+        try_button(mut s,.Speed {value:2.0})?
+        s.timeline.clips[0].project.edit.keys=[Key {frame:30,view:Camera {pitch:15.0},easing:4},Key {frame:90,view:Camera {}}]
+        let bad=ruler_drag(s,3.0,30.0,47.0,90.0,0.0,true)
+        let invalid:Option<str> = try operation(s,bad)
+        assert invalid.is_none()
+        let good=ruler_drag(s,3.0,30.0,47.0,30.0,0.0,true)
+        try_button(mut s,good)?
+        let k=s.timeline.clips[0].project.edit.keys[0]
+        assert k.frame==51 && k.view.pitch==15.0 && k.easing==4
+        s.frame=20
+        try_button(mut s,.DeleteKey)?
+        assert s.timeline.clips[0].project.edit.keys.len()==1
+    }
+}
+
+test "music drag only moves the selected lane, split and remove keep a valid selection" {
+    provide { std.sys.Host } {
+        let s=demo_studio()?
+        s.timeline.music=[Song {path:"1.wav",duration:6.0},Song {path:"2.wav",duration:4.5,offset:0.5}]
+        s.lane=1
+        let drag=ruler_drag(s,2.0,60.0,82.0,60.0,0.0,true)
+        try_button(mut s,drag)?
+        assert s.timeline.music[0].start==0.0 && s.timeline.music[1].start==30.0/s.timeline.rate.value()
+        assert s.timeline.music[1].duration==4.5 && s.timeline.music[1].offset==0.5
+        try_button(mut s,.Music {action:.FadeIn,value:0.5})?
+        try_button(mut s,.Music {action:.FadeOut,value:1.25})?
+        try_button(mut s,.Music {action:.Split})?
+        assert s.timeline.music[2].fade_in==0.0 && s.timeline.music[2].fade_out==1.25
+        s.lane=2
+        try_button(mut s,.Music {action:.Remove})?
+        assert s.lane==1
+    }
+}
+
+test "one mouse drag commits once and undo is available after deleting the final shot" {
+    provide { ui.WindowHost,std.sys.Host } {
+        let tmp=std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir=tmp.path()
+        let s=demo_studio()?
+        s.timeline.captions.push(Caption {start:8,end:72,text:"First"})
+        std.sys.Fs.make_dir_all("$dir/.bosmo")?
+        write_new("$dir/.bosmo/timeline.json",std.json.encode(s.timeline))?
+        let w=ui.Scene.open<Control>(512,1344.0,848.0)
+        w.prefer(.Instant)
+        let sh=ui.Window.headless(.Dark)
+        let text=ui.OutlineText {}
+        let _=w.step_with(s,mut sh,text,studio_draw)
+        w.input_with(mut s,.Down {x:120.0,y:747.0},studio_draw,studio_on)
+        w.input_with(mut s,.Move {x:160.0,y:747.0},studio_draw,studio_on)
+        w.input_with(mut s,.Move {x:220.0,y:747.0},studio_draw,studio_on)
+        assert s.ghost.is_some() && s.pending.is_none() && s.timeline.revision==0
+        w.input_with(mut s,.Up {x:220.0,y:747.0},studio_draw,studio_on)
+        assert s.pending.is_some()
+        let c=s.pending.take() ?? Control.Cancel
+        studio_action(mut s,dir,c)?
+        assert s.timeline.revision==1 && s.timeline.captions[0].start>8
+        studio_action(mut s,dir,.Undo)?
+        assert s.timeline.captions[0].start==8
+        studio_action(mut s,dir,.Remove)?
+        studio_action(mut s,dir,.Remove)?
+        assert s.spans.is_empty()
+        w.invalidate()
+        let _=w.step_with(s,mut sh,text,studio_draw)
+        w.input_with(mut s,.Key {key:.Char {ch:122u32},mods:ui.Mods {cmd:true}},studio_draw,studio_on)
+        assert s.pending.take() is .Some(.Undo)
+        studio_action(mut s,dir,.Undo)?
+        assert s.spans.len()==1
+        write_new("$dir/Bosmo-4.mp4","first")?
+        write_new("$dir/Bosmo-4-2.mp4","second")?
+        assert export_name(dir,4)?=="Bosmo-4-3.mp4"
+    }
+}
+
+test "offline recording can be relinked and restored without changing the edit" {
+    provide { std.sys.Host } {
+        let demo=demo_studio()?
+        let replacement=std.json.Cursor.new(asset_op(demo,.Recording,"/new/clip.osv")?)
+        assert replacement.field("index")?.as_u64()?==1
+        assert replacement.field("source")?.as_str()?=="/new/clip.osv"
+        if std.sys.Env.var("BOSMO_TEST_TIMELINE") is .Some(root) {
+            let t=open_sequence("$root/.bosmo/timeline.json")?
+            let source=t.clips[0].project.source.clone()
+            let before=std.json.encode(t.clips[0])
+            t.clips[0].project.source="/missing/0014.OSV"
+            let s=Studio {name:"Offline",spans:t.plan()?,timeline:t.clone(),pins:[],frame:0}
+            let op=asset_op(s,.Recording,source)?
+            apply_batch(mut t,root,"{\"revision\":${t.revision},\"ops\":[$op]}")?
+            assert before==std.json.encode(t.clips[0])
+            t.clips[0].project.frames+=1
+            let invalid:Option<()> = try apply_batch(mut t,root,"{\"revision\":${t.revision},\"ops\":[$op]}")
+            assert invalid.is_none()
+        }
+    }
+}
+
+test "the desktop tabs dispatch real cut, sound and title controls" {
+    provide { ui.WindowHost } {
+        let s=demo_studio()?
+        s.frame=30
+        s.pane=4
+        s.timeline.captions=[Caption {start:5,end:74,text:"Hello"}]
+        s.timeline.music=[Song {path:"test.wav",duration:9.0}]
+        let w=ui.Scene.open<Control>(512,1344.0,848.0)
+        w.prefer(.Instant)
+        let sh=ui.Window.headless(.Dark)
+        let text=ui.OutlineText {}
+        let _=w.step_with(s,mut sh,text,studio_draw)
+        w.input_with(mut s,.Down {x:1215.0,y:265.0},studio_draw,studio_on)
+        w.input_with(mut s,.Up {x:1215.0,y:265.0},studio_draw,studio_on)
+        assert s.pending.take() is .Some(.Speed {..})
+        w.input_with(mut s,.Down {x:1155.0,y:134.0},studio_draw,studio_on)
+        w.input_with(mut s,.Up {x:1155.0,y:134.0},studio_draw,studio_on)
+        assert s.section==1
+        let _=w.step_with(s,mut sh,text,studio_draw)
+        w.input_with(mut s,.Down {x:1130.0,y:177.0},studio_draw,studio_on)
+        w.input_with(mut s,.Up {x:1130.0,y:177.0},studio_draw,studio_on)
+        assert s.pending.take() is .Some(.MixOutput)
+        w.input_with(mut s,.Down {x:1225.0,y:134.0},studio_draw,studio_on)
+        w.input_with(mut s,.Up {x:1225.0,y:134.0},studio_draw,studio_on)
+        assert s.section==2
+        let _=w.step_with(s,mut sh,text,studio_draw)
+        w.input_with(mut s,.Down {x:1130.0,y:177.0},studio_draw,studio_on)
+        w.input_with(mut s,.Up {x:1130.0,y:177.0},studio_draw,studio_on)
+        assert s.pending.take() is .Some(.Title)
+    }
+}
+
+test "progress reports skip incomplete lines and cannot overwrite previous jobs" {
+    provide { std.sys.Host } {
+        let dir=std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file=dir.join("job.jsonl")?
+        check_log(file)?
+        write_new(file,"{\"revision\":5,\"state\":\"rendering\",\"percent\":33}\n{\"revision\":5")?
+        assert progress_at(file) is .Some(Progress {percent:33,..})
+        let existing:Option<()> = try check_log(file)
+        assert existing.is_none()
+        let stop="$file.cancel"
+        assert !canceled(stop)
+        write_new(stop,"cancel")?
+        assert canceled(stop)
+    }
+}
+test "camera FX respect neighbors, trim and source boundaries" {
+    provide {std.sys.Host} {
+        let s=demo_studio()?
+        s.frame=20
+        for j in 0..10 {
+            try_button(mut s,.Fx {action:.Choose {id:j}})?
+            assert effect_id(s.timeline.clips[0].project.edit.effects[0].kind)==12+j
+        }
+        try_button(mut s,.Fx {action:.Shape {id:2}})?
+        try_button(mut s,.Fx {action:.Strength {value:65.0}})?
+        s.frame=36
+        try_button(mut s,.Fx {action:.Choose {id:4}})?
+        let fx=s.timeline.clips[0].project.edit.effects
+        assert fx.len()==2 && fx[0].end==fx[1].start && fx[0].shape=="exit" && fx[0].strength==65.0
+        try_button(mut s,.Fx {action:.Remove})?
+        s.frame=22
+        try_button(mut s,.Fx {action:.TrimEnd})?
+        assert s.timeline.clips[0].project.edit.effects[0].end==33
+    }
+}

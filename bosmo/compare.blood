@@ -1,0 +1,126 @@
+namespace bosmo
+
+/// Integration benchmark. Only this command needs a separate Rosmo executable.
+/// Run complete CLI processes, including setup and mux, in AB BA AB order.
+@derive(std.Json)
+pub struct Timing {
+    pub engine: str
+    pub playback_ns: u64
+    pub export_ns: u64
+    pub steady_fps: f64
+    pub p95_ms: f64
+    pub first_ms: f64
+}
+
+priv fn measured(executable: str, args: Vec<str>) -> (str,u64)
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Issue } {
+    let cmd = std.sys.command(executable)
+    cmd.args = args.clone()
+    let start = std.perf.now_ns()
+    let out = std.sys.Process.run_status(cmd)?
+    let time = std.perf.now_ns() - start
+    if out.status != std.sys.Exit.Code(0) {
+        std.sys.Stdio.eprintln(out.stderr)
+        fail .Codec
+    }
+    let line = ""
+    for row in out.stdout.lines() { if !row.trim().is_empty() { line = row.clone() } }
+    (line,time)
+}
+
+priv fn trial(executable: str, project: str, doc: Project, rosmo: bool, movie: str) -> Timing
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Issue } {
+    let first = doc.edit.start
+    let n = doc.edit.end-first
+    let (info,playback_ns) = measured(executable,["agent","playback",project.clone(),"$first","$n"])?
+    let stats = std.json.Cursor.new(info)
+    let engine = if rosmo { "rosmo" } else { "bosmo" }
+    let render = if rosmo { stats } else { stats.field("render")? }
+    let actual = render.field(if rosmo { "count" } else { "frames" })?.as_u64()?
+    if actual != n { fail .Frame }
+    let (w,h) = doc.edit.dimensions(true)
+    if rosmo {
+        let dims = render.field("dimensions")?
+        if dims.index(0)?.as_u64()? != w || dims.index(1)?.as_u64()? != h ||
+           render.field("flow")?.as_bool()? != doc.edit.flow { fail .Project }
+    } else if render.field("width")?.as_u64()? != w || render.field("height")?.as_u64()? != h { fail .Project }
+    let steady_fps = render.field("steady_fps")?.as_f64()?
+    let scale: f64 = if rosmo { 1.0 } else { 0.000001 }
+    let p95_ms = scale*render.field(if rosmo { "p95_ms" } else { "p95_ns" })?.as_f64()?
+    let first_ms = scale*render.field(if rosmo { "first_ms" } else { "first_ns" })?.as_f64()?
+    let (reply,export_ns) = measured(executable,["agent","export",project.clone(),movie.clone()])?
+    let output = std.json.Cursor.new(reply)
+    if !std.sys.Fs.exists(movie)? { fail .Output }
+    if rosmo {
+        if output.field("completed")?.as_u64()? != n || output.field("state")?.as_str()? != "done" { fail .Output }
+    } else if output.field("render")?.field("frames")?.as_u64()? != n { fail .Output }
+    Timing { engine,playback_ns,export_ns,steady_fps,p95_ms,first_ms }
+}
+
+pub fn compare(rust: str, blood: str, input: str)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { Issue, std.sys.IoError } {
+    let data = read_json(input)?
+    let doc = import_rosmo(data) catch { std.json.Bad { .. } => fail .Project, _ => ? }
+    let clip = load(doc.source)?
+    validate(doc,clip.video.frames)?
+    if doc.edit.end-doc.edit.start < 2 { fail .Frame }
+    let dir = std.r#test.TempDir.new_in(std.sys.Fs.resolve(".")?,"bosmo-bench")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let a = dir.join("source.rosmo")?
+    let b = dir.join("source.bosmo")?
+    write_new(a,data)?
+    create(b,doc)?
+    let order = [true,false,false,true,true,false]
+    for i in 0..order.len() {
+        let rosmo = order[i]
+        let exe = if rosmo { rust } else { blood }
+        let file = if rosmo { a } else { b }
+        let movie = dir.join("test-$i.mp4")?
+        let row = trial(exe,file,doc,rosmo,movie) catch { std.json.Bad { .. } => fail .Project, _ => ? }
+        print_line(std.json.encode(row))?
+    }
+}
+
+@derive(std.Json)
+priv struct SequenceTiming { engine: str,frames: u64,export_ns: u64 }
+
+/// Snapshot the Rust timeline once. Resolve relative sources before copying
+/// so the two executables read exactly the same media in a scratch directory.
+pub fn compare_timeline(rust: str,blood: str,input: str)
+    needs { std.sys.Process,std.sys.Fs,std.sys.Stdio } fails { Issue,std.sys.IoError,std.json.Bad } {
+    let root = std.sys.Fs.resolve(input)?
+    let (data,_) = measured(rust,["agent","timeline",root.clone(),"inspect"])?
+    let t = import_sequence(data,root)?
+    let frames = total(t.plan()?)
+    if frames==0 { fail .Frame }
+    // A relative path would resolve differently in the Rust scratch copy.
+    let clips = std.json.Cursor.new(data).field("clips")?
+    while clips.next_elem()? is .Some(c) {
+        if !c.field("source")?.as_str()?.starts_with("/") { fail .Unsupported }
+    }
+    if std.json.Cursor.new(data).opt_field("music")? is .Some(m) {
+        if !(m.kind()? is .Null) && !m.field("path")?.as_str()?.starts_with("/") { fail .Unsupported }
+    }
+    let dir = std.r#test.TempDir.new_in(std.sys.Fs.resolve(".")?,"bosmo-timeline")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let copy = dir.join("copy")?
+    std.sys.Fs.make_dir_all("$copy/.rosmo")?
+    std.sys.Fs.make_dir_all("$copy/.bosmo")?
+    write_new("$copy/.rosmo/timeline.json",data)?
+    write_new("$copy/.bosmo/timeline.json",std.json.encode(t))?
+    let order = [true,false,false,true,true,false]
+    for i in 0..order.len() {
+        let rosmo = order[i]
+        let movie = dir.join("render-$i.mp4")?
+        let exe = if rosmo { rust } else { blood }
+        let (reply,export_ns) = measured(exe,["agent","timeline",copy.clone(),"export",movie.clone()])?
+        let output = std.json.Cursor.new(reply)
+        if !std.sys.Fs.exists(movie)? { fail .Output }
+        if rosmo {
+            if output.field("completed")?.as_u64()? != frames ||
+                output.field("state")?.as_str()? != "done" { fail .Output }
+        } else if output.field("render")?.field("frames")?.as_u64()? != frames { fail .Output }
+        let engine = if rosmo { "rosmo" } else { "bosmo" }
+        print_line(std.json.encode(SequenceTiming { engine,frames,export_ns }))?
+    }
+}

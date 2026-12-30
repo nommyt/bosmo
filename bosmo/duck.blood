@@ -1,0 +1,235 @@
+namespace bosmo
+
+// All buses have already been retimed, crossfaded and placed at 48 kHz.
+@derive(Copy,std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Ducking {
+    pub enabled:bool=true
+    pub camera:bool=true
+    pub depth_db:u64=10
+    pub threshold_db:i64=-22
+    pub lookahead_ms:u64=12
+    pub attack_ms:u64=6
+    pub hold_ms:u64=90
+    pub release_ms:u64=320
+}
+
+priv fn validate_duck(d:Ducking) fails { Issue } {
+    if d.depth_db<1 || d.depth_db>24 || d.threshold_db< -60 || d.threshold_db> -6 ||
+        d.lookahead_ms>50 || d.attack_ms<1 || d.attack_ms>200 || d.hold_ms>1000 ||
+        d.release_ms<20 || d.release_ms>3000 { fail .Project }
+}
+
+priv fn duck_edit(old:Ducking,c:std.json.Cursor) -> Ducking fails { Issue,std.json.Bad } {
+    fields(c,"enabled camera depth_db threshold_db lookahead_ms attack_ms hold_ms release_ms")?
+    Ducking {
+        enabled:c.bool_or("enabled",old.enabled)?
+        camera:c.bool_or("camera",old.camera)?
+        depth_db:c.u64_or("depth_db",old.depth_db)?
+        threshold_db:c.i64_or("threshold_db",old.threshold_db)?
+        lookahead_ms:c.u64_or("lookahead_ms",old.lookahead_ms)?
+        attack_ms:c.u64_or("attack_ms",old.attack_ms)?
+        hold_ms:c.u64_or("hold_ms",old.hold_ms)?
+        release_ms:c.u64_or("release_ms",old.release_ms)?
+    }
+}
+
+priv fn duck_on(t:Timeline) -> bool {
+    if t.output.ducking is .Some(d) { return d.enabled && t.output.audio && !t.music.is_empty() }
+    false
+}
+
+priv fn bed(m:Song) -> bool { m.role=="" || m.role=="music" }
+
+// Adapted from Bloodshot's audio/mix_duck.blood. One stereo RMS reading per
+// millisecond, a 9 dB soft knee, and an independent gain envelope. Keep a
+// short hold for speech gaps and interpolate the gain between readings.
+priv struct Envelope {
+    config:Ducking
+    detector_in:f64=0.3296799539643607
+    detector_out:f64=0.05404053109323459
+    attack:f64
+    release:f64
+    energy:f64=0.0
+    hold:u64=0
+    db:f64=0.0
+    gain:f64=1.0
+    levels:Vec<u64>
+}
+
+priv fn envelope(config:Ducking) -> Envelope {
+    Envelope { config,levels:Vec.filled<u64>(61,0),attack:1.0-std.f64.exp(-1.0/config.attack_ms.to_f64()),
+        release:1.0-std.f64.exp(-1.0/config.release_ms.to_f64()) }
+}
+
+priv fn advance_gain(mut e:Envelope,power:f64,measure:bool=true) {
+    let d=e.config
+    e.energy+=(power-e.energy)*if power>e.energy { e.detector_in } else { e.detector_out }
+    let db=10.0*std.f64.log10(std.num.max(1.0e-12,e.energy))
+    if measure && db>= -60.0 { e.levels[std.f64.round(std.num.max(0.0,-db)).to_u64()]+=1 }
+    let u=std.num.clamp((db-d.threshold_db.to_f64()+3.0)/9.0,0.0,1.0)
+    let target=d.depth_db.to_f64()*u*u*(3.0-2.0*u)
+    if target>e.db {
+        e.db+=(target-e.db)*e.attack
+        e.hold=d.hold_ms
+    } else if e.hold>0 {
+        e.hold-=1
+        return
+    } else {
+        e.db+=(target-e.db)*e.release
+        if e.db<0.0001 { e.db=0.0 }
+    }
+    e.gain=std.f64.exp(-0.11512925464970229*e.db)
+}
+
+priv fn channel(src:[u8],at:u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_le(src,at))
+}
+
+priv fn trigger_power(src:[u8],stride:u64) -> f64 {
+    let count=src.len()/stride
+    if count==0 { return 0.0 }
+    let p:f64=0.0
+    for i in 0..count {
+        let l=channel(src,i*stride).to_f64()
+        let r=channel(src,i*stride+4).to_f64()
+        p+=l*l+r*r
+    }
+    p/(2*count).to_f64()
+}
+
+priv fn reduce_block(src:[u8],stride:u64,a:f64,b:f64,mut dst:std.bytes.Bytes) -> bool {
+    let count=src.len()/stride
+    let delta=(b-a)/count.to_f64()
+    let present=false
+    for i in 0..count {
+        let gain=(a+delta*(i+1).to_f64()).to_f32()
+        let pos=i*stride
+        for j in 0..2 {
+            let at=pos+4*j
+            let fixed=if stride==24 { channel(src,at+16) } else { 0.0 }
+            let music=channel(src,at+8)
+            if std.f32.abs(music)>0.00001 { present=true }
+            let sample=channel(src,at)+gain*music+fixed
+            dst.push_u32_le(std.f32.to_bits(sample))
+        }
+    }
+    present
+}
+
+// A 20 ms meter for short cuts, bounded to 120k samples on long projects.
+// Store peak gain reduction in tenths of a dB, independent of preview fps.
+priv fn peak_stride(length:u64) -> u64 {
+    960*std.num.max(1,(length+115199999)/115200000)
+}
+
+@derive(std.Json,Copy)
+priv struct GainSummary {
+    samples:u64=0
+    peak_db:f64=0.0
+    mean_db:f64=0.0
+    over_1db_samples:u64=0
+    @std.Json(omit_empty: true)
+    suggested_threshold_db:Option<i64> = .None
+}
+
+// The loudest fifth of active milliseconds forms the starting point
+// for a threshold. Silence or too little evidence gets no suggestion.
+priv fn suggested_threshold(levels:[u64]) -> Option<i64> {
+    let n:u64=0
+    for x in levels { n+=x }
+    if n<200 { return .None }
+    let sum:u64=0
+    for i in 0..levels.len() {
+        sum+=levels[i]
+        if sum*5>=n { return .Some(-std.num.max(6,i.to_i64())) }
+    }
+    .None
+}
+
+priv struct GainLog {
+    summary:GainSummary=GainSummary {}
+    peaks:Vec<u8>=[]
+}
+
+priv fn observe_gain(mut log:GainLog,step:u64,pos:u64,n:u64,db:f64) {
+    let peak=std.f64.round(db*10.0).to_u8()
+    let i=pos/step
+    if i==log.peaks.len() { log.peaks.push(peak) }
+    else if peak>log.peaks[i] { log.peaks[i]=peak }
+    log.summary.samples+=n
+    log.summary.peak_db=std.num.max(log.summary.peak_db,db)
+    log.summary.mean_db+=db*n.to_f64()
+    if db>=1.0 { log.summary.over_1db_samples+=n }
+}
+
+// Delay output, never media time. Prime the detector from frame zero,
+// keep lookahead across pipe reads, then drain the last partial block.
+// Only a fraction of a second is resident, even for a full-length OSV.
+priv fn duck_stream(mut input:std.sys.IoChild,mut output:std.sys.IoChild,
+    d:Ducking,stride:u64,length:u64) -> GainLog fails { std.sys.IoError,Issue } {
+    let e=envelope(d)
+    let log=GainLog {}
+    let step=peak_stride(length)
+    let raw=std.bytes.Bytes.with_capacity(262144)
+    let dst=std.bytes.Bytes.with_capacity(65536)
+    let lead=d.lookahead_ms*48
+    let pos:u64=0
+    while pos<length {
+        let n=std.num.min(48*128,length-pos)
+        let wanted=std.num.min(n+lead,length-pos)*stride
+        while raw.len()<wanted {
+            if input.read_stdout_some(mut raw)?==0 { fail .Timing }
+        }
+        let src=raw.view_of()
+        if pos==0 {
+            for j in 0..d.lookahead_ms {
+                let a=std.num.min(src.len(),48*j*stride)
+                let b=std.num.min(src.len(),a+48*stride)
+                advance_gain(mut e,trigger_power(src[a..b],stride))
+            }
+        }
+        let i:u64=0
+        while i<n {
+            let count=std.num.min(48,n-i)
+            let a=std.num.min(src.len(),(i+lead)*stride)
+            let b=std.num.min(src.len(),a+48*stride)
+            let gain=e.gain
+            advance_gain(mut e,trigger_power(src[a..b],stride),a!=b)
+            let music=reduce_block(src[i*stride..(i+count)*stride],stride,gain,e.gain,mut dst)
+            observe_gain(mut log,step,pos+i,count,if music { e.db } else { 0.0 })
+            i+=count
+        }
+        output.write_all(dst.view_of())?
+        dst.clear()
+        raw.consume(n*stride)
+        pos+=n
+    }
+    if raw.len()!=0 || input.read_stdout_some(mut raw)?!=0 { fail .Timing }
+    log.summary.mean_db/=length.to_f64()
+    log.summary.suggested_threshold_db=suggested_threshold(e.levels)
+    log
+}
+
+priv fn duck_mix(move cmd:std.sys.Command,d:Ducking,stride:u64,length:u64,file:str) -> GainLog
+    needs { std.sys.Fs,std.sys.Process } fails { Issue,std.sys.IoError } {
+    let read=std.sys.SpawnOptions.piped()
+    read.stdin=.Null
+    read.stderr=.Inherit
+    let input=std.sys.spawn_io(cmd,read)?
+    defer std.sys.IoChild.abort(move input)
+    let encoder=media_tool("ffmpeg")
+    encoder.args=["-nostdin","-v","error","-n","-f","f32le","-ar","48000","-ac","2",
+        "-i","pipe:0","-af",limiter(length)]
+    aac(mut encoder.args,file)
+    let write=std.sys.SpawnOptions.piped()
+    write.stdout=.Null
+    write.stderr=.Inherit
+    let output=std.sys.spawn_io(encoder,write)?
+    defer std.sys.IoChild.abort(move output)
+    let log=duck_stream(mut input,mut output,d,stride,length)?
+    output.close_stdin()
+    if input.wait_within(10000000000)?!=.Some(std.sys.Exit.Code(0)) ||
+        output.wait_within(10000000000)?!=.Some(std.sys.Exit.Code(0)) { fail .Output }
+    log
+}

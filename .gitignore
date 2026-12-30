@@ -1,0 +1,12 @@
+target/
+.DS_Store
+.bosmo/
+*.OSV
+*.osv
+*.mp4
+*.mov
+*.m4a
+*.wav
+*.rosmoext
+*.cube
+*.zip

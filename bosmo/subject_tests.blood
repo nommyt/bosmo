@@ -1,0 +1,121 @@
+namespace bosmo
+
+priv fn fixture_subject(start:u64,end:u64,yaw:f32) -> Subject {
+    let t=empty_subject(start,end,0.63,30.0)
+    for _ in start..end { t.samples.push(Observation { data:[yaw,-6.0,12.0,1.0] }) }
+    t
+}
+
+test "tracking samples have a contiguous Rosmo-compatible four-value wire format" {
+    let text="[179.5, -1, 16, 0.75]"
+    let sample=std.json.decode<Observation>(text)?
+    assert sample.data[0]==179.5 && sample.data[3]==0.75
+    assert std.json.encode(sample)=="[179.5,-1.0,16.0,0.75]"
+    for bad in ["[]","[0,1,2]","[1,2,3,4,5]","[1,2,3,]","[1,2,3,4"] {
+        assert (try std.json.decode<Observation>(bad)).is_err()
+    }
+    let untracked=Edit { start:0,end:10 }
+    assert !std.json.encode(untracked).contains("subjects")
+    let t=fixture_subject(0,4,17.0)
+    t.bearing=[]
+    assert (try validate_subjects([t],4)).is_err()
+}
+
+test "follow bridges interpolate through the longitude wrap and keep uncertainty" {
+    let t=fixture_subject(10,41,178.0)
+    t.samples[30]=Observation { data:[-178.0,6.0,10.0,1.0] }
+    bridge_gap(mut t,[10,40])?
+    let status=follow_status(t)
+    assert status.observed==2 && status.estimated==29 && status.gaps.len()==1
+    assert status.gaps[0][0]==11 && status.gaps[0][1]==40
+    assert std.f32.abs(t.center(25).0)>179.9
+    assert (try bridge_gap(mut t,[11,40])).is_err()
+    let e=Edit { start:10,end:41,subjects:[t],camera:Camera { fov:73.0,roll:9.0 } }
+    assert e.at(25).roll==9.0 && e.at(25).fov==73.0
+    e.format=3
+    assert e.at(10).roll==0.0 && e.at(10).pitch==0.0
+}
+
+test "trimming preserves samples and adjacent subjects use the selected handoff" {
+    let s=demo_shot()
+    s.project.edit.subjects=[fixture_subject(10,550,176.0)]
+    change(mut s.project,Changes { revision:0,follow:.Some(FollowEdit { start:.Some(50),end:.Some(100) }) })?
+    assert s.project.edit.at(40).yaw==0.0 && s.project.edit.subjects[0].samples.len()==540
+    change(mut s.project,Changes { revision:1,follow:.Some(FollowEdit { start:.Some(10),end:.Some(550) }) })?
+    change(mut s.project,Changes { revision:2,follow:.Some(FollowEdit { split:.Some(160) }) })?
+    let e=s.project.edit.clone()
+    e.subjects[1].offset=[8.0,-3.0]
+    assert e.subjects[0].end==160 && e.subjects[1].first==160
+    assert std.f32.abs(e.at(160).yaw)>179.0
+    e.subjects[1].handoff="cut"
+    assert std.f32.abs(e.at(160).yaw+176.0)<0.001
+    e.subjects[1].start=159
+    assert (try validate_subjects(e.subjects,620)).is_err()
+}
+
+test "retracking a subrange keeps both neighbours and marks gaps in output time" {
+    let s=demo_shot()
+    let e=s.project.edit.clone()
+    e.subjects=[fixture_subject(10,550,23.0)]
+    let t=fixture_subject(50,90,82.0)
+    bridge_gap(mut t,[55,62])?
+    insert_subject(mut e,t)?
+    assert e.subjects.len()==3 && e.subjects[0].end==50 && e.subjects[2].first==90
+    assert std.f32.abs(e.at(68).yaw-82.0)<0.001 && std.f32.abs(e.at(125).yaw-23.0)<0.001
+    s.project.edit=e
+    let timeline=Timeline { rate:s.rate,clips:[s] }
+    let runs=follow_spans(timeline,timeline.plan()?)
+    assert runs.len()==5 && runs[2].gap && runs[2].start==46 && runs[2].end==52
+}
+
+test "guide interpolation takes the short arc and skips hidden or distant anchors" {
+    let guides:Vec<Guide>=[Guide { frame:0,pan:174.0,tilt:5.0,height:12.0 },
+        Guide { frame:30,pan:-174.0,tilt:9.0,height:14.0 },
+        Guide { frame:180,pan:-158.0,tilt:5.0,height:10.0 }]
+    check_guides(mut guides,200)?
+    assert guide_at(guides,0,15).pan>179.0
+    assert scan_guides(guides,0,30.0) && !scan_guides(guides,1,30.0)
+    guides[1].visible=false
+    assert !scan_guides(guides,0,30.0)
+    let t=empty_subject(0,30,0.63,30.0)
+    solve_span(mut t,guides,0,[])
+    assert follow_status(t).estimated==29
+    guides[0].frame=30
+    assert (try check_guides(mut guides,200)).is_err()
+}
+
+test "recovery keeps the first descriptor and requires two corroborating matches" {
+    let point=Guide { frame:25,pan:90.0,tilt:0.0,height:10.0 }
+    let features=Vec.filled<f32>(600,0.0)
+    features[12*24]=1.0
+    let s=seed_search(point,features)
+    let noise=Vec.filled<f32>(600,0.0)
+    assert advance_search(mut s,point,noise,1.0).data[3]==0.0
+    assert advance_search(mut s,point,features,3.0).data[3]==0.0
+    assert advance_search(mut s,point,features,3.0).data[3]==1.0
+    assert s.anchor[0]==1.0 && s.missed==0 && !s.confirming
+}
+
+test "box gesture is relative to the movie and cannot start on a dissolve" {
+    provide { ui.WindowHost } {
+        let s=demo_studio()?
+        assert !can_pick(s)
+        s.frame=42
+        s.selecting=true
+        assert can_pick(s)
+        let w=ui.Scene.open<Control>(512,1344.0,848.0)
+        w.prefer(.Instant)
+        let sh=ui.Window.headless(.Dark)
+        let text=ui.OutlineText {}
+        let _=w.step_with(s,mut sh,text,studio_draw)
+        w.input_with(mut s,.Down {x:450.0,y:290.0},studio_draw,studio_on)
+        w.input_with(mut s,.Move {x:310.0,y:160.0},studio_draw,studio_on)
+        let _=w.step_with(s,mut sh,text,studio_draw)
+        w.input_with(mut s,.Up {x:310.0,y:160.0},studio_draw,studio_on)
+        assert s.selection.is_some() && !s.playing && s.preview.is_none()
+        assert s.pending is .Some(.Region { finish:true,.. })
+        if s.selection is .Some(b) {
+            assert b.frame==cursor(s).1 && b.left>0.0 && b.right<1.0 && b.top<b.bottom && b.left<b.right
+        }
+    }
+}

@@ -1,0 +1,299 @@
+namespace bosmo
+
+pub const RAD: f32 = 0.017453292519943295
+
+pub struct Path {
+    pub fps: f32 = 30.0
+    pub raw: Vec<f32>
+    pub horizon: Vec<f32>
+    pub smooth: Vec<f32>
+    pub ride:Vec<f32> = []
+}
+
+priv fn square(v: f32) -> f32 { v * v }
+
+priv fn roll_mean(v: [f32], i: u64, radius: u64) -> f32 {
+    let start = i - std.num.min(radius, i)
+    let end = std.num.min(i + radius + 1, v.len())
+    let sum: f32 = 0.0
+    let weight: f32 = 0.0
+    for j in start..end {
+        let w = (radius + 1 - (std.num.max(i, j) - std.num.min(i, j))).to_f32()
+        sum += v[j] * w
+        weight += w
+    }
+    sum / weight
+}
+
+priv fn steady(raw: [f32], fps: f32) -> Vec<f32> {
+    let first = std.num.clamp(std.f32.round(0.17 * fps).to_u64(), 1, raw.len())
+    let anchor: f32 = 0.0
+    for i in 0..first { anchor += raw[i] }
+    anchor /= first.to_f32()
+    let radius = std.num.max(1, std.f32.round(fps * 0.36).to_u64())
+    let step = 1.0 - std.f32.exp(-8.0 / fps)
+    let moving = false
+    let path = Vec.with_capacity<f32>(raw.len())
+    for i in 0..raw.len() {
+        let d = roll_mean(raw, i, radius) - anchor
+        if std.f32.abs(d) > 10.0 * RAD { moving = true }
+        if moving {
+            anchor += step * d
+            if std.f32.abs(d) < 0.4 * RAD { moving = false }
+        }
+        path.push(anchor)
+    }
+    let out = Vec.with_capacity<f32>(raw.len())
+    for i in 0..raw.len() { out.push(roll_mean(path, i, radius)) }
+    out
+}
+
+priv fn delta(raw: [f32], i: u64, phase: f32) -> f32 {
+    let p = std.num.clamp(i.to_f32() + phase, 0.0, (raw.len() - 1).to_f32())
+    let j = p.to_u64()
+    raw[j] - raw[i] + (raw[std.num.min(j + 1, raw.len() - 1)] - raw[j]) * (p - j.to_f32())
+}
+
+priv fn bend_score(bend: f32, noise: f32, reliability: f32) -> f32 {
+    let small = square(bend / (noise * RAD))
+    let large = square(bend / (1.5 * RAD))
+    reliability * small / ((1.0 + small) * (1.0 + large))
+}
+
+priv fn strength(angle: f32) -> f32 {
+    let v = angle / (0.4 * RAD)
+    v / std.f32.sqrt(1.0 + v * v)
+}
+
+priv fn curvature(raw: [f32], i: u64, fps: f32) -> (f32, f32, f32) {
+    let support = 4.0 * fps / 30.0
+    let coverage = std.num.clamp(std.num.min(i, raw.len() - 1 - i).to_f32() / support - 1.0, 0.0, 1.0)
+    if coverage == 0.0 { return (0.0, 0.0, 0.0) }
+    let radius = std.f32.ceil(support).to_u64()
+    let peak: f32 = 0.0
+    for j in (i - radius)..(i + radius) {
+        peak = std.num.max(peak, std.f32.abs(raw[j + 1] - raw[j]))
+    }
+    let reliable = coverage * std.num.clamp((480.0 * RAD - peak * fps) / (180.0 * RAD), 0.0, 1.0)
+    let t = fps / 30.0
+    let a = delta(raw, i, t) + delta(raw, i, -t)
+    let b = delta(raw, i, 2.0 * t) + delta(raw, i, -2.0 * t)
+    let before = delta(raw, i, -3.0 * t)
+    let after = delta(raw, i, 3.0 * t)
+    let c = before + after
+    let d = delta(raw, i, support) + delta(raw, i, -support)
+    let wide = (1.809017 * a + 1.309017 * b + 0.690983 * c + 0.190983 * d) / 10.0
+    let short = (1.7071068 * a + b + 0.29289323 * c) / 8.0
+    (bend_score(wide, 0.14, reliable), bend_score(short, 0.1, reliable),
+        reliable * std.num.max(0.0, strength(before) * strength(after)))
+}
+
+priv fn weight(speed: f32, turn: f32) -> f32 {
+    let settled = (0.1 + 0.9 / speed) * (1.0 + turn / speed)
+    0.08 + settled * settled * settled
+}
+
+priv fn sweep_rate(raw: [f32], i: u64, fps: f32, seconds: f32) -> f32 {
+    let span = std.num.max(1, std.f32.round(seconds * fps).to_u64())
+    let r = std.num.min(span, std.num.min(i, raw.len() - 1 - i))
+    (raw[i+r]-raw[i-r])*fps/(2*span).to_f32()
+}
+
+// A pan observed at two time scales is more likely to be a sustained
+// turn than an isolated head movement. Use only the unwrapped heading.
+priv fn turn_agreement(short: f32, long: f32) -> f32 {
+    if short*long<=0.0 { return 0.0 }
+    let a = square(short/(2.0*RAD))
+    let b = square(long/(2.0*RAD))
+    (a/(1.0+a))*(b/(1.0+b))
+}
+
+test "sustained turns get symmetric support and a glance against the turn gets none" {
+    let rate = 6.0*RAD
+    assert turn_agreement(rate,rate)>0.8
+    assert turn_agreement(rate,rate)==turn_agreement(-rate,-rate)
+    assert turn_agreement(rate,-rate)==0.0
+    assert turn_agreement(rate,0.0)==0.0
+    assert turn_agreement(0.05*rate,rate)<0.03
+}
+
+priv fn confidence(raw: [f32], i: u64, fps: f32) -> f32 {
+    let step = std.num.max(1, std.f32.round(fps / 30.0).to_u64())
+    let lo = i - std.num.min(i, step)
+    let hi = std.num.min(raw.len() - 1, i + step)
+    let velocity = (raw[hi] - raw[lo]) * fps / std.num.max(1, hi - lo).to_f32()
+    let speed = 1.0 + square(velocity / (90.0 * RAD))
+    let (wide, short, reversal) = curvature(raw, i, fps)
+    let rest = 1.0 / (1.0 + square(velocity / (4.0 * RAD)))
+    let sweep = sweep_rate(raw,i,fps,0.2)
+    let progress = 1.0 - 1.0 / (1.0 + square(sweep / (4.0 * RAD)))
+    let moving = weight(speed, wide)
+    let apex = weight(speed, (1.25 + 0.375 * progress) * short)
+    let follow = turn_agreement(sweep,sweep_rate(raw,i,fps,2.0/3.0))
+    (moving + rest * (apex - moving)) * (1.0 + 0.4 * rest * reversal) * (1.0+0.125*follow)
+}
+
+// Looking down briefly can include an incidental turn. Bound the effect
+// of a vertical glance on heading while retaining the measured gravity.
+priv fn tilt_weight(vertical:[f32],i:u64,fps:f32) -> f32 {
+    let span=std.num.max(1,std.f32.round(0.3*fps).to_u64())
+    let r=std.num.min(span,std.num.min(i,vertical.len()-1-i))
+    let v=(vertical[i+r]-vertical[i-r])*fps/(2*span).to_f32()
+    (1.0+v*v)/(1.0+2.0*v*v)
+}
+
+priv fn shoulder(up:[math.Vec3], i:u64, span:u64, wing:u64, ahead:bool) -> math.Vec3 {
+    let end=up.len()-1
+    let a=up[if ahead { std.num.min(end,i+span+wing) } else { i-std.num.min(i,span+wing) }]
+    let b=up[if ahead { std.num.min(end,i+span) } else { i-std.num.min(i,span) }]
+    let c=up[if ahead { std.num.min(end,i+span-wing) } else { i-std.num.min(i,span-wing) }]
+    math.Vec3 {x:(a.x+2.0*b.x+c.x)*0.25,y:(a.y+2.0*b.y+c.y)*0.25,z:(a.z+2.0*b.z+c.z)*0.25}
+}
+
+// Gravity in lens coordinates stays constant during a pure pan. Favor
+// both the onset of lean and an apex between two shoulders of a turn.
+// Fade each signal separately when the clip lacks history or lookahead.
+priv fn lean_support(up: [math.Vec3], fps: f32) -> Vec<f32> {
+    let span = std.num.max(1, std.f32.round(0.9 * fps).to_u64())
+    let radius = std.num.max(1, std.f32.round(fps).to_u64())
+    let wing = std.f32.round(0.1 * fps).to_u64()
+    let half = square(8.0 * RAD)
+    let out = Vec.with_capacity<f32>(up.len())
+    for i in 0..up.len() {
+        let past=shoulder(up,i,span,wing,false)
+        let a=shoulder(up,i,radius,wing,false)
+        let b=shoulder(up,i,radius,wing,true)
+        let q = up[i]
+        let d=square(q.x-past.x)+square(q.y-past.y)+square(q.z-past.z)
+        let bend=square(q.x-(a.x+b.x)*0.5)+square(q.y-(a.y+b.y)*0.5)+square(q.z-(a.z+b.z)*0.5)
+        let coverage = std.num.min(1.0, i.to_f32() / (span+wing).to_f32())
+        let edge=std.num.min(1.0,std.num.min(i,up.len()-1-i).to_f32()/(radius+wing).to_f32())
+        let lean=0.75*coverage*d/(half+d)
+        let apex=0.75*edge*bend/(half+bend)
+        out.push(lean+apex*(1.0+lean))
+    }
+    out
+}
+
+test "turn apex uses future support without extrapolating a short clip" {
+    for hz in [30u64,60u64] {
+        let up=Vec.filled<math.Vec3>(hz*3,math.Vec3.Z)
+        let flat=lean_support(up,hz.to_f32())
+        for x in flat { assert x==0.0 }
+        for i in (hz+hz/2)..up.len() { up[i]=math.Vec3.X }
+        let w=lean_support(up,hz.to_f32())
+        assert w[0]==0.0 && w[hz]>0.6 && w[hz*3-1]==0.0
+        for x in w { assert x>=0.0 && x<=2.0625 }
+    }
+    assert lean_support([math.Vec3.Y],1.0)[0]==0.0
+}
+
+priv fn turns(held:[f32]) -> bool {
+    for x in held {
+        if std.f32.abs(x - held[0]) >= 0.0001 { break true }
+    } else { false }
+}
+
+priv fn smooth(raw: [f32], held: Vec<f32>, vertical:[f32], up:[math.Vec3], fps: f32) -> Vec<f32> {
+    if !turns(held) { return held.clone() }
+    let weights = Vec.with_capacity<f32>(raw.len())
+    for i in 0..raw.len() { weights.push(confidence(raw, i, fps)*tilt_weight(vertical,i,fps)) }
+    let slow = window_filter(raw, weights, lean_support(up,fps), fps, 2.45, 0.54)
+    let fast = window_filter(raw, [], [], fps, 0.56, 0.0)
+    limit_lag(mut slow,fast)
+    slow
+}
+
+priv fn limit_lag(mut slow:Vec<f32>,fast:[f32]) {
+    for i in 0..slow.len() {
+        let d = slow[i] - fast[i]
+        let excess = std.f32.abs(d) - 20.0 * RAD
+        if excess > 0.0 {
+            let knee = 10.0 * RAD
+            slow[i] -= std.f32.signum(d) * (excess - knee * std.f32.tanh(excess / knee))
+        }
+    }
+}
+
+pub fn stabilize(poses: [math.Quat], fps: f32) -> Path fails { Issue } {
+    selected_path(poses,fps,.None)?
+}
+
+priv fn selected_path(poses:[math.Quat],fps:f32,requested:Option<u64>) -> Path fails {Issue} {
+    if poses.is_empty() || !(fps >= 1.0 && fps <= 240.0) { fail .Timing }
+    let raw = Vec.with_capacity<f32>(poses.len())
+    let last: f32 = 0.0
+    for q in poses {
+        let v = q.mul_vec3(math.Vec3.Y)
+        if v.x * v.x + v.y * v.y > 0.01 {
+            let a = std.f32.atan2(v.x, v.y) - last
+            let (s, c) = std.f32.sin_cos(a)
+            last += std.f32.atan2(s, c)
+        }
+        raw.push(last)
+    }
+    let result=Path {raw,horizon:[],smooth:[],fps}
+    prepare_path(mut result,poses,requested)
+    result
+}
+
+// A preview slot can cross edits with different stabilization modes. Keep
+// paths with the decoded rig, building each at most once per live slot.
+priv fn prepare_path(mut path:Path,poses:[math.Quat],requested:Option<u64>) {
+    let full=requested.is_none()
+    let level=requested ?? 0
+    let follow=(full || level==3) && path.smooth.is_empty()
+    let ride=(full || level==4) && path.ride.is_empty()
+    if (level==1 || follow) && path.horizon.is_empty() { path.horizon=steady(path.raw,path.fps) }
+    if !follow && !ride { return }
+    let vertical=Vec.with_capacity<f32>(poses.len())
+    let up=Vec.with_capacity<math.Vec3>(poses.len())
+    for q in poses {
+        let v=q.conjugate().mul_vec3(math.Vec3.Z)
+        vertical.push(v.y)
+        up.push(v)
+    }
+    if follow { path.smooth=smooth(path.raw,path.horizon,vertical,up,path.fps) }
+    if ride { path.ride=ride_path(poses,path.raw,vertical,up,path.fps) }
+}
+
+pub fn Path.bearing(path:Path,i:u64,level:u64) -> f32 {
+    if level==1 { return path.horizon[i] }
+    if level==3 { return path.smooth[i] }
+    if level==4 { return path.ride[i] }
+    path.raw[0]
+}
+
+pub fn Path.pose(path: Path, cam: Rig, i: u64, level: u64) -> math.Quat {
+    if level == 0 { return math.Quat.IDENTITY }
+    let yaw=path.bearing(i,level)
+    cam.poses[i].conjugate().mul(math.Quat.from_rotation_z(-yaw))
+}
+
+test "heading crosses the longitude boundary without a full turn" {
+    let poses = Vec.new<math.Quat>()
+    for i in 0..180 {
+        poses.push(math.Quat.from_rotation_z(-(170.0 + i.to_f32() * 0.4) * RAD))
+    }
+    let path = stabilize(poses, 30.0)?
+    assert std.f32.abs((path.raw[179] - path.raw[0]) / RAD - 71.6) < 0.01
+    assert path.smooth[179] - path.smooth[0] > 40.0 * RAD
+    for i in 1..180 { assert std.f32.abs(path.smooth[i] - path.smooth[i - 1]) < 1.0 * RAD }
+}
+
+test "pitch motion changes heading confidence consistently at 30 and 60 fps" {
+    for hz in [30u64,60u64] {
+        let up=Vec.new<f32>()
+        let down=Vec.new<f32>()
+        for i in 0..(hz+1) {
+            let z=i.to_f32()*2.0/hz.to_f32()-1.0
+            up.push(z)
+            down.push(-z)
+        }
+        let w=tilt_weight(up,hz/2,hz.to_f32())
+        assert w==tilt_weight(down,hz/2,hz.to_f32())
+        assert std.f32.abs(w-5.0/9.0)<0.00001
+        assert tilt_weight(up,0,hz.to_f32())==1.0
+        assert tilt_weight(up,hz,hz.to_f32())==1.0
+    }
+}

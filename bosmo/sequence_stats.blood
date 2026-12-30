@@ -1,0 +1,53 @@
+namespace bosmo
+
+@derive(Copy,std.Json)
+pub struct CutTime {
+    pub shot:u64
+    pub frame:u64
+    pub overlap:u64
+    pub ns:u64
+}
+
+@derive(std.Json)
+pub struct FrameTiming {
+    pub budget_ns:u64
+    pub over_budget:u64=0
+    pub worst_frame:u64=0
+    pub worst_ns:u64=0
+    pub submitted:u64=0
+    pub used:u64=0
+    pub discarded:u64=0
+    pub wait_ns:u64=0
+    pub cuts:Vec<CutTime> = []
+}
+
+// The first frame is already reported separately. An overlap starts
+// charging for the incoming decoder at the first blended output frame.
+priv fn sequence_timing(spans:[Span],rate:Rate,first:u64,times:[u64]) -> FrameTiming {
+    let result=FrameTiming {budget_ns:rate.den.to_u64()*1000000000/rate.num.to_u64()}
+    let next:u64=1
+    while next<spans.len() && spans[next].start<=first {next+=1}
+    for i in 0..times.len() {
+        let f=first+1+i
+        let ns=times[i]
+        if ns>result.budget_ns {result.over_budget+=1}
+        if ns>result.worst_ns {result.worst_ns=ns;result.worst_frame=f}
+        if next<spans.len() && spans[next].start==f {
+            result.cuts.push(CutTime {shot:next,frame:f,overlap:spans[next-1].overlap,ns})
+            next+=1
+        }
+    }
+    result
+}
+
+priv fn sequence_report(direct:bool,count:u64,w:u64,h:u64,begin:u64,first_ns:u64,last:u64,
+    move times:Vec<u64>,spans:[Span],rate:Rate,first:u64,ahead:Ahead) -> Report {
+    let timing=sequence_timing(spans,rate,first,times)
+    timing.submitted=ahead.submitted
+    timing.used=ahead.used
+    timing.discarded=ahead.discarded
+    timing.wait_ns=ahead.wait_ns
+    let stats=report(direct,count,w,h,begin,first_ns,last,move times)
+    if count>1 {stats.timing=.Some(timing)}
+    stats
+}

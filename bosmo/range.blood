@@ -1,0 +1,315 @@
+namespace bosmo
+
+// 11 by 7 centers at three scales. In the extended mode the GPU writes
+// one unit embedding, a 4 by 4 luminance thumbnail and 2 chroma maps.
+priv const RANGE_PATCHES:u64=231
+priv const RANGE_WIDTH:u64=48
+priv const RANGE_MIDDLE:u64=115
+priv const RANGE_WINDOW:u64=160
+priv const RANGE_CONFIDENCE:f32=0.63
+
+priv fn anchor_trust(left:[f32],right:[f32]) -> f32 {
+    ease((similarity(left,0,right,0)-0.78)/0.1)
+}
+
+priv fn range_prior(g:[Guide],k:u64,f:u64) -> Guide {
+    let a=guide_at(g,k,f)
+    let t=(f-g[k].frame).to_f32()/(g[k+1].frame-g[k].frame).to_f32()
+    a.aspect+=t*(g[k+1].aspect-a.aspect)
+    a
+}
+
+// Distant subjects can travel more than their own width between landmarks.
+priv fn range_stride(a:Guide) -> f32 {
+    0.2+0.18*std.num.clamp((10.0-a.height)/6.0,0.0,1.0)
+}
+
+priv fn range_offset(i:u64,step:f32) -> (f32,f32,f32) {
+    (((i%11).to_f32()-5.0)*step,((i/11%7).to_f32()-3.0)*0.75*step,
+        if i<77 {0.8} else if i>=154 {1.25} else {1.0})
+}
+
+// Compare to a fixed appearance, never to a patch learned during a loss.
+// Centered correlation handles exposure changes. Reject flat texture by
+// regularizing its variance. Local color helps separate nearby skiers.
+priv fn resemblance(code:[f32],at:u64,anchor:[f32]) -> f32 {
+    let cosine:f32=0.0
+    let a:f32=0.0
+    let b:f32=0.0
+    let aa:f32=0.0
+    let bb:f32=0.0
+    let ab:f32=0.0
+    let chroma:f32=0.0
+    for i in 0..24 { cosine+=code[at+i]*anchor[i] }
+    for i in 24..40 {
+        let x=code[at+i]
+        let y=anchor[i]
+        a+=x;b+=y
+        aa+=x*x;bb+=y*y;ab+=x*y
+    }
+    for i in 40..48 { chroma+=square(code[at+i]-anchor[i]) }
+    let va=std.num.max(0.0,aa-a*a/16.0)
+    let vb=std.num.max(0.0,bb-b*b/16.0)
+    let texture=(ab-a*b/16.0)/std.f32.sqrt((0.48+va)*(0.48+vb))
+    0.5*cosine+0.38*texture+0.06*std.f32.exp(-chroma/0.2)+0.06*std.f32.exp(-square(a-b)/76.8)
+}
+
+@derive(Copy)
+priv struct Route { score:f32,from:u8 }
+
+@derive(Copy)
+priv struct Trace { from:u8,quality:u8 }
+
+// A separable local transition lets a path move to any adjacent row,
+// column and scale in one frame. Back pointers retain the original index
+// after all three axes. This avoids testing all 231² candidate pairs.
+priv fn axis_cost(src:[Route],mut dst:[Route],step:u64,width:u64,cost:f32) {
+    for i in 0..RANGE_PATCHES {
+        let index=i/step%width
+        let best=src[i]
+        if index>0 && src[i-step].score-cost>best.score {
+            best=Route {score:src[i-step].score-cost,from:src[i-step].from}
+        }
+        if index+1<width && src[i+step].score-cost>best.score {
+            best=Route {score:src[i+step].score-cost,from:src[i+step].from}
+        }
+        dst[i]=best
+    }
+}
+
+priv fn initial_routes() -> Vec<Route> {
+    let nodes=Vec.filled<Route>(RANGE_PATCHES,Route {score: -1000000.0,from:0})
+    nodes[RANGE_MIDDLE]=Route {score:0.0,from:RANGE_MIDDLE.to_u8()}
+    nodes
+}
+
+priv fn range_step(mut routes:Vec<Route>,mut temp:Vec<Route>,mut trace:Vec<Trace>,
+    code:[f32],left:[f32],right:[f32],t:f32,step:f32,fps:f32) {
+    let rate=std.num.clamp(fps/30.0,0.25,4.0)
+    axis_cost(routes,mut temp.view_of_mut(),1,11,0.30*rate)
+    axis_cost(temp,mut routes.view_of_mut(),11,7,0.17*rate)
+    axis_cost(routes,mut temp.view_of_mut(),77,3,0.13*rate)
+    let high:f32= -1000000.0
+    for i in 0..RANGE_PATCHES {
+        let (x,y,z)=range_offset(i,step)
+        let a=resemblance(code,i*RANGE_WIDTH,left)
+        let b=resemblance(code,i*RANGE_WIDTH,right)
+        let evidence=a+(b-a)*t
+        let scale:f32=if z==1.0 {0.0} else {0.06}
+        let distance=0.065*(square(x)+square(y))*square(0.20/step)
+        let score=temp[i].score+std.num.max(0.45,evidence)-distance-scale
+        high=std.num.max(high,score)
+        routes[i]=Route {score,from:i.to_u8()}
+        trace.push(Trace {from:temp[i].from,quality:std.f32.round(255.0*std.num.clamp(evidence,0.0,1.0)).to_u8()})
+    }
+    for i in 0..RANGE_PATCHES { routes[i].score-=high }
+}
+
+priv fn pin_observation(a:Guide) -> Observation {
+    Observation {data:[angle(a.pan),a.tilt,a.height,1.0]}
+}
+
+priv fn finish_range(mut t:Subject,g:[Guide],k:u64,routes:[Route],trace:[Trace],trust:f32) {
+    let start=g[k].frame
+    let n=g[k+1].frame-start
+    let first=t.samples.len()
+    t.samples.push(pin_observation(g[k]))
+    for _ in 1..n { t.samples.push(Observation {data:[0.0,0.0,0.0,0.0]}) }
+    // When even the two selected crops disagree, avoid steering onto
+    // the foreground. Fall back to the guide curve and flag the interval.
+    // The last step must be able to reach the user-selected end box.
+    let at=RANGE_MIDDLE
+    let best:f32= -1000000.0
+    for i in 0..RANGE_PATCHES {
+        let (x,y,scale)=range_offset(i,0.2)
+        if std.f32.abs(x)>0.201 || std.f32.abs(y)>0.151 { continue }
+        let z:f32=if scale==1.0 {0.0} else {0.13}
+        let score=routes[i].score-7.5*(square(x)+square(y))-z
+        if score>best { at=i;best=score }
+    }
+    for r in 1..n {
+        let i=n-r
+        let entry=trace[(i-1)*RANGE_PATCHES+at]
+        let prior=range_prior(g,k,start+i)
+        let (x,y,scale)=range_offset(at,range_stride(prior))
+        let (pan,tilt)=shift_guide(prior,x*trust,y*trust)
+        let q=(entry.quality.to_f32()/255.0)*trust
+        t.samples[first+i]=Observation {data:[pan,tilt,prior.height*(1.0+(scale-1.0)*trust),if q>=RANGE_CONFIDENCE { q } else { 0.0 }]}
+        at=entry.from.to_u64()
+    }
+}
+
+priv fn range_anchor(row:[f32]) -> Vec<f32> {
+    let v=Vec.with_capacity<f32>(RANGE_WIDTH)
+    for j in 0..RANGE_WIDTH { v.push(row[RANGE_MIDDLE*RANGE_WIDTH+j]) }
+    v
+}
+
+
+// Split by a pair of reliable observations. A score that lasts only one
+// frame cannot establish recovery. Keep both operator pins exact.
+priv fn repair_uncertain(mut t:Subject,g:[Guide],k:u64) {
+    let begin=g[k].frame-t.first
+    let end=g[k+1].frame-t.first
+    let prev=true
+    for i in (begin+1)..end {
+        let valid=t.samples[i].data[3]>0.0
+        if valid && !prev && t.samples[i+1].data[3]==0.0 { t.samples[i].data[3]=0.0 }
+        prev=valid
+    }
+    let left=begin
+    for i in (begin+1)..(end+1) {
+        if t.samples[i].data[3]==0.0 { continue }
+        if i-left>1 {
+            // Interpolate only the residual relative to the guide curve.
+            // Unsupported spans retain the shape of the user's motion.
+            let a=range_prior(g,k,left+t.first)
+            let b=range_prior(g,k,i+t.first)
+            let u=t.samples[left].data
+            let v=t.samples[i].data
+            for j in (left+1)..i {
+                let p=range_prior(g,k,j+t.first)
+                let mix=(j-left).to_f32()/(i-left).to_f32()
+                let x=(1.0-mix)*angle(u[0]-a.pan)+mix*angle(v[0]-b.pan)
+                let y=(1.0-mix)*(u[1]-a.tilt)+mix*(v[1]-b.tilt)
+                let z=(1.0-mix)*u[2]/a.height+mix*v[2]/b.height
+                t.samples[j]=Observation {data:[angle(p.pan+x),std.num.clamp(p.tilt+y,-90.0,90.0),p.height*z,0.0]}
+            }
+        }
+        left=i
+    }
+    // A step in the search grid near a pin should not jerk the camera.
+    // Ease only the correction, preserving the guide's angular velocity.
+    for i in (begin+1)..end {
+        let distance=std.num.min(i-begin,end-i).to_f32()
+        if distance>=0.6*t.fps { continue }
+        let w=ease(distance/(0.6*t.fps))
+        let p=range_prior(g,k,i+t.first)
+        let v=t.samples[i].data
+        t.samples[i]=Observation {data:[angle(p.pan+w*angle(v[0]-p.pan)),
+            p.tilt+w*(v[1]-p.tilt),p.height+w*(v[2]-p.height),v[3]]}
+    }
+}
+
+priv fn right_anchor(path:str,c:Clip,m:Matcher,proxy:bool,g:Guide) -> Vec<f32>
+    needs {Av,Metal} fails {Issue} {
+    let r=video_reader(path,c.video,g.frame,1,proxy)?
+    defer Reader.close(move r)
+    range_anchor(infer(m,r,proxy,c,g.frame,g,1.0,range_stride(g))?)
+}
+
+priv fn solve_range(mut t:Subject,m:Matcher,c:Clip,path:str,proxy:bool,g:[Guide],first:u64,last:u64)
+    needs { Av,Metal } fails { Issue } {
+    let start=g[first].frame
+    let reader=video_reader(path,c.video,start,g[last].frame-start+1,proxy)?
+    defer Reader.close(move reader)
+    let left=range_anchor(infer(m,reader,proxy,c,start,g[first],1.0,range_stride(g[first]))?)
+    for k in first..last {
+        let a=g[k].frame
+        let n=g[k+1].frame-a
+        // For short ranges a bounded buffer avoids a second seek. For
+        // long ones keep only the right template and compact back pointers.
+        let long=n>RANGE_WINDOW
+        let right=if long { right_anchor(path,c,m,proxy,g[k+1])? } else { Vec.new<f32>() }
+        // No patch could pass the confidence gate. This long interval
+        // has its own reader, so skip the interior decode and GPU work.
+        if long && anchor_trust(left,right)<RANGE_CONFIDENCE {
+            t.samples.push(pin_observation(g[k]))
+            for _ in 1..n { t.samples.push(Observation {data:[0.0,0.0,0.0,0.0]}) }
+            return
+        }
+        let routes=initial_routes()
+        let temp=initial_routes()
+        let trace=Vec.with_capacity<Trace>(RANGE_PATCHES*(n-1))
+        let buffered=Vec.new<Vec<f32>>()
+        for i in 1..n {
+            let guide=range_prior(g,k,a+i)
+            let step=range_stride(guide)
+            let codes=infer(m,reader,proxy,c,a+i,guide,1.0,step)?
+            if long {
+                range_step(mut routes,mut temp,mut trace,codes,left,right,i.to_f32()/n.to_f32(),step,t.fps)
+            } else { buffered.push(codes) }
+        }
+        let b=g[k+1]
+        let next=range_anchor(infer(m,reader,proxy,c,b.frame,b,1.0,range_stride(b))?)
+        for i in 0..buffered.len() {
+            let guide=range_prior(g,k,a+i+1)
+            range_step(mut routes,mut temp,mut trace,buffered[i],left,next,(i+1).to_f32()/n.to_f32(),range_stride(guide),t.fps)
+        }
+        finish_range(mut t,g,k,routes,trace,anchor_trust(left,next))
+        left=next
+    }
+}
+
+priv fn range_source(source:str,c:Clip,move g:Vec<Guide>,model:str) -> Subject
+    needs { std.sys.Fs,Av,Metal } fails { std.sys.IoError,Issue } {
+    check_guides(mut g,c.video.frames,true)?
+    let path=proxy_file(source)?
+    let m=matcher(model)?
+    defer close_matcher(move m)
+    let last=g[g.len()-1]
+    let t=empty_subject(g[0].frame,last.frame+1,g[0].aspect,c.path.fps)
+    t.fit="linear"
+    t.smooth=95.0
+    let i:u64=0
+    while i+1<g.len() {
+        if !g[i].visible || !g[i+1].visible {
+            solve_span(mut t,g,i,[])
+            i+=1
+            continue
+        }
+        let first=i
+        if g[i+1].frame-g[i].frame>RANGE_WINDOW { i+=1 }
+        else {
+            while i+1<g.len() && g[i].visible && g[i+1].visible &&
+                g[i+1].frame-g[i].frame<=RANGE_WINDOW { i+=1 }
+        }
+        solve_range(mut t,m,c,path,path!=source,g,first,i)?
+    }
+    t.samples.push(Observation { data:[angle(last.pan),last.tilt,last.height,if last.visible { 1.0 } else { 0.0 }] })
+    for j in 0..(g.len()-1) {
+        if g[j].visible && g[j+1].visible {
+            repair_uncertain(mut t,g,j)
+        }
+    }
+    t
+}
+
+priv fn range_track(p:Project,c:Clip,boxes:[Selection],model:str) -> Subject
+    needs { std.sys.Fs,Av,Metal } fails { Issue,std.sys.IoError } {
+    if boxes.len()<2 { fail .Frame }
+    let g=Vec.with_capacity<Guide>(boxes.len())
+    for b in boxes { g.push(pick_subject(p.edit,c,b)?) }
+    let t=range_source(p.source,c,move g,model)?
+    adapt_basis(t,c,2,p.edit.level)?
+}
+
+
+priv fn source_pin(t:Timeline,spans:[Span],i:u64,at:u64) -> u64 fails {Issue} {
+    if i>=spans.len() || at<spans[i].start || at>=spans[i].end-spans[i].overlap ||
+        (i>0 && at<spans[i-1].end) { fail .Frame }
+    t.clips[i].sample(at-spans[i].start,t.rate)
+}
+
+// An in-place repair keeps the prior follow handles, handoff, offset and
+// smoothing. A range crossing an existing boundary is ambiguous. The
+// user can trim that follow explicitly before starting a new one.
+priv fn merge_range(mut e:Edit,t:Subject) fails {Issue} {
+    validate_subjects([t.clone()],e.end)?
+    if t.start<e.start || t.first!=t.start || t.samples.len()!=t.end-t.start { fail .Frame }
+    for j in 0..e.subjects.len() {
+        let old=e.subjects[j]
+        if old.end<=t.start || old.start>=t.end { continue }
+        if t.start<old.start || t.end>old.end { fail .Frame }
+        let from=t.start-old.first
+        let ratio=t.extent[1]/old.extent[1]
+        for k in 0..t.samples.len() {
+            let sample=t.samples[k]
+            sample.data[2]*=ratio
+            e.subjects[j].samples[from+k]=sample
+            e.subjects[j].bearing[from+k]=t.bearing[k]
+        }
+        return
+    }
+    insert_subject(mut e,t)?
+}

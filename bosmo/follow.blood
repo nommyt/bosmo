@@ -1,0 +1,208 @@
+namespace bosmo
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct FollowEdit {
+    pub at: Option<u64> = .None
+    pub remove: bool = false
+    pub split: Option<u64> = .None
+    pub bridge: Option<Vec<u64>> = .None
+    pub start: Option<u64> = .None
+    pub end: Option<u64> = .None
+    pub smooth: Option<f32> = .None
+    pub ease_seconds: Option<f32> = .None
+    pub mode: Option<str> = .None
+    pub handoff: Option<str> = .None
+    pub offset: Option<Vec<f32>> = .None
+}
+
+priv fn subject_number(e:Edit,at:Option<u64>) -> u64 fails { Issue } {
+    if at is .Some(f) {
+        let .Some(i)=e.subject(f) else { fail .Frame }
+        return i
+    }
+    if e.subjects.len()!=1 { fail .Frame }
+    0
+}
+
+priv fn bridge_gap(mut t:Subject,pair:[u64]) fails { Issue } {
+    if pair.len()!=2 || pair[0]<t.start || pair[1]>=t.end || pair[0]>=pair[1] || pair[1]-pair[0]<2 { fail .Frame }
+    let a=pair[0]-t.first
+    let b=pair[1]-t.first
+    let left=t.samples[a].data
+    let right=t.samples[b].data
+    if left[3]==0.0 || right[3]==0.0 { fail .Frame }
+    let pan=left[0]+t.bearing[a]
+    let arc=angle(right[0]+t.bearing[b]-pan)
+    for i in (a+1)..b {
+        let u=(i-a).to_f32()/(b-a).to_f32()
+        t.samples[i]=Observation { data:[angle(pan+arc*u-t.bearing[i]),left[1]+u*(right[1]-left[1]),
+            left[2]+u*(right[2]-left[2]),0.0] }
+    }
+}
+
+priv fn adjust_follow(mut e:Edit,p:FollowEdit,frames:u64) fails { Issue } {
+    let i=subject_number(e,p.at)?
+    let config=p.start.is_some() || p.end.is_some() || p.smooth.is_some() || p.ease_seconds.is_some() ||
+        p.mode.is_some() || p.offset.is_some() || p.handoff.is_some() || p.bridge.is_some()
+    if p.remove {
+        if config || p.split.is_some() { fail .Project }
+        let _=e.subjects.remove(i) catch { _ => fail .Frame }
+        return
+    }
+    if p.split is .Some(f) {
+        if config || f<=e.subjects[i].start || f>=e.subjects[i].end { fail .Frame }
+        let right=e.subjects[i].clone()
+        let n=f-right.first
+        right.first=f
+        right.start=f
+        right.samples=right.samples.slice(n,right.samples.len())
+        right.bearing=right.bearing.slice(n,right.bearing.len())
+        e.subjects[i].end=f
+        e.subjects[i].samples.truncate(n)
+        e.subjects[i].bearing.truncate(n)
+        e.subjects.insert(i+1,right) catch { _ => fail .Frame }
+        return
+    }
+    if !config { fail .Project }
+    if p.start is .Some(f) { e.subjects[i].start=f }
+    if p.end is .Some(f) { e.subjects[i].end=f }
+    if p.smooth is .Some(v) { e.subjects[i].smooth=v }
+    if p.handoff is .Some(v) { e.subjects[i].handoff=v.clone() }
+    if p.mode is .Some(v) { e.subjects[i].mode=v.clone() }
+    if p.ease_seconds is .Some(v) { e.subjects[i].ease_seconds=v }
+    if p.offset is .Some(v) { e.subjects[i].offset=v.clone() }
+    validate_subjects(e.subjects,frames)?
+    if p.bridge is .Some(range) { bridge_gap(mut e.subjects[i],range)? }
+}
+
+@derive(std.Json)
+priv struct FollowStatus {
+    first:u64,limit:u64,start:u64,end:u64,observed:u64=0,estimated:u64=0
+    smooth:f32,mode:str,gaps:Vec<Vec<u64>> = []
+}
+
+priv fn follow_status(t:Subject) -> FollowStatus {
+    let status=FollowStatus { first:t.first,limit:t.first+t.samples.len(),start:t.start,end:t.end,
+        smooth:t.smooth,mode:t.mode.clone() }
+    let f=t.start
+    while f<t.end {
+        if t.samples[f-t.first].data[3]>0.0 {
+            status.observed+=1
+            f+=1
+        } else {
+            let start=f
+            while f<t.end && t.samples[f-t.first].data[3]==0.0 { f+=1 }
+            status.gaps.push([start,f])
+            status.estimated+=f-start
+        }
+    }
+    status
+}
+
+
+@derive(Copy)
+priv struct FollowSpan { index:u64,start:u64,end:u64,gap:bool }
+
+// Build these runs once per revision. The paint loop never walks the
+// recording's full set of observations, including during a scrub.
+priv fn follow_spans(t:Timeline,spans:[Span]) -> Vec<FollowSpan> {
+    let runs=Vec.new<FollowSpan>()
+    for i in 0..spans.len() {
+        let shot=t.clips[i]
+        let e=shot.project.edit
+        let span=spans[i]
+        for item in e.subjects {
+            let f=std.num.max(item.start,e.start)
+            let end=std.num.min(item.end,e.end)
+            while f<end {
+                let from=f
+                let gap=item.samples[f-item.first].data[3]==0.0
+                while f<end && (item.samples[f-item.first].data[3]==0.0)==gap { f+=1 }
+                let start=span.start+local_frame(shot,from,t.rate)
+                let stop=if f==e.end { span.end } else { span.start+local_frame(shot,f,t.rate) }
+                let until=std.num.min(span.end-span.overlap,stop)
+                if start<until { runs.push(FollowSpan { index:i,start,end:until,gap }) }
+            }
+        }
+    }
+    runs
+}
+
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct FollowFile { version:u64=1,source:str,frames:u64,track:Subject }
+
+priv fn adapt_basis(t:Subject,c:Clip,old:u64,level:u64) -> Subject fails { Issue } {
+    validate_subjects([t.clone()],c.video.frames)?
+    if std.f32.abs(t.fps-c.path.fps)>=0.01 { fail .Timing }
+    if old==level { return t.clone() }
+    let e=Edit { start:t.start,end:t.end,level:old,subjects:[t.clone()] }
+    rebase_subjects(mut e,c,level)?
+    e.subjects[0].clone()
+}
+
+priv fn track_file(p:Project,c:Clip,args:[str]) needs { std.sys.Fs,std.sys.Stdio }
+    fails { std.sys.IoError,std.json.Bad,Issue } {
+    let source=std.path.file_name(p.source) ?? ""
+    if source.is_empty() { fail .Project }
+    if args[0]=="save-track" && (args.len()==3 || args.len()==4) {
+        if !args[2].ends_with(".rosmotrack") { fail .Output }
+        let at:Option<u64> = if args.len()==4 { .Some(integer(args[3])?) } else { .None }
+        let i=subject_number(p.edit,at)?
+        let track=adapt_basis(p.edit.subjects[i],c,p.edit.level,2)?
+        write_new(args[2],std.json.encode(FollowFile { source,frames:p.frames,track:track.clone() }))?
+        print_line(std.json.encode(follow_status(track)))?
+        return
+    }
+    if args[0]!="apply-track" || args.len()!=4 || p.revision==std.u64.MAX { fail .Usage }
+    let pack=std.json.decode<FollowFile>(read_json(args[3])?)?
+    if pack.version!=1 || pack.frames!=p.frames || pack.source!=source { fail .Project }
+    let subject=adapt_basis(pack.track,c,2,p.edit.level)?
+    let out=p.clone()
+    out.edit.subjects=[subject.clone()]
+    out.revision+=1
+    validate(out,c.video.frames)?
+    create(args[2],out)?
+    print_line(std.json.encode(follow_status(subject)))?
+}
+
+priv fn track_shot(t:Timeline,spans:[Span],root:str,args:[str])
+    needs { std.sys.Fs,std.sys.Stdio,std.sys.Process,Metal,Av }
+    fails { std.sys.IoError,std.json.Bad,Issue } {
+    let guided=args[2]=="guide" || args[2]=="guide-range"
+    let ranged=args[2]=="track-range"
+    if guided || ranged {
+        if args.len()!=7 { fail .Usage }
+    } else if args.len()!=11 && args.len()!=12 { fail .Usage }
+    if t.revision!=integer(args[3])? { fail .Revision }
+    let i=integer(args[4])?
+    if i>=t.clips.len() { fail .Frame }
+    let p=t.clips[i].project.clone()
+    let c=load(p.source)?
+    validate(p,c.video.frames)?
+    if c.video.rate!=t.clips[i].rate { fail .Timing }
+    let tr=if guided {
+        let g=std.json.decode<Vec<Guide>>(read_json(args[5])?)?
+        let path=if args[2]=="guide-range" { range_source(p.source,c,move g,args[6])? }
+            else { guide_source(p.source,c,move g,args[6])? }
+        adapt_basis(path,c,2,p.edit.level)?
+    } else if ranged {
+        let boxes=std.json.decode<Vec<Selection>>(read_json(args[5])?)?
+        for j in 0..boxes.len() {
+            boxes[j].frame=source_pin(t,spans,i,boxes[j].frame)?
+        }
+        settings(mut p.edit,t.output)
+        range_track(p,c,boxes,args[6])?
+    } else {
+        let box=normalized_box(args,5)?
+        box.frame=source_pin(t,spans,i,box.frame)?
+        settings(mut p.edit,t.output)
+        let end=if args.len()==12 { integer(args[11])? } else { p.edit.end }
+        box_track(p,c,box,end,args[10])?
+    }
+    let next=save_tracking(t,root,i,tr,ranged)?
+    let summary=std.json.encode(follow_status(tr))
+    print_line("{\"revision\":${next.revision},\"index\":$i,\"subject\":$summary}")?
+}

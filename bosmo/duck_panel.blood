@@ -1,0 +1,91 @@
+namespace bosmo
+
+// At most one segment per two screen points, even on long recordings.
+priv fn draw_duck_curve(mut c:ui.canvas.Ctx,s:Studio,width:f32,a:f32,b:f32) {
+    let .Some(d)=s.timeline.output.ducking else { return }
+    let n=s.reduction.len()
+    let steps=std.num.min(n,std.num.min(960,(width*0.5).to_u64()))
+    if steps==0 { return }
+    let last:f32=78.5
+    for i in 0..steps {
+        let from=width*i.to_f32()/steps.to_f32()
+        if from>=b { break }
+        let to=width*(i+1).to_f32()/steps.to_f32()
+        let db=s.reduction[n*i/steps].to_f32()/10.0
+        let y=78.5+7.0*db/d.depth_db.to_f32()
+        if to>a { stroke(mut c,std.num.max(a,from),last,std.num.min(b,to),y,1.5,0x144037) }
+        last=y
+    }
+}
+
+priv fn gain_chart(s:Studio,d:Ducking,mut v:ui.View<Control>,hint:ui.StyleId) {
+    let levels=s.reduction
+    let n=levels.len()
+    if n==0 {
+        v.text("status",if !s.timeline.output.audio { "Enable audio to hear the mix" }
+            else if s.mixing { "Preparing mix…" }
+            else if s.muted { "Unmute to hear the mix" }
+            else if !s.has_audio || total(s.spans).to_f64()<=120.0*s.timeline.rate.value() {
+                if d.camera { "Needs music and camera or voice" } else { "Needs music and voice" }
+            } else { "Play to analyze the mix" },hint)
+        return
+    }
+    let step=peak_stride(at_sample(s.timeline.rate,total(s.spans)))
+    let current=std.num.min(n-1,at_sample(s.timeline.rate,s.frame)/step)
+    let db=levels[current].to_u64()
+    v.row("meter",ui.Box {align:.Center,justify:.SpaceBetween}) { v =>
+        v.text("label","MUSIC REDUCTION",hint)
+        v.text("gain","−${db/10}.${db%10} dB",face(mut v,12.0,0x71e5c6,ui.FACE_MONO))
+    }
+    v.canvas("reduction",ui.Size {w:234.0,h:34.0}) { mut c,_ =>
+        stroke(mut c,0.0,17.0,234.0,17.0,34.0,0x101418)
+        for i in 0..117 {
+            let start=n*i/117
+            let end=std.num.max(start+1,n*(i+1)/117)
+            let peak:u8=0
+            for j in start..end { peak=std.num.max(peak,levels[j]) }
+            let x=i.to_f32()*2.0+1.0
+            let y=3.0+28.0*peak.to_f32()/(10.0*d.depth_db.to_f32())
+            stroke(mut c,x,1.0,x,y,2.0,0x366b65)
+            stroke(mut c,x,y-1.0,x,y+1.0,2.0,0x6ed9bc)
+        }
+        let at=1.0+232.0*current.to_f32()/n.to_f32()
+        stroke(mut c,at,0.0,at,34.0,1.5,0xffffff)
+    }
+}
+
+priv fn duck_controls(s:Studio,mut v:ui.View<Control>,hint:ui.StyleId) {
+    let d=s.timeline.output.ducking ?? Ducking {enabled:false}
+    let toggle=d
+    toggle.enabled=!d.enabled
+    tool(mut v,"duck",if d.enabled { "Music ducking   ·   On" } else { "Music ducking   ·   Off" },234.0,d.enabled,.Duck {config:toggle})
+    if !d.enabled { return }
+    let camera=d
+    camera.camera=!d.camera
+    v.row("source",ui.Box {align:.Center,gap:6.0}) { v =>
+        v.text("key","TRIGGER",hint)
+        v.space()
+        tool(mut v,"toggle",if d.camera { "Camera + voice" } else { "Voice only" },152.0,false,.Duck {config:camera})
+    }
+    gain_chart(s,d,mut v,hint)
+    let down=d
+    let up=d
+    down.depth_db=std.num.max(1,d.depth_db-1)
+    up.depth_db=std.num.min(24,d.depth_db+1)
+    step_row(mut v,"depth","Depth   ${d.depth_db} dB",.Duck {config:down},.Duck {config:up})
+    down=d
+    up=d
+    down.threshold_db=std.num.max(-60,d.threshold_db-1)
+    up.threshold_db=std.num.min(-6,d.threshold_db+1)
+    step_row(mut v,"threshold","Threshold   ${d.threshold_db} dB",.Duck {config:down},.Duck {config:up})
+    if s.suggested is .Some(level) && level!=d.threshold_db {
+        let pick=d
+        pick.threshold_db=level
+        tool(mut v,"suggest","Use measured   $level dB",234.0,false,.Duck {config:pick})
+    }
+    down=d
+    up=d
+    down.release_ms=std.num.max(20,d.release_ms-std.num.min(50,d.release_ms))
+    up.release_ms=std.num.min(3000,d.release_ms+50)
+    step_row(mut v,"release","Release   ${d.release_ms} ms",.Duck {config:down},.Duck {config:up})
+}

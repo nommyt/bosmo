@@ -1,0 +1,226 @@
+namespace bosmo
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Join { pub kind: str = "cut", pub frames: u64 = 0 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Shot {
+    pub project: Project
+    pub rate: Rate
+    pub has_audio: bool
+    pub speed: f64 = 1.0
+    pub curve: Vec<Knot> = []
+    pub volume: f64 = 100.0
+    pub join: Join = Join {}
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Song {
+    pub path: str
+    pub start: f64 = 0.0
+    pub offset: f64 = 0.0
+    pub duration: f64 = 0.0
+    pub volume: f64 = 65.0
+    pub fade_in: f64 = 0.0
+    pub fade_out: f64 = 0.0
+    pub muted: bool = false
+    // Old timelines omit role. These tracks are music by default.
+    @std.Json(omit_empty: true)
+    pub role: str = ""
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Output {
+    pub format: u64 = 0
+    pub size: u64 = 2
+    pub audio: bool = true
+    @std.Json(omit_empty: true)
+    pub ducking: Option<Ducking> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Timeline {
+    pub version: u64 = 1
+    pub revision: u64 = 0
+    pub rate: Rate = Rate { num:30000,den:1001 }
+    pub clips: Vec<Shot> = []
+    pub output: Output = Output {}
+    pub music: Vec<Song> = []
+    pub captions: Vec<Caption> = []
+    pub marks: Vec<Marker> = []
+    pub hide_captions: bool = false
+    @std.Json(omit_empty: true)
+    pub lens_trims:Vec<LensTrim> = []
+}
+
+@derive(std.Json,Copy)
+pub struct Span { pub start: u64, pub end: u64, pub overlap: u64, pub kind: u64 }
+
+pub fn join_id(kind: str) -> u64 fails { Issue } {
+    match kind {
+        "cut" => 0
+        "dissolve" => 1
+        "wipe" => 2
+        "dip" => 3
+        "dip_white" => 4
+        "slide_left" => 5
+        "slide_right" => 6
+        "iris" => 7
+        "wipe_right" => 8
+        "wipe_down" => 9
+        "split" => 10
+        "diagonal" => 11
+        "whip_left" => 12
+        "whip_right" => 13
+        "spin_left" => 14
+        "spin_right" => 15
+        "zoom_in" => 16
+        "zoom_out" => 17
+        "planet" => 18
+        "tunnel" => 19
+        _ => fail .Unsupported
+    }
+}
+
+pub fn Timeline.plan(t: Timeline) -> Vec<Span> fails { Issue } {
+    if t.output.ducking is .Some(d) { validate_duck(d)? }
+    validate_trims(t.lens_trims)?
+    validate_captions(t.captions)?
+    validate_marks(t.marks,std.u64.MAX)?
+    if t.version != 1 || t.output.format > 3 || t.output.size > 3 || t.clips.len()>512 ||
+        t.rate.den == 0 || t.rate.num > 2147483647 || t.rate.value() < 1.0 || t.rate.value() > 240.0 ||
+        t.music.len()>32 { fail .Project }
+    let spans = Vec.with_capacity<Span>(t.clips.len())
+    let start: u64 = 0
+    let incoming: u64 = 0
+    for s in t.clips {
+        if s.project.frames > 2000000 || s.project.source.is_empty() { fail .Project }
+        validate(s.project,s.project.frames)?
+        s.timing()?
+        let n = s.duration(t.rate)
+        let kind = join_id(s.join.kind)?
+        let overlap = s.join.frames
+        if incoming >= n || overlap >= n-incoming || ((kind==0) != (overlap==0)) ||
+            (kind>=12 && t.output.format==3) || start+n>1000000000 { fail .Timing }
+        spans.push(Span { start,end:start+n,overlap,kind })
+        start += n-overlap
+        incoming = overlap
+    }
+    if incoming != 0 { fail .Timing }
+    for m in t.music {
+        if m.role!="" && m.role!="music" && m.role!="voice" && m.role!="keep" { fail .Project }
+        if m.path.is_empty() || !(m.volume>=0.0 && m.volume<=200.0) { fail .Project }
+        if m.duration>0.0 && (m.duration<0.001 || m.fade_in+m.fade_out>m.duration+0.000001) { fail .Timing }
+        for x in [m.start,m.offset,m.duration,m.fade_in,m.fade_out] {
+            if !(x>=0.0 && x<=8640000.0) { fail .Timing }
+        }
+    }
+    spans
+}
+
+pub fn total(spans: [Span]) -> u64 {
+    if spans.is_empty() { 0 } else { spans[spans.len()-1].end }
+}
+
+pub fn Timeline.add(mut t: Timeline, index: u64, move shot: Shot) fails { Issue } {
+    if t.clips.is_empty() {
+        t.rate = shot.rate
+        if t.revision == 0 { t.output = Output { format:shot.project.edit.format,size:shot.project.edit.size } }
+    }
+    t.clips.insert(index,move shot) catch { _ => fail .Frame }
+}
+
+pub fn Timeline.split(mut t: Timeline, i: u64, frame: u64) fails { Issue } {
+    if i >= t.clips.len() { fail .Frame }
+    let next = t.clips[i].clone()
+    if frame <= next.project.edit.start || frame >= next.project.edit.end { fail .Frame }
+    next.project.edit.start = frame
+    t.clips[i].project.edit.end = frame
+    t.clips[i].join = Join {}
+    t.clips.insert(i+1,move next) catch { _ => fail .Frame }
+}
+
+pub fn Timeline.reorder(mut t: Timeline, i: u64, dest: u64) fails { Issue } {
+    if i >= t.clips.len() || dest >= t.clips.len() { fail .Frame }
+    let pos = i
+    while pos != dest {
+        let next = if pos < dest { pos+1 } else { pos-1 }
+        let left = t.clips[pos].join.clone()
+        let right = t.clips[next].join.clone()
+        t.clips.swap(pos,next)
+        t.clips[pos].join = left
+        t.clips[next].join = right
+        pos = next
+    }
+}
+
+priv fn portrait_fov(fov: f32, k: f32, ratio: f32) -> f32 {
+    let (s,c) = std.f32.sin_cos(fov*RAD*0.5)
+    let a = std.f32.atan2(s*ratio,c+k)
+    std.num.clamp(2.0*(a+std.f32.asin(k*std.f32.sin(a)))/RAD,35.0,175.0)
+}
+
+priv fn output_camera(e:Edit,format:u64,view:Camera) -> Camera {
+    let c=view
+    if format == 1 && e.format != 1 {
+        let ratio: f32 = if e.format == 0 { 81.0/256.0 } else { 9.0/16.0 }
+        c.fov=portrait_fov(view.fov,e.curvature,ratio)
+    }
+    c
+}
+
+pub fn settings(mut e: Edit, output: Output) {
+    if output.format == 1 && e.format != 1 {
+        e.camera=output_camera(e,output.format,e.camera)
+        for i in 0..e.keys.len() {
+            e.keys[i].view=output_camera(e,output.format,e.keys[i].view)
+        }
+    }
+    e.format = output.format
+    e.size = output.size
+}
+
+priv fn demo_shot() -> Shot {
+    Shot {
+        project:Project { source:"board.osv",frames:620,edit:Edit { start:10,end:550 } }
+        rate:Rate { num:30000,den:1001 },has_audio:true
+    }
+}
+
+test "split uses absolute source time and preserves every ramp and speed sample" {
+    let rates = [Rate {num:30000,den:1001},Rate {num:24,den:1}]
+    for rate in rates {
+        for preset in ["ramp_up","ramp_down","rush","pulse","montage","highlight","constant"] {
+            let s = demo_shot()
+            if preset == "constant" { s.speed = 0.75 } else { s.curve = ramp(preset,10,550)? }
+            let t = Timeline { rate,clips:[s.clone()] }
+            t.split(0,257)?
+            let spans = t.plan()?
+            assert total(spans) == s.duration(rate)
+            for i in 0..total(spans) {
+                let k: u64 = if i<spans[1].start { 0 } else { 1 }
+                assert t.clips[k].sample(i-spans[k].start,rate) == s.sample(i,rate)
+            }
+        }
+    }
+}
+
+test "joins stay on boundaries, must leave one solo frame and cannot outlive a shot" {
+    let t = Timeline { clips:[demo_shot(),demo_shot()] }
+    t.clips[0].join = Join { kind:"wipe",frames:14 }
+    t.clips[1].volume = 32.0
+    t.reorder(1,0)?
+    t.split(0,50)?
+    assert t.clips[0].volume==32.0 && t.clips[1].join.kind=="wipe"
+    assert total(t.plan()?)==1066
+    t.clips[0].join = Join { kind:"dip",frames:40 }
+    assert (try t.plan()).is_err()
+    t.clips[0].join = Join {}
+    t.clips[2].join = Join { kind:"dissolve",frames:1 }
+    assert (try t.plan()).is_err()
+}

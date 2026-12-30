@@ -1,0 +1,33 @@
+namespace bosmo
+
+/// Reduced rational frame clock adapted from Bloodshot's edit.Timebase.
+/// All ranges are half open. A source frame number is independent of playback rate.
+@derive(Copy, Eq, std.Json)
+pub struct Rate { pub num: u32, pub den: u32 }
+
+@derive(Copy, Eq, Show)
+pub enum Issue { Timing, Container, Lens, Motion, Frame, Codec, Reader, Sample, Surface, Project, Revision, Unsupported, Output, Canceled, Verification, Reference, Alignment, Usage }
+
+pub fn Rate.fps(rate: Rate) -> f32 { rate.num.to_f32() / rate.den.to_f32() }
+
+@budget(max_heap_allocs: 0)
+pub fn Rate.ns(rate: Rate, frame: u64) -> u64 fails { Issue } {
+    if rate.num == 0 || rate.den == 0 { fail .Timing }
+    let n = rate.num.to_u64()
+    let d = rate.den.to_u64()
+    let rest = (frame % n) * d
+    try {
+        let seconds = (frame / n).checked_mul(d)?.checked_add(rest / n)?
+        let fraction = (rest % n) * 1_000_000_000 / n
+        seconds.checked_mul(1_000_000_000)?.checked_add(fraction)?
+    } catch {
+        std.Overflow {} => fail .Timing
+    }
+}
+
+test "NTSC boundaries never accumulate a rounded frame period" {
+    let rate = Rate { num: 30000, den: 1001 }
+    assert rate.ns(1)? == 33366666
+    assert rate.ns(30000)? == 1001000000000
+    assert (try rate.ns(std.u64.MAX)).is_err()
+}

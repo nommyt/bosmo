@@ -1,0 +1,62 @@
+namespace bosmo
+
+priv const UNMATCHED:u64=4
+priv const UNGRADED:u64=5
+
+// Monitor-only state. Keep the view out of the editable timeline and
+// out of history. Anchors are normalized in the output image.
+@derive(Copy)
+priv struct Inspection {
+    mode:u64=0
+    detail:bool=false
+    x:f32=0.5
+    y:f32=0.5
+}
+
+priv fn inspect_params(mut p:Vec<f32>,view:Inspection,side:u64) {
+    // Fourth components of the camera and first lens basis vectors.
+    p[11]=view.mode.to_f32()
+    p[15]=0.0
+    p[19]=0.0
+    p[23]=0.0
+    // Slide transitions need access to both full pictures. Show the
+    // full composition throughout an overlap, then resume the crop.
+    if view.detail && side==0 {
+        p[15]=std.num.clamp(view.x,1.0/6.0,5.0/6.0)
+        p[19]=std.num.clamp(view.y,1.0/6.0,5.0/6.0)
+        p[23]=1.0/3.0
+    }
+}
+
+priv fn inspection_title(s:Studio) -> str {
+    let mode=match s.inspection.mode {
+        1=>"Seam map"
+        2=>"Fixed preview"
+        3=>"Gyro bypass"
+        UNMATCHED=>"Before match"
+        UNGRADED=>"Before color"
+        _=>"Preview"
+    }
+    if !s.inspection.detail { return mode }
+    let i=shot_at(s.spans,s.frame)
+    if i>0 && s.frame<s.spans[i-1].end { return "$mode   ·   Fit" }
+    "$mode   ·   3×"
+}
+
+priv fn visit_mark(mut s:Studio,forward:bool) {
+    if s.pins.is_empty() { s.notice="No markers";return }
+    let j=if forward {
+        for i in 0..s.pins.len() {
+            if s.pins[i].output>s.frame { break i }
+        } else { 0 }
+    } else {
+        for i in 0..s.pins.len() {
+            let k=s.pins.len()-1-i
+            if s.pins[k].output<s.frame { break k }
+        } else { s.pins.len()-1 }
+    }
+    let at=s.pins[j].output
+    let label=s.pins[j].marker.label.clone()
+    seek(mut s,at)
+    s.notice=if label.is_empty() { "Marker at $at" } else { brief(label,26) }
+}

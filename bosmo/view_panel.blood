@@ -1,0 +1,151 @@
+namespace bosmo
+
+// Capture inside a shot. Effects from a transition and the orientation
+// of the first recording never become part of the new riding angle.
+priv fn view_file(t:Timeline,spans:[Span],i:u64,frame:u64,file:str) -> ViewPreset
+    needs { std.sys.Fs } fails { std.sys.IoError,Issue } {
+    if i>=spans.len() || frame<spans[i].start || frame>=spans[i].end { fail .Frame }
+    if !file.ends_with(".json") || t.output.format==3 { fail .Output }
+    let shot=t.clips[i]
+    let f=shot.sample(frame-spans[i].start,t.rate)
+    let clip=load(shot.project.source)?
+    if shot.project.frames!=clip.video.frames || shot.rate!=clip.video.rate { fail .Timing }
+    let e=shot.project.edit.clone()
+    settings(mut e,t.output)
+    let preset=capture_view(e,clip.path,f)?
+    write_new(file,std.json.encode(preset))?
+    preset
+}
+
+priv fn studio_view(mut s:Studio,save:bool,motion:bool) -> bool
+    needs { std.sys.Fs,std.sys.Stdio,std.sys.Process,Av,Panels,Metal }
+    fails { std.sys.IoError,Issue,std.json.Bad } {
+    let (i,_)=cursor(s)
+    let root=s.folder.root.clone()
+    let rev=s.timeline.revision
+    if save {
+        let name="View-${pad(i+1,2)}-f${s.frame}-r$rev.json"
+        if s.timeline.clips[i].project.edit.level==0 || s.timeline.output.format==3 {
+            s.notice="Choose a stabilized flat view"
+            return false
+        }
+        let _=view_file(s.timeline,s.spans,i,s.frame,"$root/$name")?
+        s.notice="Saved $name"
+        return false
+    }
+    let e=s.timeline.clips[i].project.edit
+    if !e.keys.is_empty() || !e.subjects.is_empty() {
+        s.notice="Choose a shot without keys or tracking"
+        return false
+    }
+    let files=select_files(true,root,false,false,true)?
+    if files.is_empty() { return false }
+    let mode=if motion { "path" } else { "angle" }
+    let op="{\"op\":\"view\",\"index\":$i,\"path\":${std.json.encode(files[0])},\"mode\":\"$mode\"}"
+    let t=save_sequence(root,"studio","{\"revision\":$rev,\"ops\":[$op]}")?
+    refresh(mut s,move t)?
+    s.notice=if motion { "Applied camera path" } else { "Applied riding angle" }
+    true
+}
+
+priv fn lens_edit(s:Studio,c:Control) -> str fails { Issue } {
+    let (current,_)=cursor(s)
+    let i=if c is .CommitLens && s.tweak is .Some(a) { a.index } else { current }
+    if i>=s.timeline.clips.len() { fail .Frame }
+    let p=s.timeline.clips[i].project
+    let patch=Changes {revision:p.revision}
+    if c is .Lens { patch.action=.Some(!p.edit.action) }
+    else if s.tweak is .Some(a) {
+        if a.axis==39 { patch.bank=.Some(a.value) }
+        else if a.axis==40 { patch.curvature=.Some(a.value/100.0) }
+        else if a.axis==41 { patch.seam_yaw=.Some(a.value) }
+        else if a.axis==42 { patch.seam_pitch=.Some(a.value) }
+        else if a.axis==43 { patch.seam_shift=.Some(a.value) }
+        else { fail .Usage }
+    } else { fail .Usage }
+    "{\"op\":\"shot\",\"index\":$i,\"changes\":${std.json.encode(patch)}}"
+}
+
+priv fn view_panel(s:Studio,i:u64,mut v:ui.View<Control>,hint:ui.StyleId) {
+    let e=s.timeline.clips[i].project.edit
+    let bank=e.bank
+    let curve=e.curvature*100.0
+    let yaw=e.seam_yaw
+    let pitch=e.seam_pitch
+    let shift=e.seam_shift ?? 0.0
+    if s.tweak is .Some(a) && a.index==i {
+        if a.axis==39 { bank=a.value }
+        if a.axis==40 { curve=a.value }
+        if a.axis==41 { yaw=a.value }
+        if a.axis==42 { pitch=a.value }
+        if a.axis==43 { shift=a.value }
+    }
+    if e.flow {
+        v.text("overlap","LENS ALIGNMENT",hint)
+        if s.analysis.is_none() && !s.selecting {
+            v.row("align",ui.Box {gap:8.0}) { v =>
+                tool(mut v,"match","Match movie…",116.0,false,.MatchSeam)
+                tool(mut v,"load-seam","Load match…",116.0,false,.Asset {kind:.Seam})
+            }
+            v.text("fit","Use the same trim, view and speed.",hint)
+        }
+        tool(mut v,"before","Before match   M",240.0,s.inspection.mode==UNMATCHED,.Inspect {mode:UNMATCHED})
+        slider(mut v,41,"Seam yaw",yaw,-1.0,1.0)
+        slider(mut v,42,"Seam pitch",pitch,-1.0,1.0)
+        slider(mut v,43,"Seam shift · this shot",shift,-0.5,0.5)
+        tool(mut v,"keep-seam","Reuse yaw and pitch for this camera",240.0,false,.RememberSeam)
+    }
+    if !e.heading.is_empty() {
+        let mode=heading_level(e.heading)
+        let name=if mode==4 {"Ride"} else {"Smooth"}
+        v.text("motion-status",if e.level==mode { "Matched heading  ·  $name" } else { "$name heading  ·  inactive" },hint)
+        tool(mut v,"clear-heading","Remove matched motion",240.0,false,.ClearHeading)
+    }
+    if !s.timeline.lens_trims.is_empty() {
+        tool(mut v,"clear-seam","Clear project seam defaults (${s.timeline.lens_trims.len()})",240.0,false,.ClearTrims)
+    }
+    if s.timeline.output.format==3 { return }
+    v.row("preset",ui.Box {align:.Center,justify:.SpaceBetween}) { v =>
+        v.text("head","GYRO VIEW",hint)
+        tool(mut v,"save-view","Save view",108.0,false,.FileView {save:true,motion:false})
+    }
+    v.row("recall",ui.Box {gap:8.0}) { v =>
+        tool(mut v,"angle","Apply angle…",116.0,false,.FileView {save:false,motion:false})
+        tool(mut v,"path","Apply path…",116.0,false,.FileView {save:false,motion:true})
+    }
+    slider(mut v,39,"Auto bank",bank,0.0,100.0)
+    slider(mut v,40,"Lens curvature",curve,0.0,100.0)
+}
+
+
+priv fn start_match(mut s:Studio,temp:str,file:str) -> std.sys.IoChild
+    needs {std.sys.Process} fails {Issue,std.sys.IoError} {
+    if s.analysis.is_some() || s.selecting || !can_pick(s) { fail .Frame }
+    let (i,_)=cursor(s)
+    let p=alignment_shot(s.timeline,i)?
+    if !p.edit.flow { fail .Alignment }
+    let output="$temp/alignment-${std.perf.now_ns()}.json"
+    let cmd=std.sys.command(std.sys.Process.self_path()?)
+    cmd.args=["match-stdin",file.clone(),output.clone()]
+    let child=spawn_analysis(cmd,p)?
+    s.analysis=.Some(Analysis {root:s.folder.root.clone(),revision:s.timeline.revision,index:i,output,seam:true})
+    s.notice="Matching lens overlap  ·  shot ${i+1}…"
+    move child
+}
+
+priv fn accept_match(mut s:Studio,task:Analysis) needs {std.sys.Fs,std.sys.Stdio,std.sys.Process}
+    fails {Issue,std.sys.IoError,std.json.Bad} {
+    let i=task.index
+    let path=std.json.encode(task.output)
+    let a=std.json.decode<Alignment>(read_json(task.output)?)?
+    let op="{\"op\":\"alignment\",\"index\":$i,\"path\":$path}"
+    let t=save_sequence(task.root,"studio","{\"revision\":${task.revision},\"ops\":[$op]}")?
+    let name="Seam-${pad(i+1,2)}-r${t.revision}.json"
+    refresh(mut s,move t)?
+    write_new("${task.root}/$name",std.json.encode(a)) catch {
+        std.sys.IoError {..} => { s.notice="Matched · could not save profile";return }
+        Issue.Output => { s.notice="Matched · profile unavailable";return }
+        _ => ?
+    }
+    s.notice=if a.heading.is_empty() { "Seam · $name" } else { "Seam + motion · $name" }
+}

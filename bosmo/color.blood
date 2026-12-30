@@ -1,0 +1,128 @@
+namespace bosmo
+
+pub struct Cube {
+    pub size: u64 = 0
+    pub low: Vec<f32> = [0.0, 0.0, 0.0]
+    pub high: Vec<f32> = [1.0, 1.0, 1.0]
+    pub values: Vec<f32> = [0.0, 0.0, 0.0, 0.0]
+}
+
+pub fn parse_cube(data: str) -> Cube fails { Issue } {
+    let cube = Cube { values: [] }
+    for line in data.lines() {
+        let end = line.find("#") ?? line.len()
+        let words = std.text.split_whitespace(line[0..end])
+        if words.is_empty() || words[0] == "TITLE" { continue }
+        if words[0] == "LUT_3D_SIZE" {
+            if words.len() != 2 || cube.size > 0 { fail .Project }
+            cube.size = std.num.parse_u64(words[1]) ?? 0
+            if cube.size < 2 || cube.size > 129 { fail .Project }
+            continue
+        }
+        let low = words[0] == "DOMAIN_MIN"
+        let high = words[0] == "DOMAIN_MAX"
+        let begin: u64 = if low || high { 1 } else { 0 }
+        if begin == 0 && cube.values.len() >= 4*cube.size*cube.size*cube.size { fail .Project }
+        if words.len() != begin + 3 { fail .Project }
+        for i in 0..3 {
+            let v = (std.num.parse_f64(words[i + begin]) catch { _ => fail .Project }).to_f32()
+            if !std.f32.is_finite(v) { fail .Project }
+            if low { cube.low[i] = v } else if high { cube.high[i] = v } else { cube.values.push(v) }
+        }
+        if !low && !high { cube.values.push(0.0) }
+    }
+    let n = cube.size
+    if n < 2 || cube.values.len() != 4*n*n*n { fail .Project }
+    for i in 0..3 { if cube.low[i] >= cube.high[i] { fail .Project } }
+    cube
+}
+
+pub fn grade_params(mut p: Vec<f32>, e: Edit, cube: Cube) {
+    let ev = e.grade[0]
+    let warm = e.grade[3] * 0.003
+    let tint = e.grade[4] * 0.003
+    for channel in [warm, -tint, -warm] {
+        let gain = if e.input == 0 {
+            (1.0 + channel) * std.f32.exp2(ev / 2.2)
+        } else { std.f32.exp2(ev + 2.0 * channel) }
+        p.push(gain)
+    }
+    p.push(1.0 + e.grade[1] / 100.0)
+    p.push(1.0 + e.grade[2] / 100.0)
+    p.push(e.grade[5] / 100.0)
+    p.push(e.grade[6] / 100.0)
+    p.push(e.input.to_f32())
+    p.push(e.tone[0] * 0.0025)
+    p.push(e.tone[1] * 0.0025)
+    p.push(std.f32.exp2(-e.tone[2] / 100.0))
+    p.push(e.tone[3] * 0.01)
+    let (s, c) = std.f32.sin_cos(e.tone[4] * RAD)
+    p.push(s)
+    p.push(c)
+    p.push(e.strength / 100.0)
+    p.push(cube.size.to_f32())
+    for x in cube.low { p.push(x) }
+    p.push(0.0)
+    for i in 0..3 { p.push((cube.size.to_f32() - 1.0) / (cube.high[i] - cube.low[i])) }
+    p.push(0.0)
+}
+
+pub fn color_source() -> str {
+    """
+    #include <metal_stdlib>
+    using namespace metal;
+    inline float3 plane(device const float4* table,uint i,uint n,float3 f) {
+        return mix(mix(table[i].xyz,table[i+1].xyz,f.x),mix(table[i+n].xyz,table[i+n+1].xyz,f.x),f.y);
+    }
+    inline float3 transform(float3 rgb,constant float4* p,device const float4* lut) {
+        uint n=uint(p[20].w);
+        if (n>1) {
+            float3 pos=clamp((rgb-p[21].xyz)*p[22].xyz,0.f,float(n-1));
+            uint3 cell=min(uint3(pos),uint3(n-2));
+            float3 frac=pos-float3(cell);
+            uint i=cell.x+n*(cell.y+n*cell.z);
+            rgb=mix(rgb,mix(plane(lut,i,n,frac),plane(lut,i+n*n,n,frac),frac.z),p[20].z);
+        }
+        if (p[18].w!=0.f) {
+            float3 linear=p[18].w==2.f?
+                select(pow(max((rgb+0.055f)/1.055f,0.f),float3(2.4f)),rgb/12.92f,rgb<=0.04045f):
+                select(pow(max((rgb+0.099f)/1.099f,0.f),float3(1.f/0.45f)),rgb/4.5f,rgb<0.081f);
+            rgb=linear*p[17].xyz;
+        }
+        #ifdef COMPILED_GRADE
+        float peak=max3(rgb.x,rgb.y,rgb.z);
+        float knee=1.f-p[23].z;
+        if(p[23].z>0.f && peak>knee) {
+            float excess=peak-knee;
+            rgb*=(knee+excess/(1.f+excess/p[23].z))/peak;
+        }
+        #endif
+        if(p[18].w!=0.f) {
+            rgb=select(1.099f*pow(max(rgb,0.f),float3(0.45f))-0.099f,4.5f*rgb,rgb<0.018f);
+        } else { rgb*=p[17].xyz; }
+        rgb=(rgb-0.45f)*p[17].w+0.45f;
+        float y=saturate(dot(rgb,float3(0.2126f,0.7152f,0.0722f))), z=1.f-y;
+        float l=y+y*z*(z*p[18].y+y*p[18].z)+p[19].x*z*z*z+p[19].y*y*y*y;
+        float sat=p[18].x*(1.f+p[19].w*(1.f-saturate(max3(rgb.x,rgb.y,rgb.z)-min3(rgb.x,rgb.y,rgb.z))));
+        float3 v=rgb-y, axis=float3(0.57735026f);
+        float3 chroma=v*p[20].y+cross(axis,v)*p[20].x+axis*dot(axis,v)*(1.f-p[20].y);
+        float3 graded=saturate(chroma*sat+l);
+        return p[19].z==1.f?graded:pow(graded,float3(p[19].z));
+    }
+    #ifndef COMPILED_GRADE
+    inline float3 grade(float3 rgb,constant float4* p,device const float4* lut) {
+        #if defined(SEQUENCE) && !defined(DELIVERY)
+        if(p[2].w==5.f) return saturate(rgb);
+        #endif
+        return transform(rgb,p,lut);
+    }
+    #endif
+
+    """
+}
+
+test "cube requires a complete three dimensional grid" {
+    assert (try parse_cube("LUT_3D_SIZE 2\n0 0 0")).is_err()
+    let c = parse_cube("TITLE Demo\nLUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1")?
+    assert c.values.len() == 32
+}

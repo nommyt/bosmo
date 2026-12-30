@@ -1,0 +1,52 @@
+Package {
+    name: "bosmo"
+    src: "bosmo"
+    entry: "bosmo.main"
+    caps: [.Fs, .Process, .Clock, .Env, .Stdio, .Scheduler]
+    deps: [
+        Dep { name: "proto", source: .Blood }
+        Dep { name: "math", source: .Blood }
+        Dep { name: "objc", allow_ffi: true }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "MTLTextureDescriptor", "texture2DDescriptorWithPixelFormat:width:height:mipmapped:",
+            "setUsage:", "setStorageMode:", "newTextureWithDescriptor:offset:bytesPerRow:",
+            "minimumLinearTextureAlignmentForPixelFormat:",
+            "AVAudioPlayer", "alloc", "initWithContentsOfURL:error:", "play", "pause",
+            "isPlaying", "duration", "setCurrentTime:", "currentTime", "setVolume:",
+            "NSOpenPanel", "openPanel", "setCanChooseFiles:", "setCanChooseDirectories:",
+            "setAllowsMultipleSelection:", "setCanCreateDirectories:", "setDirectoryURL:",
+            "setPrompt:", "runModal", "URLs", "path", "CFStringGetCString",
+            "NSAlert", "new", "setMessageText:", "setAccessoryView:", "addButtonWithTitle:",
+            "NSTextField", "textFieldWithString:", "setFrame:", "stringValue", "window", "setInitialFirstResponder:",
+            "CTFontCreateWithName", "CFAttributedStringCreate", "CTLineCreateWithAttributedString",
+            "CTLineGetTypographicBounds", "CTLineDraw", "CGColorSpaceCreateDeviceGray", "CGBitmapContextCreate",
+            "CGContextSetGrayFillColor", "CGContextFillRect", "CGContextSetTextPosition", "CGBitmapContextGetData",
+            "AVAssetWriter", "assetWriterWithURL:fileType:error:", "AVAssetWriterInput",
+            "assetWriterInputWithMediaType:outputSettings:", "setMediaTimeScale:", "setMovieTimeScale:",
+            "canAddInput:", "addInput:", "AVAssetWriterInputPixelBufferAdaptor",
+            "assetWriterInputPixelBufferAdaptorWithAssetWriterInput:sourcePixelBufferAttributes:",
+            "startWriting", "startSessionAtSourceTime:", "endSessionAtSourceTime:", "pixelBufferPool",
+            "isReadyForMoreMediaData", "appendPixelBuffer:withPresentationTime:", "markAsFinished",
+            "cancelWriting", "finishWritingWithCompletionHandler:", "_Block_copy", "CVPixelBufferPoolCreatePixelBuffer", "usleep",
+            "NSURL", "fileURLWithPath:", "AVURLAsset", "URLAssetWithURL:options:", "tracksWithMediaType:",
+            "count", "objectAtIndex:", "AVAssetReader", "assetReaderWithAsset:error:", "setTimeRange:",
+            "AVAssetReaderTrackOutput", "assetReaderTrackOutputWithTrack:outputSettings:", "setAlwaysCopiesSampleData:",
+            "canAddOutput:", "addOutput:", "startReading", "cancelReading", "copyNextSampleBuffer", "setTexture:atIndex:",
+            "NSNumber", "numberWithUnsignedInt:", "NSMutableDictionary", "dictionary", "setObject:forKey:",
+            "CFRelease", "CMSampleBufferGetImageBuffer", "CMSampleBufferGetPresentationTimeStamp",
+            "CVPixelBufferGetPixelFormatType", "CVPixelBufferGetWidth", "CVPixelBufferGetHeight",
+            "CVMetalTextureCacheCreate", "CVMetalTextureCacheCreateTextureFromImage", "CVMetalTextureGetTexture",
+            "MTLCreateSystemDefaultDevice", "NSString", "stringWithUTF8String:", "newCommandQueue",
+            "newLibraryWithSource:options:error:", "newFunctionWithName:", "newComputePipelineStateWithFunction:error:",
+            "threadExecutionWidth",
+            "newBufferWithBytes:length:options:", "newBufferWithLength:options:", "contents", "commandBuffer", "computeCommandEncoder",
+            "setComputePipelineState:", "setBuffer:offset:atIndex:", "setBytes:length:atIndex:",
+            "dispatchThreads:threadsPerThreadgroup:", "endEncoding", "commit", "waitUntilCompleted", "status",
+            "objc_autoreleasePoolPush", "objc_autoreleasePoolPop", "objc_release", "objc_retain", "memcpy", "memmove"
+        ]
+        macos: Link { frameworks: ["Foundation", "Metal", "AVFoundation", "CoreVideo", "CoreMedia", "CoreText", "CoreGraphics"] }
+    }
+}

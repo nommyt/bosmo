@@ -1,0 +1,164 @@
+namespace bosmo
+
+/// Byte ranges for atom payloads. Container sizes and offsets are untrusted.
+@derive(Copy)
+priv struct Atom { kind: u32, start: u64, end: u64 }
+
+priv fn atom(data: [u8], pos: u64, end: u64) -> Atom fails { Issue } {
+    if pos > end || end - pos < 8 || pos > data.len() || data.len() - pos < 8 { fail .Container }
+    let length = std.bytes.load_u32_be(data, pos).to_u64()
+    let header: u64 = 8
+    if length == 1 {
+        if data.len() - pos < 16 { fail .Container }
+        length = std.bytes.load_u64_be(data, pos + 8)
+        header = 16
+    } else if length == 0 {
+        length = end - pos
+    }
+    if length < header || length > end - pos { fail .Container }
+    Atom { kind: std.bytes.load_u32_be(data, pos + 4), start: pos + header, end: pos + length }
+}
+
+priv fn find_atom(data: [u8], parent: Atom, kind: u32) -> Atom fails { Issue } {
+    let pos = parent.start
+    while pos < parent.end {
+        let item = atom(data, pos, parent.end)?
+        if item.kind == kind { return item }
+        pos = item.end
+    }
+    fail .Container
+}
+
+priv fn number(data: [u8], item: Atom, at: u64) -> u32 fails { Issue } {
+    let len = item.end - item.start
+    if at > len || len - at < 4 { fail .Container }
+    std.bytes.load_u32_be(data, item.start + at)
+}
+
+priv fn read_at(fd: std.os.Fd, at: u64, length: u64, mut bytes: std.bytes.Bytes)
+    needs { std.sys.Fs } fails { Issue, std.sys.IoError } {
+    let done: u64 = 0
+    while done < length {
+        let n = std.sys.Fs.read_at(fd, at + done, length - done, mut bytes)?
+        if n == 0 { fail .Container }
+        done += n
+    }
+}
+
+priv fn movie(fd: std.os.Fd, size: u64) -> std.bytes.Bytes
+    needs { std.sys.Fs } fails { Issue, std.sys.IoError } {
+    let pos: u64 = 0
+    let data = std.bytes.Bytes.new()
+    while pos < size {
+        data.clear()
+        read_at(fd, pos, std.num.min(16, size - pos), mut data)?
+        let item = atom(data.view_of(), 0, size - pos)?
+        if item.kind == 0x6d6f6f76 { // moov
+            let length = item.end - item.start
+            if length > 64_000_000 { fail .Container }
+            data.clear()
+            read_at(fd, pos + item.start, length, mut data)?
+            return data
+        }
+        pos += item.end
+    }
+    fail .Container
+}
+
+@derive(Copy, std.Json)
+pub struct Video {
+    pub width: u64
+    pub height: u64
+    pub rate: Rate
+    pub frames: u64
+    pub audio: bool = false
+    pub lenses: u64 = 1
+}
+
+pub struct Source {
+    pub video: Video
+    pub metadata: std.bytes.Bytes
+}
+
+priv fn samples(fd: std.os.Fd, size: u64, data: [u8], table: Atom, frames: u64)
+    -> std.bytes.Bytes needs { std.sys.Fs } fails { Issue, std.sys.IoError } {
+    let sizes = find_atom(data, table, 0x7374737a)? // stsz
+    let chunks = find_atom(data, table, 0x73747363)? // stsc
+    let offsets = find_atom(data, table, 0x636f3634) ?? find_atom(data, table, 0x7374636f)?
+    let wide = offsets.kind == 0x636f3634
+    let count = number(data, sizes, 8)?.to_u64()
+    // Osmo writes one DJMD sample per chunk. Refuse to apply a different
+    // layout to these offsets, even if the frame count happens to match.
+    if count != frames || count > 2_000_000 || number(data, offsets, 4)?.to_u64() != count ||
+        number(data, chunks, 4)? != 1 || number(data, chunks, 8)? != 1 ||
+        number(data, chunks, 12)? != 1 { fail .Motion }
+    let fixed = number(data, sizes, 4)?.to_u64()
+    let bytes = std.bytes.Bytes.with_capacity(std.num.min(16_000_000, count * 1000))
+    for i in 0..count {
+        let n = if fixed > 0 { fixed } else { number(data, sizes, 12 + i * 4)?.to_u64() }
+        let pos = if wide {
+            let hi = number(data, offsets, 8 + i * 8)?.to_u64()
+            hi * 4294967296 + number(data, offsets, 12 + i * 8)?.to_u64()
+        } else { number(data, offsets, 8 + i * 4)?.to_u64() }
+        if n == 0 || pos > size || n > size - pos || n > 128_000_000 - bytes.len() { fail .Motion }
+        read_at(fd, pos, n, mut bytes)?
+    }
+    bytes
+}
+
+priv fn inspect(fd: std.os.Fd, size: u64, data: [u8]) -> Source
+    needs { std.sys.Fs } fails { Issue, std.sys.IoError } {
+    let pos: u64 = 0
+    let video = Video { width: 0, height: 0, rate: Rate { num: 0, den: 1 }, frames: 0, lenses: 0 }
+    let metadata: Option<Atom> = .None
+    while pos < data.len() {
+        let track = atom(data, pos, data.len())?
+        pos = track.end
+        if track.kind != 0x7472616b { continue }
+        let media = find_atom(data, track, 0x6d646961)?
+        let info = find_atom(data, media, 0x6d696e66)?
+        let table = find_atom(data, info, 0x7374626c)?
+        let desc = find_atom(data, table, 0x73747364)?
+        let kind = number(data, desc, 12)?
+        if kind == 0x646a6d64 && metadata.is_none() { metadata = .Some(table) }
+        if kind == 0x6d703461 { video.audio = true }
+        if kind != 0x68766331 && kind != 0x68657631 && kind != 0x61766331 { continue }
+        let header = find_atom(data, media, 0x6d646864)?
+        let timing = find_atom(data, table, 0x73747473)?
+        let dim = number(data, desc, 40)?
+        let width = (dim >> 16).to_u64()
+        let height = (dim & 65535).to_u64()
+        if header.start == header.end { fail .Container }
+        let rate = Rate {
+            num: number(data, header, if data[header.start] == 1 { 20 } else { 12 })?
+            den: number(data, timing, 12)?
+        }
+        let frames = number(data, timing, 8)?.to_u64()
+        if frames == 0 || number(data, timing, 4)? != 1 || rate.den == 0 ||
+            rate.fps() < 1.0 || rate.fps() > 240.0 { fail .Timing }
+        if width < 16 || height < 16 || width > 16384 || height > 8192 { fail .Container }
+        if video.lenses > 0 && (width != video.width || height != video.height ||
+            rate != video.rate || frames != video.frames) { fail .Timing }
+        video.width = width
+        video.height = height
+        video.frames = frames
+        video.rate = rate
+        video.lenses += 1
+    }
+    if video.lenses != 2 || video.width != video.height { fail .Lens }
+    let .Some(table) = metadata else { fail .Motion }
+    Source { video, metadata: samples(fd, size, data, table, video.frames)? }
+}
+
+pub fn open_osv(path: str) -> Source needs { std.sys.Fs } fails { Issue, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer { std.sys.Fs.close(move fd) ?? () }
+    let size = std.sys.Fs.size(fd)?
+    let moov = movie(fd, size)?
+    inspect(fd, size, moov.view_of())?
+}
+
+test "container rejects truncated extended sizes and lengths past the parent" {
+    assert (try atom([0, 0, 0, 1, 0, 0, 0, 0], 0, 16)).is_err()
+    assert (try atom([0, 0, 0, 9, 0, 0, 0, 0], 0, 8)).is_err()
+}

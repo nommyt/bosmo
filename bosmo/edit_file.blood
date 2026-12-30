@@ -1,0 +1,77 @@
+namespace bosmo
+
+priv fn export_name(root:str,revision:u64) -> str needs { std.sys.Fs } fails { std.sys.IoError,Issue } {
+    for i in 1..10001 {
+        let name=if i==1 { "Bosmo-$revision.mp4" } else { "Bosmo-$revision-$i.mp4" }
+        if !std.sys.Fs.exists("$root/$name")? { return name }
+    }
+    fail .Output
+}
+
+priv fn title_dialog(value:str) -> str needs { Metal,Av,Panels } fails { Issue } {
+    let pool=Metal.push()
+    defer Metal.pop(pool)
+    let alert=Panels.alert(Panels.alert_type())
+    defer Metal.release(alert)
+    Panels.message(alert,ns(c"Caption text"))
+    let field=provide { std.mem.Arena } {
+        let p=std.ffi.CStr.from_str(value) catch { _ => fail .Project }
+        Panels.text_field(Panels.field_type(),ns(p))
+    }
+    Panels.field_frame(field,Rect { w:360.0,h:56.0 })
+    Panels.accessory(alert,field)
+    let _=Panels.add_button(alert,ns(c"Apply"))
+    let _=Panels.add_button(alert,ns(c"Cancel"))
+    Panels.initial(Panels.dialog(alert),field)
+    if Panels.modal(alert)!=1000 { return "" }
+    let data=Vec.filled<u8>(1601,0)
+    if Av.utf8(Panels.field_text(field),mut data.view_of_mut(),1601,0x08000100u32)==0 { fail .Project }
+    let n=for j in 0..data.len() { if data[j]==0 { break j } } else { data.len() }
+    let text=std.text.from_utf8_slice(data.slice(0,n).view_of()) catch { _ => fail .Project }
+    text.trim()
+}
+
+priv fn put_title(s:Studio,text:str) -> str {
+    let rows=s.timeline.captions
+    if cue_at(rows,s.frame) is .Some(i) {
+        let cue=rows[i].clone()
+        cue.text=text.clone()
+        return "{\"op\":\"caption\",\"from\":${cue.start},\"cue\":${std.json.encode(cue)}}"
+    }
+    let stop=for row in rows { if row.start>s.frame { break row.start } } else { total(s.spans) }
+    let end=std.num.min(std.num.min(total(s.spans),stop),s.frame+std.f64.round(2.0*s.timeline.rate.value()).to_u64())
+    let cue=Caption { start:s.frame,end,text:text.clone() }
+    "{\"op\":\"caption\",\"cue\":${std.json.encode(cue)}}"
+}
+
+priv fn asset_op(s:Studio,kind:AssetAction,path:str) -> str fails { Issue } {
+    let file=std.json.encode(path)
+    let (i,_)=cursor(s)
+    match kind {
+        .Music => "{\"op\":\"add_audio\",\"path\":$file,\"start\":${s.frame.to_f64()/s.timeline.rate.value()}}"
+        .Captions => "{\"op\":\"import_srt\",\"path\":$file}"
+        .Recording => "{\"op\":\"relink\",\"index\":$i,\"source\":$file}"
+        .Seam => "{\"op\":\"alignment\",\"index\":$i,\"path\":$file}"
+        .Default => fail .Usage
+        .Reference => fail .Usage
+    }
+}
+
+priv fn edit_file(mut s:Studio,c:Control) -> bool
+    needs { Av,Panels,Metal,std.sys.Fs,std.sys.Process,std.sys.Stdio } fails { Issue,std.sys.IoError,std.json.Bad } {
+    let op=if c is .Asset {kind} {
+        let chosen=select_files(true,s.folder.root,false,false,false,kind)?
+        if chosen.is_empty() { return false }
+        asset_op(s,kind,chosen[0])?
+    } else {
+        let value=if cue_at(s.timeline.captions,s.frame) is .Some(i) { s.timeline.captions[i].text.clone() } else { "" }
+        let text=title_dialog(value)?
+        if text.is_empty() || text==value { return false }
+        put_title(s,text)
+    }
+    let t=save_sequence(s.folder.root,"studio","{\"revision\":${s.timeline.revision},\"ops\":[$op]}")?
+    refresh(mut s,move t)?
+    if c is .Asset {kind:.Music} { s.lane=s.timeline.music.len()-1 }
+    if c is .Asset {kind:.Seam} { s.notice="Applied seam match" }
+    true
+}

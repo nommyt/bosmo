@@ -1,0 +1,131 @@
+/// Data-only Rosmo packs. The first line is a bounded manifest. The payload
+/// is interpreted only after checking capability, byte count and digest.
+namespace bosmo
+
+@derive(std.Json)
+priv struct PackHeader { api:u64,capability:str,name:str,bytes:u64,sha256:str }
+
+priv fn pack_hash(data:[u8]) -> str { std.enc.hex_32(std.crypto.sha256(data)) }
+
+priv fn unpack(raw:[u8],kind:str) -> [u8] from { raw } fails { Issue } {
+    let i:u64=0
+    while i<raw.len() && i<4096 && raw[i]!='\n' { i+=1 }
+    if i>=4096 || i>=raw.len() { fail .Project }
+    let h=std.json.decode_bytes<PackHeader>(raw[0..i]) catch { _ => fail .Project }
+    let blob=raw[i+1..raw.len()]
+    if h.api!=1 || h.capability!=kind || h.name.is_empty() || h.name.len()>96 ||
+       h.bytes!=blob.len() || h.sha256!=pack_hash(blob) { fail .Project }
+    for j in 0..h.name.len() {
+        let b=h.name.byte(j)
+        if b<32 || b==127 || (b==194 && j+1<h.name.len() && h.name.byte(j+1)<160) { fail .Project }
+    }
+    blob
+}
+
+priv const LOOK_KIND:str="color.look.v1"
+
+priv fn neutral_bands() -> Vec<Vec<f32>> { Palette {}.bands }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct LookColor {
+    input:u64=0
+    profile:u64=0
+    mix:f32=100.0
+    shoulder:f32=0.0
+    low:f32=0.0
+    high:f32=0.0
+    bands:Vec<Vec<f32>> = neutral_bands()
+}
+
+@derive(std.Json)
+priv struct PortableLook {
+    color:LookColor=LookColor { mix:0.0 }
+    grade:Vec<f32>
+    tone:Vec<f32>
+    strength:f32
+    cube:Option<str> = .None
+}
+
+// The portable format accepts a narrower range than a Bosmo project.
+priv fn portable_settings(pack:PortableLook) -> Look fails { Issue } {
+    let c=pack.color
+    let color=Palette { profile:c.profile,mix:c.mix,shoulder:c.shoulder,low:c.low,high:c.high,bands:c.bands.clone() }
+    check_palette(color)?
+    if c.input>2 || pack.grade.len()!=7 || pack.tone.len()!=5 ||
+        !(pack.strength>=0.0 && pack.strength<=100.0) { fail .Project }
+    for i in 0..7 {
+        if !(std.f32.abs(pack.grade[i])<=if i==0 { 3.0 } else { 100.0 }) { fail .Project }
+    }
+    for i in 0..5 {
+        if !(std.f32.abs(pack.tone[i])<=if i==4 { 180.0 } else { 100.0 }) { fail .Project }
+    }
+    Look { lut:"",strength:pack.strength,input:c.input,color,grade:pack.grade.clone(),tone:pack.tone.clone() }
+}
+
+priv fn pack_folder(output:str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir=std.path.parent(output) ?? "."
+    std.sys.Fs.resolve(if dir.is_empty() { "." } else { dir })?
+}
+
+// Publish a complete file through an exclusive link on the same volume.
+// Concurrent writers can never expose a partially written LUT.
+priv fn publish_pack(path:str,header:str,body:str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let temp=std.r#test.TempDir.new_in(pack_folder(path)?,"bosmo-pack")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let file=temp.join("data")?
+    let fd=std.sys.Fs.open(file,.CreateNew)?
+    defer { std.sys.Fs.close(move fd) ?? () }
+    if !header.is_empty() { std.sys.Fs.write_all(fd,"$header\n")? }
+    std.sys.Fs.write_all(fd,body)?
+    std.sys.Fs.link_os(std.path.OsPath.from_str(file),std.path.OsPath.from_str(path))?
+}
+
+priv fn save_portable_look(e:Edit,output:str) -> str needs { std.sys.Fs } fails { Issue,std.sys.IoError } {
+    let c=e.color
+    let pack=PortableLook {
+        color:LookColor { input:e.input,profile:c.profile,mix:c.mix,shoulder:c.shoulder,low:c.low,high:c.high,bands:c.bands.clone() }
+        grade:e.grade.clone(),tone:e.tone.clone(),strength:e.strength
+    }
+    let _=portable_settings(pack)?
+    if !e.lut.is_empty() {
+        let text=read_cube_file(e.lut,80000000)?
+        let _=parse_cube(text)?
+        pack.cube=.Some(text)
+    }
+    let body=std.json.encode(pack)
+    if body.len()>=100000000 { fail .Output }
+    let head=std.json.encode(PackHeader {
+        api:1,capability:LOOK_KIND,name:"Color preset",bytes:body.len(),sha256:pack_hash(body)
+    })
+    publish_pack(output,head,body)?
+    head
+}
+
+priv fn load_portable_look(path:str,folder:str) -> Look needs { std.sys.Fs } fails { Issue,std.sys.IoError } {
+    let fd=std.sys.Fs.open(path,.Read)?
+    defer { std.sys.Fs.close(move fd) ?? () }
+    let size=std.sys.Fs.size(fd)?
+    if size>=100004096 { fail .Project }
+    let raw=std.bytes.Bytes.with_capacity(size)
+    read_at(fd,0,size,mut raw)?
+    let body=unpack(raw.view_of(),LOOK_KIND)?
+    let pack=std.json.decode_bytes<PortableLook>(body) catch { _ => fail .Project }
+    let look=portable_settings(pack)?
+    if pack.cube is .Some(text) {
+        if text.len()>=80000000 { fail .Project }
+        let _=parse_cube(text)?
+        let root=local_metadata(folder)?
+        let cache="$root/luts"
+        if std.sys.Fs.exists(cache)? && !(std.sys.Fs.stat(cache)?.kind is .Dir) { fail .Project }
+        std.sys.Fs.make_dir_all(cache)?
+        let name="$cache/${pack_hash(text)}.cube"
+        if std.sys.Fs.exists(name)? {
+            if !(std.sys.Fs.stat(name)?.kind is .File) || read_cube_file(name,80000000)?!=text { fail .Project }
+        } else {
+            publish_pack(name,"",text)?
+        }
+        look.lut=name
+    }
+    look
+}

@@ -1,0 +1,292 @@
+namespace bosmo
+
+/// At most two streams paint the timeline. The caller keeps the shared overlap
+/// surface alive until both slots are retired. A slow shot retains one
+/// pair of source samples and does not estimate flow for it twice.
+priv linear struct Stream {
+    index: u64
+    revision: u64
+    tweak: Option<Adjustment> = .None
+    clip: Clip
+    edit: Edit
+    table: Cube
+    program:Vec<f32>
+    reader: Option<Reader>
+    gpu: Gpu
+    next: u64
+    held: Option<Pair> = .None
+    primed:bool=false
+    refresh_shot:bool=false
+}
+
+@derive(Copy)
+priv struct Pair { a: Handle,b: Handle }
+
+priv fn drop_pair(p: Option<Pair>) needs { Av } {
+    if p is .Some(pair) { Av.release(pair.a); Av.release(pair.b) }
+}
+
+priv fn retire(move slot: Option<Stream>) needs { Av,Metal } {
+    match move slot {
+        .None => ()
+        .Some(s) => {
+            let Stream { reader,gpu,held,.. } = move s
+            drop_pair(held)
+            close_reader(move reader)
+            Gpu.close(move gpu)
+        }
+    }
+}
+
+priv struct Canvas {
+    w: u64,h: u64,preview: bool,layer: Handle
+    title: Option<TitlePatch> = .None
+    camera: Option<Camera> = .None
+    display: Option<Handle> = .None
+    meter: Option<Meter> = .None
+    tweak: Option<Adjustment> = .None
+    inspection: Inspection = Inspection {}
+}
+
+priv fn active_adjustment(c:Canvas,index:u64) -> Option<Adjustment> {
+    if c.tweak is .Some(a) && a.index==index { .Some(a) } else { .None }
+}
+
+// A change of exposure or profile on a blade edit should not interrupt
+// either sensor or reset its seam history. Keep the LUT and shader
+// variant stable, then refresh only the derived color table at the cut.
+priv fn same_setup(a: Shot,b: Shot) -> bool {
+    let x = a.project.edit
+    let y = b.project.edit
+    let (first,_)=grade_variant(x)
+    let (second,_)=grade_variant(y)
+    a.project.source==b.project.source && a.project.frames==b.project.frames &&
+        a.rate==b.rate && x.flow==y.flow && x.lut==y.lut && first==second
+}
+
+priv fn shares_video(a: Shot,b: Shot) -> bool {
+    a.join.frames==0 && a.project.edit.end==b.project.edit.start && same_setup(a,b)
+}
+
+priv fn close_reader(move value: Option<Reader>) needs { Av,Metal } {
+    match move value {
+        .None => ()
+        .Some(r) => Reader.close(move r)
+    }
+}
+
+priv fn run_end(t: Timeline,index: u64,last: u64) -> u64 {
+    let stop=last
+    for j in index+1..t.clips.len() {
+        if !shares_video(t.clips[j-1],t.clips[j]) { break }
+        stop=t.clips[j].project.edit.end-1
+    }
+    stop
+}
+
+priv fn handoff(mut from: Option<Stream>,mut to: Option<Stream>,t: Timeline,i: u64,requests:std.sync.Channel<DecoderWork>)
+    needs { Metal,Av } {
+    // Recycle calibration, gyro, LUT and pipelines on a jump within the
+    // same recording. A dissolve already occupies the next slot. In that
+    // case the outgoing slot can serve the shot after the dissolve.
+    let next = if t.clips[i].join.frames==0 { i+1 } else { i+2 }
+    match from.take() {
+        .None => ()
+        .Some(s) => {
+            if next>=t.clips.len() || !same_setup(t.clips[i],t.clips[next]) {
+                s.gpu.layer=.None
+                s.gpu.title=.None
+                let _=enqueue(requests,.Retire {stream:move s})
+                return
+            }
+            if next!=i+1 || s.edit.end!=t.clips[next].project.edit.start {
+                drop_pair(s.held.take())
+                if s.reader.take() is .Some(reader) {
+                    let _=enqueue(requests,.Close {reader:move reader})
+                }
+                s.gpu.history=false
+                s.gpu.reuse=false
+            }
+            s.gpu.title=.None
+            s.index = next
+            // Different shots often have equal project revision numbers.
+            // Reload the incoming edit exactly once on first use.
+            s.refresh_shot=true
+            if next==i+1 { retire(std.mem.replace(mut to,.Some(move s))) }
+            else { retire(std.mem.replace(mut from,.Some(move s))) }
+        }
+    }
+}
+
+priv fn open_stream(t: Timeline, index: u64, first: u64, last: u64, target: Canvas) -> Stream
+    needs { std.sys.Fs,Metal,Av } fails { std.sys.IoError,Issue } {
+    let size:u64=if target.preview {target.w*target.h*4} else {0}
+    let s=open_shot(t.clips[index],index,first,run_end(t,index,last),target.preview,size,active_adjustment(target,index))?
+    s.gpu.layer=.Some(target.layer)
+    settings(mut s.edit,t.output)
+    move s
+}
+
+priv fn open_shot(shot:Shot,index:u64,first:u64,last:u64,preview:bool,size:u64,tweak:Option<Adjustment>) -> Stream
+    needs { std.sys.Fs,Metal,Av } fails { std.sys.IoError,Issue } {
+    let clip = load_selected(shot.project.source,.Some(shot.project.edit.level))?
+    validate(shot.project,clip.video.frames)?
+    if clip.video.rate!=shot.rate || first>last || last>=clip.video.frames { fail .Timing }
+    let e = shot.project.edit.clone()
+    if tweak is .Some(a) { tune(mut e,a) }
+    let table = read_table(e)?
+    let program = grade_program(e,table)
+    let code = "#define NATIVE 1\n#define SEQUENCE 1\n"
+    if !preview { code.push("#define DELIVERY 1\n") }
+    code.push(projection_source(e.flow,!program.is_empty()))
+    let reader = native_reader(shot.project.source,clip.video,first,last-first+1)?
+    errdefer Reader.close(move reader)
+    let g = make_gpu(code,4,size,table.values,e.flow,program,true)?
+    Stream { index,revision:shot.project.revision,tweak,clip,edit:e,table,program,reader:.Some(move reader),gpu:move g,next:first }
+}
+
+priv fn advance(mut s: Stream, frame: u64) -> Pair needs { Av } fails { Issue } {
+    if s.next==frame+1 && s.held is .Some(pair) { return pair }
+    if s.next>frame { fail .Timing }
+    let .Some(reader)=s.reader else { fail .Reader }
+    while s.next<=frame {
+        drop_pair(s.held)
+        s.held = .None
+        let .Some(a) = Av.next(reader.left) else { fail .Sample }
+        let .Some(b) = Av.next(reader.right) else { Av.release(a); fail .Sample }
+        s.held = .Some(Pair { a,b })
+        s.next += 1
+    }
+    let .Some(pair) = s.held else { fail .Sample }
+    pair
+}
+
+@derive(Copy)
+priv struct Address { index: u64,frame: u64,last: u64,layer: Layer }
+
+priv fn reusable_pair(primed:bool,history:bool,held:bool,next:u64,frame:u64) -> bool {
+    (primed || history) && held && next==frame+1
+}
+
+priv fn project_sample(mut slot: Option<Stream>,t: Timeline,pos: Address,canvas: Canvas,
+    planes: [Handle],mut pixels: [u8]) needs { Metal,Av,std.sys.Fs } fails { Issue,std.sys.IoError } {
+    if slot is .Some(current) {
+        if current.index!=pos.index { retire(slot.take()) }
+    }
+    let s = match slot.take() {
+        .Some(old) => move old
+        .None => open_stream(t,pos.index,pos.frame,pos.last,canvas)?
+    }
+    errdefer retire(.Some(move s))
+    if canvas.preview || s.refresh_shot {
+        let tweak=active_adjustment(canvas,pos.index)
+        let revision=t.clips[pos.index].project.revision
+        if s.refresh_shot || s.tweak!=tweak || s.revision!=revision {
+            // Reuse the decoder, held image and optical flow during a drag.
+            // Changing between direct and compiled color uses a different
+            // Metal entry point and requires rebuilding the stream once.
+            let e=t.clips[pos.index].project.edit.clone()
+            if tweak is .Some(a) { tune(mut e,a) }
+            settings(mut e,t.output)
+            let program=grade_program(e,s.table)
+            if program.is_empty()!=s.gpu.grading.is_none() {
+                let fresh=open_stream(t,pos.index,pos.frame,pos.last,canvas)?
+                retire(.Some(std.mem.replace(mut s,move fresh)))
+            } else {
+                if s.gpu.grading is .Some(g) && !same_program(s.program,program) {
+                    update_grade(s.gpu.queue,g.pipe,s.gpu.table,g.source,program)?
+                    s.program=move program
+                }
+                s.edit=e
+                s.revision=revision
+                s.tweak=tweak
+                s.refresh_shot=false
+            }
+        }
+    }
+    prepare_path(mut s.clip.path,s.clip.cam.poses,.Some(s.edit.level))
+    if s.reader.is_none() {
+        let last=run_end(t,pos.index,pos.last)
+        let r=native_reader(t.clips[pos.index].project.source,s.clip.video,pos.frame,last-pos.frame+1)?
+        close_reader(std.mem.replace(mut s.reader,.Some(move r)))
+        s.next=pos.frame
+    }
+    // A worker result is valid only for the precise held pair. A skipped
+    // first frame must start with an empty temporal prior, like a cold seek.
+    let reuse=reusable_pair(s.primed,s.gpu.history,s.held.is_some(),s.next,pos.frame)
+    s.primed=false
+    let previous = if s.held.is_some() { s.next-1 } else { pos.frame }
+    let pair = advance(mut s,pos.frame)?
+    s.gpu.reuse = reuse
+    s.gpu.title=canvas.title
+    // During a camera gesture keep the shot's grade, gravity, projection
+    // and effects. In an overlap only the selected incoming layer moves.
+    // Override just the camera. A full edit can own a recording's worth
+    // of follow samples and gyro corrections, even on a short trim.
+    let draft:Option<Camera> = if canvas.camera is .Some(view) && pos.layer.side!=1 {
+        .Some(output_camera(t.clips[pos.index].project.edit,t.output.format,view))
+    } else { .None }
+    let args=layer_constants(s.clip.cam,s.clip.path,s.edit,pos.frame,s.clip.video.width,
+        canvas.preview,s.table,pos.layer,previous,canvas.inspection.mode,draft)
+    if canvas.preview { inspect_params(mut args,canvas.inspection,pos.layer.side) }
+    let .Some(reader)=s.reader else { fail .Reader }
+    s.gpu.display=canvas.display
+    s.gpu.meter=canvas.meter
+    reader.paint(mut s.gpu,pair.a,pair.b,planes,pos.frame,mut pixels,args,canvas.w,canvas.h)?
+    s.gpu.display=.None
+    s.gpu.meter=.None
+    retire(std.mem.replace(mut slot,.Some(move s)))
+}
+
+priv fn address(t: Timeline, spans: [Span], i: u64, f: u64, end: u64, layer: Layer) -> Address {
+    let span = spans[i]
+    let shot = t.clips[i]
+    Address { index:i,frame:shot.sample(f-span.start,t.rate),
+        last:shot.sample(std.num.min(end,span.end)-1-span.start,t.rate),layer }
+}
+
+priv fn outgoing(span: Span,f: u64) -> Layer {
+    let start = span.end-span.overlap
+    if f<start { return Layer {} }
+    let phase = (f-start+1).to_f32()/(span.overlap+1).to_f32()
+    Layer { kind:span.kind,phase,side:1 }
+}
+
+priv fn composite(mut a: Option<Stream>, mut b: Option<Stream>, t: Timeline, spans: [Span], i: u64,
+    f: u64, end: u64, canvas: Canvas, planes: [Handle], mut pixels: [u8])
+    needs { std.sys.Fs,Av,Metal } fails { Issue,std.sys.IoError } {
+    let layer = outgoing(spans[i],f)
+    project_sample(mut a,t,address(t,spans,i,f,end,layer),canvas,planes,mut pixels)?
+    if layer.side==0 { return }
+    layer.side = 2
+    project_sample(mut b,t,address(t,spans,i+1,f,end,layer),canvas,planes,mut pixels)?
+}
+
+test "blade continuity depends on the shader and LUT, not the selected grade" {
+    let t = Timeline { clips:[demo_shot()] }
+    t.split(0,130)?
+    let a = t.clips[0]
+    let b = t.clips[1].clone()
+    b.volume = 20.0
+    b.project.edit.camera.pitch = -15.0
+    assert shares_video(a,b)
+    b.project.edit.grade[0] += 0.1
+    assert !shares_video(a,b)
+    b.project.edit.input=0
+    assert shares_video(a,b)
+    b.project.edit.lut="new.cube"
+    assert !shares_video(a,b)
+    b.project.edit.lut=""
+    b.project.edit.input=1
+    b.project.edit.grade[0]=0.0
+    b.project.edit.flow=true
+    assert !shares_video(a,b)
+    b.project.edit.flow=false
+    b.project.edit.start+=1
+    assert !shares_video(a,b)
+    t.clips[0].join = Join { kind:"dissolve",frames:5 }
+    assert !shares_video(t.clips[0],t.clips[1])
+    let spans = t.plan()?
+    assert outgoing(spans[0],114).side==0
+    assert outgoing(spans[0],117).phase==0.5
+}

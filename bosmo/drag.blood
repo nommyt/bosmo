@@ -1,0 +1,109 @@
+namespace bosmo
+
+@derive(Copy)
+priv enum PartKind { Key,Sound,Title }
+
+@derive(Copy)
+priv struct Part {
+    kind:PartKind
+    index:u64
+    key:u64=0
+    origin:u64
+    at:u64
+    length:u64=0
+}
+
+priv fn slide_frame(origin:u64,delta:f32,lo:u64,hi:u64) -> u64 {
+    std.num.clamp(origin.to_f64()+std.f64.round(delta.to_f64()),lo.to_f64(),hi.to_f64()).to_u64()
+}
+
+// Anchor every move to the original pointer location, even while playing.
+// The canvas draws the draft. Only the final mouse-up can change history.
+priv fn ruler_drag(s:Studio,scale:f32,x:f32,y:f32,dx:f32,ratio:f32,finish:bool) -> Control {
+    let n=total(s.spans)
+    let t=s.timeline
+    let at=std.num.min(n-1,std.f32.floor(std.num.max(0.0,x/scale)).to_u64())
+    let delta=if std.f32.abs(dx)<3.0 { 0.0 } else { dx/scale }
+    if y>=12.0 && y<=26.0 && t.output.format!=3 {
+        if cue_at(t.captions,at) is .Some(j) {
+            let cue=t.captions[j]
+            let prev=if j>0 { t.captions[j-1].end } else { 0 }
+            let next=if j+1<t.captions.len() { std.num.min(n,t.captions[j+1].start) } else { n }
+            let length=cue.end-cue.start
+            if cue.end<=next && std.f32.abs(dx)>=3.0 {
+                let frame=slide_frame(cue.start,delta,prev,next-length)
+                return .Slide {part:Part {kind:.Title,index:j,origin:cue.start,at:frame,length},finish}
+            }
+        }
+    }
+    if y>=76.0 && y<=90.0 && !t.music.is_empty() {
+        let fps=t.rate.value()
+        for turn in 0..t.music.len() {
+            let j=(s.lane+t.music.len()-turn)%t.music.len()
+            let m=t.music[j]
+            let second=x.to_f64()/scale.to_f64()/fps
+            if second<m.start || second>=m.start+m.duration { continue }
+            if std.f32.abs(dx)<3.0 { break }
+            let origin=std.num.min(n-1,std.f64.round(m.start*fps).to_u64())
+            let frame=slide_frame(origin,delta,0,n-1)
+            let length=std.f64.round(m.duration*fps).to_u64()
+            return .Slide {part:Part {kind:.Sound,index:j,origin,at:frame,length},finish}
+        }
+    }
+    if y>=37.0 && y<=57.0 {
+        let best:Option<Part> = .None
+        let distance:f32=8.0
+        for i in 0..s.spans.len() {
+            let span=s.spans[i]
+            if x+distance<span.start.to_f32()*scale || x-distance>span.end.to_f32()*scale { continue }
+            let shot=t.clips[i]
+            let e=shot.project.edit
+            for k in e.keys {
+                if k.frame<e.start || k.frame>=e.end { continue }
+                let origin=span.start+local_frame(shot,k.frame,t.rate)
+                let gap=std.f32.abs(origin.to_f32()*scale-x)
+                if gap>=distance { continue }
+                distance=gap
+                let frame=slide_frame(origin,delta,span.start,span.end-1)
+                best=.Some(Part {kind:.Key,index:i,key:k.frame,origin,at:frame})
+            }
+        }
+        if best is .Some(part) { return .Slide {part,finish} }
+    }
+    .Seek {ratio}
+}
+
+priv fn slide_op(s:Studio,p:Part) -> str fails { Issue } {
+    if p.at>=total(s.spans) { fail .Frame }
+    let t=s.timeline
+    let i=p.index
+    match p.kind {
+        .Title => {
+            if i>=t.captions.len() { fail .Frame }
+            let cue=t.captions[i].clone()
+            if cue.start!=p.origin { fail .Revision }
+            cue.end=p.at+(cue.end-cue.start)
+            cue.start=p.at
+            "{\"op\":\"caption\",\"from\":${p.origin},\"cue\":${std.json.encode(cue)}}"
+        }
+        .Sound => {
+            if i>=t.music.len() { fail .Frame }
+            let time=p.at.to_f64()/t.rate.value()
+            "{\"op\":\"audio\",\"lane\":$i,\"settings\":{\"start\":$time}}"
+        }
+        .Key => {
+            if i>=s.spans.len() || p.at<s.spans[i].start || p.at>=s.spans[i].end { fail .Frame }
+            let shot=t.clips[i]
+            let target=shot.sample(p.at-s.spans[i].start,t.rate)
+            let keys=shot.project.edit.keys
+            let key=for k in keys { if k.frame==p.key { break k } } else { fail .Frame }
+            for k in keys {
+                if k.frame==p.key || k.frame<shot.project.edit.start || k.frame>=shot.project.edit.end { continue }
+                if k.frame==target || s.spans[i].start+local_frame(shot,k.frame,t.rate)==p.at { fail .Timing }
+            }
+            key.frame=target
+            let patch=Changes {revision:shot.project.revision,remove:[p.key],keys:[key]}
+            "{\"op\":\"shot\",\"index\":$i,\"changes\":${std.json.encode(patch)}}"
+        }
+    }
+}

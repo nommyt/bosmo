@@ -1,0 +1,150 @@
+namespace bosmo
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Effect {
+    pub kind: str
+    pub start: u64
+    pub end: u64
+    pub strength: f32 = 100.0
+    pub shape: str = "pulse"
+}
+
+@derive(Copy)
+pub struct Layer {
+    pub kind: u64 = 0
+    pub phase: f32 = 0.0
+    pub side: u64 = 0
+}
+
+@derive(Copy)
+pub struct LensView {
+    pub camera: Camera
+    pub curvature: f32
+    pub action: f32
+}
+
+priv fn effect_id(kind: str) -> u64 {
+    match kind {
+        "whip_left" => 12
+        "whip_right" => 13
+        "roll_left" => 14
+        "roll_right" => 15
+        "punch_in" => 16
+        "pull_wide" => 17
+        "tiny_planet" => 18
+        "sky_tunnel" => 19
+        "planet_twist" => 20
+        "tunnel_twist" => 21
+        _ => 0
+    }
+}
+
+priv fn check_effects(list: [Effect], frames: u64) fails { Issue } {
+    if list.len()>256 { fail .Project }
+    let end: u64 = 0
+    for fx in list {
+        if fx.start < end || fx.end > frames || fx.end <= fx.start || fx.end-fx.start<3 ||
+           !(fx.strength>=0.0 && fx.strength<=100.0) || effect_id(fx.kind)==0 ||
+           !(fx.shape=="pulse" || fx.shape=="enter" || fx.shape=="exit" || fx.shape=="hold") { fail .Project }
+        end = fx.end
+    }
+}
+
+priv fn ease(x: f32) -> f32 {
+    let t = std.num.clamp(x,0.0,1.0)
+    t*t*(3.0-2.0*t)
+}
+
+pub fn Layer.mix(a: Layer) -> f32 {
+    if a.kind==16 || a.kind==17 { return ease(5.0*a.phase-2.0) }
+    if a.kind>=12 { return ease(3.0*a.phase-1.0) }
+    a.phase
+}
+
+priv fn affect(mut l: LensView, kind: u64, w: f32, format: u64) {
+    if w<=0.0 { return }
+    if kind>=18 {
+        let pole: f32 = if kind==19 || kind==21 { 90.0 } else { -90.0 }
+        l.camera.pitch += (pole-l.camera.pitch)*w
+        if kind>=20 { l.camera.roll += 180.0*w }
+        let target = 4.0*std.f32.atan2(if format==0 { 32.0/9.0 } else { 2.0 },1.0)/RAD
+        l.camera.fov += (target-l.camera.fov)*w
+        l.curvature += (1.0-l.curvature)*w*(2.0-w)
+        l.action *= 1.0-w
+    } else {
+        match kind {
+            12 => l.camera.yaw = angle(l.camera.yaw-135.0*w)
+            13 => l.camera.yaw = angle(l.camera.yaw+135.0*w)
+            14 => l.camera.roll -= 90.0*w
+            15 => l.camera.roll += 90.0*w
+            16 => l.camera.fov = std.num.max(1.0,l.camera.fov*(1.0-0.55*w))
+            17 => l.camera.fov += std.num.max(0.0,176.0-l.camera.fov)*w
+            _ => ()
+        }
+    }
+}
+
+pub fn Edit.lens(e: Edit, path: Path, frame: u64, layer: Layer,draft:Option<Camera> = .None) -> LensView {
+    let k = e.curvature
+    let l = LensView { camera:e.view(path,frame,draft),curvature:k,
+        action:if e.format==0 && e.action { k*k } else { 0.0 } }
+    if e.format==3 { return l }
+    for fx in e.effects {
+        if frame<fx.start { break }
+        if frame>=fx.end { continue }
+        let t = (frame-fx.start).to_f32()/(fx.end-fx.start-1).to_f32()
+        let w = match fx.shape {
+            "enter" => ease(t)
+            "exit" => ease(1.0-t)
+            "hold" => 1.0
+            _ => ease(std.num.min(t,1.0-t)*2.5)
+        }
+        affect(mut l,effect_id(fx.kind),w*fx.strength/100.0,e.format)
+        break
+    }
+    if layer.kind>=12 {
+        let kind = layer.kind
+        let t = layer.phase
+        if layer.side==2 {
+            t = 1.0-t
+            if kind<18 { kind = kind ^ 1 }
+        }
+        let w = if kind<14 { ease(t)*(360.0/135.0) } else if kind<16 { ease(t)*4.0 }
+            else if kind<18 { ease(t*1.5) } else { ease(t*2.25) }
+        affect(mut l,kind,w,e.format)
+    }
+    l
+}
+
+pub fn LensView.radius(l: LensView) -> f32 {
+    let (s,c) = std.f32.sin_cos(l.camera.fov*RAD*0.5)
+    s/(c+l.curvature)
+}
+
+/// Sample the virtual camera at the adjacent source instants, keeping
+/// physical IMU attitude fixed. No integration across a cut or held key.
+priv fn shutter(mut p: Vec<f32>, pose: math.Quat, e: Edit, path: Path, i: u64, layer: Layer, radius: f32) {
+    if e.blur==0 || e.end<=e.start+1 { return }
+    let lo = if i>e.start { i-1 } else { i }
+    let hi = if i+1<e.end { i+1 } else { i }
+    if lo>=hi || discontinuity(e.keys,lo,hi) { return }
+    let a = e.lens(path,lo,layer)
+    let b = e.lens(path,hi,layer)
+    let qa = pose.mul(a.camera.orientation())
+    let qb = pose.mul(b.camera.orientation())
+    let duration: f32 = match e.blur { 1=>0.25, 2=>0.5, _=>1.0 }
+    let scale = duration/(hi-lo).to_f32()
+    for unit in [math.Vec3.X,math.Vec3.Y,math.Vec3.Z] {
+        let va = qa.mul_vec3(unit)
+        let vb = qb.mul_vec3(unit)
+        let fixed = unit.y==1.0 || e.format==3
+        let m = if fixed { scale } else { scale*a.radius()/radius }
+        let n = if fixed { scale } else { scale*b.radius()/radius }
+        for d in [vb.x*n-va.x*m,vb.y*n-va.y*m,vb.z*n-va.z*m] {
+            p.push(d)
+            if std.f32.abs(d)>0.000001 { p[107]=1.0 }
+        }
+        p.push(0.0)
+    }
+}

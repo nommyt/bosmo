@@ -1,0 +1,116 @@
+namespace bosmo
+
+// Measure the two real lens samples at the final cut in four times as
+// many directions as the coarse solver and twice the fine grid. Do not grade or reframe here.
+// The last channel probes the blend shoulders, which are not the center
+// samples the cut optimizer selected.
+priv const SEAM_SAMPLES:u64 = 4096
+
+priv fn review_source() -> str {
+    let code = "#define NATIVE 1\n#define stitch render_view\n"
+    code.push(projection_source(true,false))
+    code.push("\n")
+    code.push("""
+    #undef stitch
+    inline float gap(SENSORS src, constant float4 *p, float3 b, float3 shift) {
+        return luma(src,p,normalize(b-shift),0)-luma(src,p,normalize(b+shift),1);
+    }
+    kernel void stitch(SENSORS src [[texture(0)]],device float4* dst [[buffer(1)]],
+                       constant float4 *p [[buffer(2)]],device const float4* field [[buffer(4)]],
+                       uint i [[thread_position_in_grid]]) {
+        float angle=(float(i)+0.5f)*(6.283185307f/4096.f);
+        float3 d=float3(cos(angle),0.f,sin(angle));
+        float4 flow=lookup_ring(field,d);
+        float3 shift=float3(-d.z*flow.z,flow.x,d.x*flow.z);
+        float3 point=d*sqrt(1.f-flow.y*flow.y);
+        point.y=flow.y;
+        float raw=gap(src,p,point,0.f);
+        float warped=gap(src,p,point,shift);
+        float bias=2.f*flow.w;
+        float3 edge=float3(0.f,0.005f,0.f);
+        float band=0.5f*(abs(gap(src,p,normalize(point-edge),shift)-bias)+
+                         abs(gap(src,p,normalize(point+edge),shift)-bias));
+        dst[i]=255.f*abs(float4(raw,warped,warped-bias,band));
+    }
+    """)
+    code
+}
+
+@derive(std.Json,Copy)
+priv struct SeamRow {
+    frame:u64
+    raw_mae:f64
+    warped_mae:f64
+    balanced_mae:f64
+    shoulder_mae:f64
+    p95:f32
+}
+
+priv fn gap_sample(bytes:[u8],at:u64) -> f32 fails { Issue } {
+    let v=std.f32.from_bits(std.bytes.load_u32_le(bytes,at))
+    if !(v>=0.0 && v<=512.0) { fail .Surface }
+    v
+}
+
+priv fn seam_row(frame:u64,bytes:[u8]) -> SeamRow fails { Issue } {
+    if bytes.len()!=SEAM_SAMPLES*16 { fail .Surface }
+    let raw:f64=0.0
+    let warped:f64=0.0
+    let corrected:f64=0.0
+    let band:f64=0.0
+    let residuals=Vec.with_capacity<u32>(SEAM_SAMPLES)
+    for i in 0..SEAM_SAMPLES {
+        let at=i*16
+        let residual=gap_sample(bytes,at+8)?
+        raw+=gap_sample(bytes,at)?.to_f64()
+        warped+=gap_sample(bytes,at+4)?.to_f64()
+        corrected+=residual.to_f64()
+        band+=gap_sample(bytes,at+12)?.to_f64()
+        // Non-negative finite floats are ordered by their bit patterns.
+        residuals.push(std.f32.to_bits(residual))
+    }
+    residuals.sort()
+    let n=SEAM_SAMPLES.to_f64()
+    SeamRow {frame,raw_mae:raw/n,warped_mae:warped/n,balanced_mae:corrected/n,
+        shoulder_mae:band/n,p95:std.f32.from_bits(residuals[SEAM_SAMPLES*95/100])}
+}
+
+priv fn measure_seams(project:Project,clip:Clip,args:Vec<str>,offset:u64) -> Vec<SeamRow>
+    needs { Metal,Av } fails { Issue } {
+    if args.len()>offset+2 { fail .Usage }
+    let start=if args.len()>offset { integer(args[offset])? } else { project.edit.start }
+    if start<project.edit.start || start>=project.edit.end { fail .Frame }
+    let available=project.edit.end-start
+    let count=if args.len()>offset+1 { integer(args[offset+1])? } else { std.num.min(18,available) }
+    if count==0 || count>1800 || count>available { fail .Frame }
+    let pool=Metal.push()
+    defer Metal.pop(pool)
+    let reader=native_reader(project.source,clip.video,start,count)?
+    defer Reader.close(move reader)
+    let bytes=Vec.filled<u8>(SEAM_SAMPLES*16,0)
+    let g=gpu(review_source(),4,bytes.len(),[0.0],true,[])?
+    defer Gpu.close(move g)
+    let rows=Vec.with_capacity<SeamRow>(count)
+    // Sensor-space diagnostics use only the relative IMU pose for flow
+    // transport. Never require a particular output heading to be cached.
+    let e=Edit { start,end:start+count,flow:true,level:0 }
+    let lut=Cube {}
+    for i in 0..count {
+        let frame=start+i
+        let p=constants(clip.cam,clip.path,e,frame,clip.video.width,true,lut)
+        reader.draw(mut g,[],frame,mut bytes.view_of_mut(),p,SEAM_SAMPLES,1)?
+        let row=seam_row(frame,bytes.view_of())?
+        rows.push(row)
+    }
+    rows
+}
+
+priv fn review_seams(project:Project,clip:Clip,args:Vec<str>,offset:u64)
+    needs { Metal,Av,std.sys.Stdio } fails { Issue,std.sys.IoError } {
+    let rows=measure_seams(project,clip,args,offset)?
+    let worst:u64=0
+    for i in 1..rows.len() {
+        if rows[i].balanced_mae>rows[worst].balanced_mae { worst=i }
+    }
+    print_line("{\"samples_per_frame\":$SEAM_SAMPLES,\"flow_enabled\":${project.edit.flow},\"worst_frame\":${rows[worst].frame},\"frames\":${std.json.encode(rows)}}")?
+}

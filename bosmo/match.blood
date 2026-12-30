@@ -1,0 +1,249 @@
+/// Rosmo tracking.embedding.v1. The pack is data only. Its declared size,
+/// digest and all folded weights are checked before allocating GPU resources.
+namespace bosmo
+
+priv fn weights(raw: [u8]) -> [u8] from { raw } fails { Issue } {
+    let blob=unpack(raw,"tracking.embedding.v1")?
+    if blob.len()!=40928 { fail .Project }
+    for j in 0..10232 {
+        if !(std.f32.abs(std.f32.from_bits(std.bytes.load_u32_le(blob,j*4)))<=10000.0) { fail .Project }
+    }
+    blob
+}
+
+priv linear struct Matcher {
+    queue: Handle
+    pipeline: Handle
+    model: Handle
+    result: Handle
+}
+
+priv fn matcher(file: str) -> Matcher needs { std.sys.Fs, Metal } fails { Issue,std.sys.IoError } {
+    let fd=std.sys.Fs.open(file,.Read)?
+    defer { std.sys.Fs.close(move fd) ?? () }
+    let n=std.sys.Fs.size(fd)?
+    if n>=46000 { fail .Project }
+    let raw=std.bytes.Bytes.with_capacity(n)
+    read_at(fd,0,n,mut raw)?
+    let blob=weights(raw.view_of())?
+    let pool=Metal.push()
+    defer Metal.pop(pool)
+    let .Some(device)=Metal.device() else { fail .Codec }
+    defer Metal.release(device)
+    let code=match_kernel()
+    let text=provide { std.mem.Arena } {
+        let source=std.ffi.CStr.from_str(code) catch { _ => fail .Codec }
+        Metal.text(Metal.string(),source)
+    }
+    let .Some(lib)=Metal.compile(device,text,.None,.None) else { fail .Codec }
+    defer Metal.release(lib)
+    let pipeline=build_kernel(lib,device,c"embed")?
+    errdefer Metal.release(pipeline)
+    let .Some(queue)=Metal.queue(device) else { fail .Codec }
+    errdefer Metal.release(queue)
+    let .Some(model)=Metal.buffer(device,40928,0) else { fail .Codec }
+    errdefer Metal.release(model)
+    let _=Metal.upload(Metal.data(model),blob,40928)
+    let .Some(result)=Metal.buffer(device,RANGE_PATCHES*RANGE_WIDTH*4,0) else { fail .Codec }
+    Matcher { queue,pipeline,model,result }
+}
+
+priv fn close_matcher(move m: Matcher) needs { Metal } {
+    let Matcher { queue,pipeline,model,result }=move m
+    Metal.release(queue)
+    Metal.release(pipeline)
+    Metal.release(model)
+    Metal.release(result)
+}
+
+priv fn proxy_file(master: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    for ext in ["LRF","lrf"] {
+        let proxy=std.path.with_extension(master,ext) ?? ""
+        if !proxy.is_empty() && std.sys.Fs.exists(proxy)? && std.sys.Fs.stat(proxy)?.kind is .File { return proxy }
+    }
+    master.clone()
+}
+
+priv fn evaluate(m: Matcher,planes: [Handle],p: [f32]) -> Vec<f32> needs { Av,Metal } fails { Issue } {
+    let .Some(cmd)=Metal.command(m.queue) else { fail .Codec }
+    let .Some(enc)=Metal.compute(cmd) else { fail .Codec }
+    Metal.bind(enc,m.pipeline)
+    Metal.attach(enc,m.model,0,0)
+    Metal.attach(enc,m.result,0,1)
+    Metal.constants(enc,p,p.len()*4,2)
+    for i in 0..4 {
+        let .Some(tex)=Av.texture(planes[i]) else { Metal.end(enc); fail .Surface }
+        Av.bind(enc,tex,i)
+    }
+    let extended=p[64]>0.0
+    let n:u64=if extended { RANGE_PATCHES } else { 25 }
+    let size=n*(if extended { RANGE_WIDTH } else { 24 })
+    Metal.dispatch(enc,Size { x:256*n,y:1 },Size { x:256,y:1 })
+    Metal.end(enc)
+    Metal.commit(cmd)
+    Metal.wait(cmd)
+    if Metal.status(cmd)!=4 { fail .Codec }
+    let features=Vec.filled<f32>(size,0.0)
+    let _=Metal.read_features(mut features.view_of_mut(),Metal.data(m.result),size*4)
+    features
+}
+
+/// Read either the two 10-bit OSV surfaces or the two halves of an 8-bit
+/// camera proxy. No 360 panorama or RGB image crosses the CPU boundary.
+priv fn infer(m: Matcher, r: Reader, proxy: bool, c: Clip, f: u64, guide: Guide, spacing: f32,
+    search_step:f32=0.0)
+    -> Vec<f32> needs { Av,Metal } fails { Issue } {
+    let token=Metal.push()
+    defer Metal.pop(token)
+    let .Some(a)=Av.next(r.left) else { fail .Sample }
+    defer Av.release(a)
+    let p=Vec.with_capacity<f32>(68)
+    p.push(guide.height*RAD*guide.aspect/16.0)
+    p.push(guide.height*RAD/16.0)
+    p.push(spacing)
+    p.push(if proxy { 1.0 } else { 0.0 })
+    let q=c.path.pose(c.cam,f,2).mul(Camera { yaw:guide.pan,pitch:guide.tilt }.orientation())
+    basis(mut p,q)
+    basis(mut p,c.cam.left.rotation)
+    basis(mut p,c.cam.right.rotation)
+    lens_params(mut p,c.cam.left)
+    lens_params(mut p,c.cam.right)
+    p.push(search_step)
+    p.push(guide.aspect)
+    p.push(0.0)
+    p.push(0.0)
+    if proxy {
+        let image=timed_image(a,r.rate,f)?
+        let w=Av.width(image)
+        let h=Av.height(image)
+        if Av.format(image)!=NV12 || w!=2*h || h<64 { fail .Sample }
+        let y=pixel_plane(r.cache,image,w,h,0,true)?
+        defer Av.release(y)
+        let uv=pixel_plane(r.cache,image,w,h,1,true)?
+        defer Av.release(uv)
+        return evaluate(m,[y,uv,y,uv],p)?
+    }
+    let .Some(b)=Av.next(r.right) else { fail .Sample }
+    defer Av.release(b)
+    let left=checked(a,r.side,r.rate,f)?
+    let right=checked(b,r.side,r.rate,f)?
+    let y0=plane(r.cache,left,r.side,r.side,0)?
+    defer Av.release(y0)
+    let uv0=plane(r.cache,left,r.side,r.side,1)?
+    defer Av.release(uv0)
+    let y1=plane(r.cache,right,r.side,r.side,0)?
+    defer Av.release(y1)
+    let uv1=plane(r.cache,right,r.side,r.side,1)?
+    defer Av.release(uv1)
+    evaluate(m,[y0,uv0,y1,uv1],p)?
+}
+
+priv fn similarity(a: [f32],x: u64,b: [f32],y: u64) -> f32 {
+    let score:f32=0.0
+    for i in 0..24 { score+=a[24*x+i]*b[24*y+i] }
+    std.num.clamp(score,-1.0,1.0)
+}
+
+priv fn match_kernel() -> str {
+    """
+    #include <metal_stdlib>
+    using namespace metal;
+    inline float3x3 axes(constant float4* a) {
+        return float3x3(a[0].xyz,a[1].xyz,a[2].xyz);
+    }
+    // One cooperative group per candidate. Both convolutions and the
+    // projection head share threadgroup storage. Only the embedding is stored.
+    kernel void embed(array<texture2d<float>,4> sensor [[texture(0)]],
+                      device const float* w [[buffer(0)]],device float* out [[buffer(1)]],
+                      constant float4* p [[buffer(2)]],uint id [[thread_index_in_threadgroup]],
+                      uint3 group [[threadgroup_position_in_grid]]) {
+        constexpr sampler bilinear(coord::normalized,address::clamp_to_edge,filter::linear);
+        threadgroup float3 rgb[361];
+        threadgroup float features[1936];
+        threadgroup float pooled[400];
+        threadgroup float code[24];
+        uint patch=group.x;
+        float2 grid=(float2(patch%5,patch/5)-2.f)*p[0].z;
+        bool extended=p[16].x>0.f;
+        float scale=1.f;
+        uint base=patch*(extended?48:24);
+        if(extended) {
+            grid=float2(float(patch%11)-5.f,float((patch/11)%7)-3.f);
+            grid*=16.f*p[16].x*float2(1.f/p[16].y,0.75f);
+            scale=patch<77?0.8f:(patch>=154?1.25f:1.f);
+        }
+        for(uint i=id;i<361;i+=256) {
+            uint x=i%19,y=i/19;
+            float3 v=0.f;
+            if(x>0&&x<18&&y>0&&y<18) {
+                float2 xy=((float2(x,y)-9.f)*scale+grid)*p[0].xy;
+                float3 ray=axes(p+1)*float3(xy.x,1.f,-xy.y);
+                uint j=ray.y>0.f?1:0;
+                float3 d=axes(p+4+j*3)*ray;
+                constant float4* b=p+10+j*3;
+                float r=max(length(d.xy),1e-8f);
+                float a=atan2(r,d.z), t=a*a;
+                float4 k=b[1];
+                float radius=a*(1.f+t*(k.x+t*(k.y+t*(k.z+t*(k.w+t*b[2].x)))));
+                float2 uv=clamp(b[0].zw+b[0].xy*d.xy*(radius/r),0.001f,0.999f);
+                bool proxy=p[0].w>0.f;
+                if(proxy) uv.x=(uv.x+float(j))*0.5f;
+                float f=proxy?255.f:(65535.f/256.f);
+                float l=(sensor[2*j].sample(bilinear,uv).x*f-16.f)/219.f;
+                float2 c=(sensor[2*j+1].sample(bilinear,uv).xy*f-128.f)/224.f;
+                v=saturate(float3(l+1.5748f*c.y,l-0.187324f*c.x-0.468124f*c.y,l+1.8556f*c.x));
+                v=(v-float3(0.485f,0.456f,0.406f))/float3(0.229f,0.224f,0.225f);
+            }
+            rgb[i]=v;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // Keep coarse layout and color to distinguish people wearing
+        // different jackets. Reuse the exact crop the model sees.
+        if(extended && id<20) {
+            uint width=id<16?4:8;
+            uint off=20+(id<16?4*(id%4+19*(id/4)):8*(id%2+19*((id-16)/2)));
+            float3 block=0.f;
+            for(uint j=0;j<width;j++) for(uint k=0;k<width;k++) block+=rgb[off+j*19+k];
+            block/=float(width*width);
+            if(id<16) out[base+24+id]=dot(block,float3(.213f,.715f,.072f));
+            else {
+                out[base+40+id-16]=block.r-block.g;
+                out[base+44+id-16]=block.b-block.g;
+            }
+        }
+        for(uint i=id;i<1936;i+=256) {
+            uint c=i/121,x=i%11,y=(i/11)%11;
+            float s=0.f;
+            if(x>0&&x<10&&y>0&&y<10) {
+                uint pos=2*((y-1)*19+x-1);
+                s=w[432+c];
+                for(uint k=0;k<9;k++) {
+                    uint n=c*27+k;
+                    s+=dot(rgb[pos+k/3*19+k%3],float3(w[n],w[n+9],w[n+18]));
+                }
+                s=s*clamp(s+3.f,0.f,6.f)*(1.f/6.f);
+            }
+            features[i]=s;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for(uint i=id;i<400;i+=256) {
+            uint c=i/25, pos=121*c+2*((i/5)%5*11+i%5);
+            float s=w[592+c];
+            for(uint k=0;k<9;k++) s+=features[pos+k/3*11+k%3]*w[448+c*9+k];
+            pooled[i]=max(s,0.f);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if(id<24) {
+            float x=w[10208+id];
+            for(uint k=0;k<400;k++) x+=pooled[k]*w[608+400*id+k];
+            code[id]=x;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if(id<24) {
+            float len2=0.f;
+            for(uint k=0;k<24;k++) len2+=code[k]*code[k];
+            out[base+id]=code[id]*rsqrt(max(len2,1e-24f));
+        }
+    }
+    """
+}

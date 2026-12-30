@@ -1,0 +1,74 @@
+namespace bosmo
+
+@tag("metal")
+test "Metal histogram handles transparency, mixed clipping and a cropped second pass" {
+    provide { Metal } {
+        let pool=Metal.push()
+        defer Metal.pop(pool)
+        let .Some(d)=Metal.device() else { fail Issue.Codec }
+        defer Metal.release(d)
+        let .Some(q)=Metal.queue(d) else { fail Issue.Codec }
+        defer Metal.release(q)
+        let m=meter(d,3,2)?
+        defer release_meter(.Some(m))
+        let rgba:Vec<u8>=[0,0,0,255, 255,255,255,255, 99,99,99,0,
+                          255,0,0,255, 0,255,0,255, 0,0,255,255]
+        let .Some(buf)=Metal.buffer(d,24,0) else { fail Issue.Codec }
+        defer Metal.release(buf)
+        let _=Metal.upload(Metal.data(buf),rgba.view_of(),24)
+        for i in 0..2 {
+            let .Some(cmd)=Metal.command(q) else { fail Issue.Codec }
+            let roi=m
+            roi.x=1
+            assert (try encode_histogram(cmd,buf,roi,3,2)).is_err()
+            if i==0 { roi.x=0 }
+            else { roi.y=1;roi.h=1;roi.w=2 }
+            encode_histogram(cmd,buf,roi,3,2)?
+            Metal.commit(cmd)
+            Metal.wait(cmd)
+            assert Metal.status(cmd)==4
+            let value=read_meter(roi)?
+            assert value.histogram.y[182]==1 && value.histogram.y[18]==1
+            if i==0 {
+                assert value.n==5 && value.y.p50==54 && value.histogram.y[99]==0
+                assert value.clip.black==0.2 && value.clip.white==0.2
+                assert value.clip.any_high==0.8 && value.clip.any_low==0.8
+            } else {
+                assert value.n==2 && value.y.p50==18 && value.y.max==182
+                assert value.histogram.r[0]==2 && value.clip.any_low==1.0
+                assert value.clip.white==0.0 && value.clip.black==0.0
+            }
+        }
+    }
+}
+
+test "bank and lens drafts commit to the originating shot across a dissolve" {
+    let s=demo_studio()?
+    s.playing=true
+    assert cursor(s).0==1
+    for axis in 39..44 {
+        let a=Adjustment {index:0,axis,value:if axis==41 {0.42} else if axis==42 {-0.25} else if axis==43 {0.13} else {24.0}}
+        s.tweak=.Some(a)
+        let draft=s.timeline.clips[0].project.edit.clone()
+        tune(mut draft,a)
+        let op=operation(s,.CommitLens)?
+        let patch=std.json.Cursor.new(op)
+        assert patch.field("index")?.as_u64()?==0
+        change(mut s.timeline.clips[0].project,patch.field("changes")?.decode<Changes>()?)?
+        let e=s.timeline.clips[0].project.edit
+        assert e.bank==draft.bank && e.curvature==draft.curvature
+        assert e.seam_pitch==draft.seam_pitch && e.seam_yaw==draft.seam_yaw
+        assert e.seam_shift==draft.seam_shift
+    }
+    assert s.timeline.clips[0].project.edit.bank==24.0
+    assert s.timeline.clips[0].project.edit.curvature==0.24
+    assert s.timeline.clips[1].project.edit.curvature==1.0
+    assert s.timeline.clips[0].project.edit.seam_yaw==0.42
+    assert s.timeline.clips[0].project.edit.seam_pitch== -0.25
+    assert s.timeline.clips[1].project.edit.seam_pitch==0.0
+    assert s.timeline.clips[0].project.edit.seam_shift==.Some(0.13)
+    assert s.timeline.clips[1].project.edit.seam_shift.is_none()
+    assert slider_text(43,0.13)=="0.13°"
+    assert slider_text(42,-0.25)=="-0.25°"
+    assert s.playing
+}

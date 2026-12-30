@@ -1,0 +1,99 @@
+namespace bosmo
+
+// Each control submits one normal timeline operation. The command-line and
+// the desktop use the same validation, history and export snapshot.
+priv fn transitions() -> Vec<str> {
+    ["cut","dissolve","wipe","dip","dip_white","slide_left","slide_right","iris","wipe_right","wipe_down",
+        "split","diagonal","whip_left","whip_right","spin_left","spin_right","zoom_in","zoom_out","planet","tunnel"]
+}
+
+priv fn ramps() -> Vec<str> { ["ramp_up","ramp_down","highlight","rush","montage","pulse"] }
+priv fn title_looks() -> Vec<str> { ["box","outline","yellow","title","mono"] }
+
+priv fn music_edit(s:Studio,action:MusicAction,value:f64) -> str fails { Issue } {
+    let j=s.lane
+    if j>=s.timeline.music.len() { fail .Frame }
+    let m=s.timeline.music[j]
+    let at=s.frame.to_f64()/s.timeline.rate.value()
+    let field=match action {
+        .Bed => "\"role\":\"music\""
+        .Voice => "\"role\":\"voice\""
+        .Keep => "\"role\":\"keep\""
+        .Volume => "\"volume\":${std.num.clamp(value,0.0,200.0)}"
+        .Place => "\"start\":$at"
+        .Mute => "\"muted\":${!m.muted}"
+        .FadeIn => "\"fade_in\":${std.num.clamp(value,0.0,std.num.max(0.0,m.duration-m.fade_out))}"
+        .FadeOut => "\"fade_out\":${std.num.clamp(value,0.0,std.num.max(0.0,m.duration-m.fade_in))}"
+        .Split => return "{\"op\":\"split_audio\",\"frame\":${s.frame},\"lane\":$j}"
+        .Remove => return "{\"op\":\"remove_audio\",\"lane\":$j}"
+        .TrimEnd => {
+            let length=at-m.start
+            if length<0.001 || length>=m.duration { fail .Timing }
+            "\"duration\":$length"
+        }
+        .TrimStart => {
+            let by=at-m.start
+            if by<=0.0 || by>=m.duration-0.001 { fail .Timing }
+            "\"offset\":${m.offset+by},\"start\":$at,\"duration\":${m.duration-by}"
+        }
+    }
+    "{\"op\":\"audio\",\"lane\":$j,\"settings\":{$field}}"
+}
+
+priv fn cue_edit(s:Studio,action:CueAction,value:u64) -> str fails { Issue } {
+    let .Some(j)=cue_at(s.timeline.captions,s.frame) else { fail .Frame }
+    let cue=s.timeline.captions[j].clone()
+    let start=cue.start
+    match action {
+        .Visibility => fail .Usage
+        .Look => {
+            let looks=title_looks()
+            if value>=looks.len() { fail .Usage }
+            cue.style.look=looks[value].clone()
+        }
+        .Size => cue.style.size=value
+        .Position => cue.style.y=value
+        .TrimStart => cue.start=s.frame
+        .TrimEnd => cue.end=s.frame+1
+        .Split => return "{\"op\":\"split_caption\",\"frame\":${s.frame},\"start\":$start}"
+        .Remove => return "{\"op\":\"remove_caption\",\"start\":$start}"
+        .ApplyStyle => return "{\"op\":\"caption_style\",\"style\":${std.json.encode(cue.style)}}"
+    }
+    "{\"op\":\"caption\",\"from\":$start,\"cue\":${std.json.encode(cue)}}"
+}
+
+priv fn join_limit(spans:[Span],i:u64) -> u64 {
+    if i+1>=spans.len() { return 0 }
+    let pre=if i>0 { spans[i-1].overlap } else { 0 }
+    let a=spans[i]
+    let b=spans[i+1]
+    std.num.min(a.end-a.start-pre,b.end-b.start-b.overlap)-1
+}
+
+priv fn composition_edit(s:Studio,c:Control) -> str fails { Issue } {
+    let (i,_)=cursor(s)
+    match c {
+        .Speed {value} => "{\"op\":\"speed\",\"index\":$i,\"speed\":$value}"
+        .Ramp {id} => {
+            let names=ramps()
+            if id>=names.len() { fail .Usage }
+            "{\"op\":\"speed_ramp\",\"index\":$i,\"preset\":\"${names[id]}\"}"
+        }
+        .JoinShot {id,frames} => {
+            let kinds=transitions()
+            if id>=kinds.len() || i+1>=s.spans.len() { fail .Frame }
+            let length=if id==0 { 0 } else { std.num.min(frames,join_limit(s.spans,i)) }
+            "{\"op\":\"transition\",\"index\":$i,\"kind\":\"${kinds[id]}\",\"frames\":$length}"
+        }
+        .Blur {id} => "{\"op\":\"motion\",\"index\":$i,\"blur\":$id}"
+        .Fx {action} => effect_op(s,action)?
+        .Resolution {id} => "{\"op\":\"output\",\"size\":$id}"
+        .MixOutput => "{\"op\":\"output\",\"audio\":${!s.timeline.output.audio}}"
+        .Duck {config} => "{\"op\":\"ducking\",\"settings\":${std.json.encode(config)}}"
+        .Gain {value} => "{\"op\":\"volume\",\"index\":$i,\"volume\":${std.num.clamp(value,0.0,200.0)}}"
+        .Music {action,value} => music_edit(s,action,value)?
+        .Cue {action:.Visibility,..} => "{\"op\":\"caption_visibility\",\"visible\":${s.timeline.hide_captions}}"
+        .Cue {action,value} => cue_edit(s,action,value)?
+        _ => fail .Usage
+    }
+}

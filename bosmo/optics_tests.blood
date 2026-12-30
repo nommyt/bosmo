@@ -1,0 +1,150 @@
+namespace bosmo
+
+test "lean support is yaw invariant, mirrored, rate independent and bounded on fast turns" {
+    for hz in [30u64,60u64] {
+        let fps=hz.to_f32()
+        let up=Vec.new<math.Vec3>()
+        let mirror=Vec.new<math.Vec3>()
+        let still=Vec.new<math.Vec3>()
+        let raw=Vec.new<f32>()
+        let weight=Vec.new<f32>()
+        for f in 0..(hz*4) {
+            let yaw=f.to_f32()/fps*1.8
+            let tilt=if f<hz { 0.0 } else { 8.0*RAD }
+            let q=math.Quat.from_rotation_z(yaw)
+            let v=q.mul(math.Quat.from_rotation_x(tilt))
+            up.push(v.conjugate().mul_vec3(math.Vec3.Z))
+            mirror.push(math.Quat.from_rotation_x(-tilt).conjugate().mul_vec3(math.Vec3.Z))
+            still.push(q.conjugate().mul_vec3(math.Vec3.Z))
+            raw.push(yaw)
+            weight.push(1.0)
+        }
+        let delta=lean_support(up,fps)
+        let rev=lean_support(mirror,fps)
+        let level=lean_support(still,fps)
+        // The 8° step has a half-height bend at its onset. Only 1 s
+        // of the symmetric 1.1 s support is present at this boundary.
+        let onset=0.375+1.375*(0.75/5.0)/1.1
+        assert std.f32.abs(delta[hz]-onset)<0.002
+        let a=window_filter(raw,weight,[],fps,2.45,0.54)
+        let b=window_filter(raw,weight,delta,fps,2.45,0.54)
+        let peak:f32=0.0
+        for f in 0..raw.len() {
+            assert delta[f]>=0.0 && delta[f]<=2.0625 && level[f]<0.00001
+            assert std.f32.abs(delta[f]-rev[f])<0.00001
+            peak=std.num.max(peak,std.f32.abs(a[f]-b[f])/RAD)
+        }
+        assert peak>1.0 && peak<=1.5001
+    }
+}
+
+@target(os: "macos")
+@tag("metal")
+test "Action and standard picking match the Metal projection across the image" {
+    provide { Metal,Av } {
+        let source="#define stitch full_view\n"
+        source.push(projection_source(false,false))
+        source.push("\n")
+        source.push("""
+        #undef stitch
+        kernel void stitch(device float4 *dst [[buffer(1)]],
+            constant float4* p [[buffer(2)]], uint2 id [[thread_position_in_grid]]) {
+            dst[id.y*uint(p[0].x)+id.x]=float4(normalize(body(id,p)),0.f);
+        }
+        """)
+        let w:u64=64
+        let h:u64=36
+        let g=gpu(source,4,w*h*16,[0.0],false,[])?
+        defer Gpu.close(move g)
+        let bytes=Vec.filled<u8>(w*h*16,0)
+        for k in [0.0f32,0.6,1.0] {
+            let l=LensView {camera:Camera { fov:155.0 },curvature:k,action:k*k}
+            let args:Vec<f32>=[64.0,36.0,0.0,1.0,0.0,2.0*l.radius()/64.0,k,l.action]
+            g.draw([0,0,0,0],mut bytes.view_of_mut(),args,w,h)?
+            for i in 0..(w*h) {
+                let x=((i%w).to_f32()+0.5)/64.0
+                let y=((i/w).to_f32()+0.5)/36.0
+                let pt=view_ray(l,0,36.0/64.0,x,y)
+                let ray=[pt.x,pt.y,pt.z]
+                for c in 0..3 {
+                    let actual=std.f32.from_bits(std.bytes.load_u32_le(bytes.view_of(),i*16+c*4))
+                    assert std.f32.abs(actual-ray[c])<0.00001
+                }
+            }
+        }
+    }
+}
+
+test "seam report keeps channels independent and measures the clipped tail" {
+    let bytes=std.buf.filled<u8>(SEAM_SAMPLES*16,0)
+    assert (try seam_row(0,std.buf.slice(bytes,0,96))).is_err()
+    for i in 0..SEAM_SAMPLES {
+        std.bytes.store_u32_le(mut bytes,i*16,std.f32.to_bits(3.0))
+        std.bytes.store_u32_le(mut bytes,i*16+4,std.f32.to_bits(2.0))
+        let v:f32=if i<256 { 16.0 } else { 0.0 }
+        std.bytes.store_u32_le(mut bytes,i*16+8,std.f32.to_bits(v))
+    }
+    let row=seam_row(87,std.buf.slice(bytes,0,SEAM_SAMPLES*16))?
+    assert row.frame==87 && row.raw_mae==3.0 && row.warped_mae==2.0
+    assert row.balanced_mae==1.0 && row.p95==16.0 && row.shoulder_mae==0.0
+    std.bytes.store_u32_le(mut bytes,16,std.f32.to_bits(-1.0))
+    assert (try seam_row(0,std.buf.slice(bytes,0,SEAM_SAMPLES*16))).is_err()
+}
+
+@target(os: "macos")
+@tag("metal")
+test "portrait writer allocates each output from the current adaptor pool" {
+    provide {std.tasks.PoolTasks, std.sys.Host,Metal,Av,Writer,objc.BlockSys,objc.DarwinBlockRuntime } {
+        let tmp=std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let pool=Metal.push()
+        defer Metal.pop(pool)
+        let file=tmp.join("pool.mp4")?
+        let rate=Rate {num:30000,den:1001}
+        let sink=start_writer(file,1080,1920,rate)?
+        errdefer abort_writer(sink)
+        let .Some(device)=Metal.device() else { fail Issue.Codec }
+        defer Metal.release(device)
+        let raw:u64=0
+        if Av.cache(.None,.None,device,.None,mut raw)!=0 || raw==0 { fail Issue.Surface }
+        let cache=Handle {raw}
+        defer Av.release(cache)
+        let g=gpu("""
+            #include <metal_stdlib>
+            using namespace metal;
+            kernel void stitch(texture2d<float,access::write> y [[texture(0)]],
+                texture2d<float,access::write> uv [[texture(1)]], uint2 p [[thread_position_in_grid]]) {
+                y.write(float4(0.5f),p);
+                if ((p.x%2+p.y%2)==0) uv.write(float4(0.5f),p/2);
+            }
+            """,4,0,[0.0],false,[])?
+        defer Gpu.close(move g)
+        let empty: Vec<u8>=[]
+        for i in 0..48 {
+            let local=Metal.push()
+            defer Metal.pop(local)
+            capacity(sink,std.perf.now_ns())?
+            let pixel=output_pixel(sink.adapter,1080,1920)?
+            defer Av.release(pixel)
+            let y=plane(cache,pixel,1080,1920,0)?
+            defer Av.release(y)
+            let uv=plane(cache,pixel,1080,1920,1)?
+            defer Av.release(uv)
+            g.dispatch([y,uv],mut empty.view_of_mut(),[0.0],1080,1920)?
+            assert Writer.send(sink.adapter,pixel,stamp(i,rate))
+        }
+        finish_writer(sink,48,rate)?
+        assert std.sys.Fs.exists(file)?
+        if std.sys.Env.var("BOSMO_TEST_TIMELINE") is .Some(root) {
+            let project=open_sequence("$root/.bosmo/timeline.json")?
+            project.output.format=1
+            project.output.size=1
+            let spans=project.plan()?
+            let movie=tmp.join("portrait.mp4")?
+            let n=std.num.min(96,total(spans))
+            let stats=sequence_picture(project,spans,0,n,.Export,movie)?
+            assert stats.frames==n && stats.width==1080 && stats.height==1920
+            assert std.sys.Fs.exists(movie)?
+        }
+    }
+}

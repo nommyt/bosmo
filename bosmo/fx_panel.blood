@@ -1,0 +1,99 @@
+namespace bosmo
+
+@derive(Copy)
+priv enum FxAction {
+    Choose {id:u64}
+    Shape {id:u64}
+    Strength {value:f32}
+    TrimStart
+    TrimEnd
+    Remove
+}
+
+priv fn fx_names() -> Vec<str> {
+    ["whip_left","whip_right","roll_left","roll_right","punch_in","pull_wide","tiny_planet","sky_tunnel","planet_twist","tunnel_twist"]
+}
+
+priv fn fx_shapes() -> Vec<str> { ["pulse","enter","exit","hold"] }
+
+priv fn effect_at(e:Edit,f:u64) -> Option<u64> {
+    for j in 0..e.effects.len() {
+        if f<e.effects[j].start { break }
+        if f<e.effects[j].end { return .Some(j) }
+    }
+    .None
+}
+
+priv fn effect_op(s:Studio,action:FxAction) -> str fails { Issue } {
+    if s.timeline.output.format==3 { fail .Unsupported }
+    let (i,f)=cursor(s)
+    let shot=s.timeline.clips[i]
+    let p=shot.project
+    let e=p.edit
+    let list=e.effects.clone()
+    if action is .Choose {id} {
+        let names=fx_names()
+        if id>=names.len() { fail .Usage }
+        if effect_at(e,f) is .Some(j) { list[j].kind=names[id].clone() }
+        else {
+            let j=for k in 0..list.len() { if list[k].start>f { break k } } else { list.len() }
+            let low=if j==0 { e.start } else { std.num.max(e.start,list[j-1].end) }
+            let high=if j==list.len() { e.end } else { std.num.min(e.end,list[j].start) }
+            let count=std.num.min(high-low,std.f64.round(shot.rate.value()).to_u64())
+            if count<3 { fail .Timing }
+            let start=std.num.min(high-count,f-std.num.min(f-low,count/2))
+            list.insert(j,Effect {kind:names[id].clone(),start,end:start+count}) catch { _ => fail .Frame }
+        }
+    } else {
+        let .Some(j)=effect_at(e,f) else { fail .Frame }
+        match action {
+            .Strength {value} => list[j].strength=std.num.clamp(value,0.0,100.0)
+            .Shape {id} => {
+                let shapes=fx_shapes()
+                if id>=shapes.len() { fail .Usage }
+                list[j].shape=shapes[id].clone()
+            }
+            .TrimStart => list[j].start=f
+            .TrimEnd => list[j].end=f+1
+            .Remove => { let _=list.remove(j) catch { _ => fail .Frame } }
+            .Choose => fail .Usage
+        }
+    }
+    let patch=Changes {revision:p.revision,effects:.Some(list)}
+    "{\"op\":\"shot\",\"index\":$i,\"changes\":${std.json.encode(patch)}}"
+}
+
+priv fn fx_tools(s:Studio,mut v:ui.View<Control>,hint:ui.StyleId) {
+    if s.timeline.output.format==3 {
+        v.text("disabled","Effects need a reframed output.",hint)
+        return
+    }
+    let (i,f)=cursor(s)
+    let e=s.timeline.clips[i].project.edit
+    let active=effect_at(e,f)
+    let kind=if active is .Some(j) { effect_id(e.effects[j].kind) } else { 0 }
+    let labels=["Whip left","Whip right","Roll left","Roll right","Punch in","Pull wide","Tiny planet","Sky tunnel","Planet twist","Tunnel twist"]
+    v.text("heading",if kind==0 {"ADD AT PLAYHEAD    ·    1s"} else {"CAMERA EFFECT"},hint)
+    for row in 0..5 {
+        v.row("pair$row",ui.Box {gap:6.0}) { v =>
+            for j in row*2..(row+1)*2 {
+                tool(mut v,"fx$j",labels[j],114.0,kind==j+12,.Fx {action:.Choose {id:j}})
+            }
+        }
+    }
+    let .Some(j)=active else { return }
+    let fx=e.effects[j]
+    v.text("frames","SOURCE   ${fx.start} – ${fx.end-1}     ·     ${fx.end-fx.start}f",hint)
+    let shapes=fx_shapes()
+    v.row("shape",ui.Box {gap:6.0}) { v =>
+        for k in 0..4 {
+            tool(mut v,"curve$k",shapes[k],54.0,shapes[k]==fx.shape,.Fx {action:.Shape {id:k}})
+        }
+    }
+    step_row(mut v,"strength","Strength    ${fx.strength.to_u64()}%",.Fx {action:.Strength {value:fx.strength-5.0}},.Fx {action:.Strength {value:fx.strength+5.0}})
+    v.row("trim",ui.Box {gap:6.0}) { v =>
+        tool(mut v,"start","Trim start",114.0,false,.Fx {action:.TrimStart})
+        tool(mut v,"end","Trim end",114.0,false,.Fx {action:.TrimEnd})
+    }
+    tool(mut v,"remove","Remove effect",234.0,false,.Fx {action:.Remove})
+}

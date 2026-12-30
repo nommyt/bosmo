@@ -1,0 +1,56 @@
+namespace bosmo
+
+@derive(std.Json)
+priv struct Playhead {
+    revision: u64
+    output_frame: u64
+    index: u64
+    frame: u64
+    camera: Camera
+    render_camera: Camera
+    render_curvature: f32
+    level: u64
+    flow: bool
+    seam_yaw: f32
+    seam_pitch: f32
+    seam_shift:f32
+    heading_level:u64
+    heading_adjustment:f32
+    bank: f32
+    side: u64
+    transition: str
+    phase: f32
+    mix: f32
+}
+
+/// Mirror the GPU's choice of source frame, portrait framing, effects,
+/// banking and transition. Incoming takes priority unless a side is named.
+priv fn playhead(t: Timeline,spans: [Span],f: u64,want: Option<u64>) -> Playhead
+    needs { std.sys.Fs } fails { Issue,std.sys.IoError } {
+    if f>=total(spans) { fail .Frame }
+    let first: u64 = 0
+    while f>=spans[first].end { first+=1 }
+    let layer = outgoing(spans[first],f)
+    let index = want ?? (first+layer.side)
+    if index<first || index>first+layer.side { fail .Frame }
+    if index>first { layer.side=2 }
+    let s = t.clips[index]
+    let frame = s.sample(f-spans[index].start,t.rate)
+    let e = s.project.edit.clone()
+    settings(mut e,t.output)
+    let path = if e.bank>0.0 {
+        let clip = load_selected(s.project.source,.Some(e.level))?
+        if s.project.frames!=clip.video.frames || s.rate!=clip.video.rate { fail .Timing }
+        clip.path
+    } else { Path { raw:[],horizon:[],smooth:[] } }
+    let l = e.lens(path,frame,layer)
+    let transition = if layer.side>0 { t.clips[first].join.kind.clone() } else { "cut" }
+    Playhead {
+        revision:t.revision,output_frame:f,index,frame,camera:e.at(frame),render_camera:l.camera
+        render_curvature:l.curvature,level:e.level,flow:e.flow,bank:e.bank
+        seam_yaw:e.seam_yaw,seam_pitch:e.seam_pitch
+        seam_shift:e.seam_shift ?? 0.0,heading_level:heading_level(e.heading)
+        heading_adjustment:e.heading_adjustment(frame)
+        transition,side:layer.side,phase:layer.phase,mix:layer.mix()
+    }
+}

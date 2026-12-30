@@ -1,0 +1,264 @@
+namespace bosmo
+
+priv fn audible(t: Timeline,n: u64) -> bool {
+    if !t.output.audio || n==0 { return false }
+    for s in t.clips { if s.has_audio && s.project.edit.audio && s.volume>0.0 { return true } }
+    for m in t.music {
+        if !m.muted && m.volume>0.0 && sample_count(m.start)<at_sample(t.rate,n) { return true }
+    }
+    false
+}
+
+// init returns a retained player. The caller releases it after the last seek.
+priv fn audio_player(file: str) -> Handle needs { Metal,Av } fails { Issue } {
+    let pool=Metal.push()
+    defer Metal.pop(pool)
+    let url=provide { std.mem.Arena } {
+        let path=std.ffi.CStr.from_str(file) catch { _ => fail .Output }
+        Av.url(Av.url_type(),ns(path))
+    }
+    let .Some(player)=Av.player(Av.allocated(Av.player_type()),url,.None) else { fail .Codec }
+    player
+}
+
+@derive(std.Json)
+priv struct MixReport {
+    seconds:f64
+    @std.Json(omit_empty: true)
+    revision:Option<u64> = .None
+    @std.Json(omit_empty: true)
+    reduction:Option<GainSummary> = .None
+    @std.Json(omit_empty: true)
+    reused_ramps:Option<u64> = .None
+}
+
+priv fn save_mix(t: Timeline,spans: [Span],file: str,monitor:bool=false,cache_dir:str="") -> MixReport
+    needs { std.sys.Fs,std.sys.Process,Metal,Av } fails { std.sys.IoError,Issue } {
+    let n=total(spans)
+    if !audible(t,n) { fail .Sample }
+    if !file.ends_with(".m4a") || std.sys.Fs.exists(file)? { fail .Output }
+    let base=std.path.parent(file) ?? "."
+    let dir=std.sys.Fs.resolve(if base.is_empty() { "." } else { base })?
+    let temp=std.r#test.TempDir.new_in(dir,"bosmo-audio")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let layer=temp.join("mix.m4a")?
+    let plan=plan_mix(t,spans,layer,cache_dir)?
+    let reused=plan.reused
+    let stride=plan.stride
+    let cmd=mix_command(move plan)
+    let log=if stride!=0 {
+        duck_mix(move cmd,t.output.ducking ?? Ducking {},stride,at_sample(t.rate,n),layer)?
+    } else {
+        let _=std.sys.Process.run(cmd) catch { _ => fail .Output }
+        GainLog {}
+    }
+    let player=audio_player(layer)?
+    defer Metal.release(player)
+    let duration=Av.duration(player)
+    if std.f64.abs(duration-n.to_f64()/t.rate.value())>0.05 { fail .Timing }
+    if monitor && stride!=0 {
+        let fd=std.sys.Fs.open("$file.gain",.CreateNew)?
+        defer { std.sys.Fs.close(move fd) ?? () }
+        let hint:Vec<u8>=[(-(log.summary.suggested_threshold_db ?? 0)).to_u8()]
+        std.sys.Fs.write_all(fd,hint.view_of())?
+        std.sys.Fs.write_all(fd,log.peaks.view_of())?
+    }
+    std.sys.Fs.link_os(std.path.OsPath.from_str(layer),std.path.OsPath.from_str(file))?
+    MixReport {seconds:duration,reduction:if stride==0 { .None } else { .Some(log.summary) },
+        reused_ramps:if cache_dir.is_empty() { .None } else { .Some(reused) }}
+}
+
+priv linear struct Listen {
+    worker: Option<std.sys.IoChild> = .None
+    player: Option<Handle> = .None
+    playing_file:str=""
+    file: str=""
+    queued:bool=false
+    serial: u64=0
+    failed: bool=false
+    silent: bool=false
+    warm: bool=false
+}
+
+priv fn release_player(p: Option<Handle>) needs { Av,Metal } {
+    if p is .Some(h) { Av.pause(h);Metal.release(h) }
+}
+
+priv fn stop_mix(move c: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    match move c {
+        .None => ()
+        .Some(job) => job.abort()
+    }
+}
+
+priv fn finish_listen(move l: Listen) needs { Av,Metal,std.sys.Process } {
+    let Listen {worker,player,..}=move l
+    stop_mix(move worker)
+    release_player(player)
+}
+
+priv fn prune_mix(path:str) needs { std.sys.Fs,std.sys.Stdio } {
+    if path.is_empty() { return }
+    for file in [path.clone(),"$path.gain"] {
+        if std.sys.Fs.exists(file) ?? false {
+            std.sys.Fs.remove(file) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("Could not prune preview mix") }
+        }
+    }
+}
+
+priv fn retire_mix(mut l:Listen) needs { Av,Metal,std.sys.Fs,std.sys.Stdio } {
+    release_player(l.player.take())
+    prune_mix(l.playing_file)
+    l.playing_file=""
+}
+
+// Keep the output clock authoritative. A late mix joins at the current
+// playhead instead of delaying video or restarting it from frame zero.
+priv fn listen(mut l: Listen,mut s: Studio,dir: str,seconds: f64,jump: bool)
+    needs { std.sys.Fs,std.sys.Process,Av,Metal,std.sys.Stdio } {
+    if s.remix {
+        s.remix=false
+        s.reduction=[]
+        s.suggested=.None
+        stop_mix(l.worker.take())
+        prune_mix(l.file)
+        l.file=""
+        l.failed=false
+        l.queued=true
+        s.mixing=false
+        s.has_audio=audible(s.timeline,total(s.spans))
+        // A knob changes gain, not timing. Keep the active file and
+        // clock until the new mix is ready. Mutes and cuts stop at once.
+        if !s.live_mix || !s.playing || s.muted || !s.has_audio { retire_mix(mut l) }
+        s.live_mix=false
+    }
+    let on=s.playing && s.has_audio && !s.muted
+    if l.worker.is_some() && poll_job(mut l.worker) is .Some(ok) {
+        s.mixing=false
+        let next:Option<Handle>=if ok { try audio_player(l.file) } else { .None }
+        retire_mix(mut l)
+        if ok {
+            l.player=next
+            l.playing_file=l.file.clone()
+            l.file=""
+            if duck_on(s.timeline) {
+                let data=std.sys.Fs.read("${l.playing_file}.gain") ?? []
+                let length=at_sample(s.timeline.rate,total(s.spans))
+                let step=peak_stride(length)
+                if data.len()==1+(length+step-1)/step {
+                    if data[0]>=6 && data[0]<=60 { s.suggested=.Some(-data[0].to_i64()) }
+                    data.consume(1)
+                    s.reduction=move data
+                }
+            }
+            if l.silent && l.player is .Some(p) { Av.volume(p,0.0) }
+        }
+        if l.player.is_none() { l.failed=true;s.notice="Mix unavailable" }
+    }
+    if l.player is .Some(p) {
+        if !on {
+            if Av.is_playing(p) { Av.pause(p) }
+        } else {
+            let playing=Av.is_playing(p)
+            if jump || !playing || std.f64.abs(Av.current(p)-seconds)>0.1 { Av.seek_time(p,seconds) }
+            if !playing && seconds<Av.duration(p) && !Av.play(p) {
+                s.notice="Audio device unavailable"
+                l.failed=true
+                release_player(l.player.take())
+            }
+        }
+    }
+    if l.queued && l.worker.is_none() && !l.failed && s.has_audio && !s.muted &&
+        (on || (l.warm && total(s.spans).to_f64()<=120.0*s.timeline.rate.value())) {
+        l.queued=false
+        l.serial+=1
+        l.file="$dir/preview-${l.serial}.m4a"
+        let child=start_job(s.timeline,l.file,"",true) catch {
+            std.sys.IoError {path,..} => { retire_mix(mut l);std.sys.Stdio.eprintln("Mix failed at $path");s.notice="Mix unavailable";l.failed=true;return }
+            e => { retire_mix(mut l);std.sys.Stdio.eprintln("Audio: $e");s.notice="Mix unavailable";l.failed=true;return }
+        }
+        stop_mix(std.mem.replace(mut l.worker,.Some(move child)))
+        s.mixing=true
+    }
+}
+
+test "monitor includes music but respects timeline silence and exact end" {
+    let t=Timeline {clips:[demo_shot()]}
+    assert audible(t,30)
+    t.clips[0].volume=0.0
+    assert !audible(t,30)
+    t.music.push(Song {path:"song.m4a",start:1.001})
+    assert !audible(t,30)
+    assert audible(t,31)
+    t.output.audio=false
+    assert !audible(t,31)
+}
+
+// Exercise the real child, player and transport without sending audible
+// output. Check the clock after a seek in each direction and after pause.
+priv fn check_audio(t: Timeline,spans: Vec<Span>) needs {
+    std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Process,std.sys.Stdio,Av,Metal
+} fails { std.sys.IoError,Issue } {
+    let length=total(spans).to_f64()/t.rate.value()
+    if length<1.0 || !audible(t,total(spans)) { fail .Frame }
+    let temp=std.r#test.TempDir.new()?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let dir=temp.path()
+    let s=Studio { name:"Audio",timeline:t.clone(),spans:spans.clone(),pins:[],frame:0,playing:true }
+    let l=Listen { silent:true }
+    defer finish_listen(move l)
+    let start=std.perf.now_ns()
+    while l.player.is_none() {
+        listen(mut l,mut s,dir,0.0,false)
+        if l.failed || std.perf.now_ns()-start>120000000000 { fail .Codec }
+        std.sys.Clock.sleep(std.time.nanos(10000000))
+    }
+    let .Some(p)=l.player else { fail .Codec }
+    let warm=(std.perf.now_ns()-start).to_f64()/1000000.0
+    let error:f64=0.0
+    for ratio in [0.5f64,0.1] {
+        let frame=(ratio*length*t.rate.value()).to_u64()
+        let time=frame.to_f64()/t.rate.value()
+        listen(mut l,mut s,dir,time,true)
+        if l.failed { fail .Codec }
+        let first=Av.current(p)
+        error=std.num.max(error,std.f64.abs(first-time))
+        std.sys.Clock.sleep(std.time.nanos(150000000))
+        if !Av.is_playing(p) || Av.current(p)<=first { fail .Timing }
+    }
+    s.playing=false
+    listen(mut l,mut s,dir,0.0,false)
+    let hold=Av.current(p)
+    std.sys.Clock.sleep(std.time.nanos(40000000))
+    if Av.is_playing(p) || std.f64.abs(hold-Av.current(p))>0.005 || error>0.1 { fail .Timing }
+    let bins=s.reduction.len()
+    let swapped=duck_on(t)
+    if swapped {
+        // Start a second mix during silent playback. Keep the first
+        // player going, then verify replacement at the playhead.
+        s.playing=true
+        listen(mut l,mut s,dir,0.0,true)
+        let old=l.playing_file.clone()
+        s.timeline.output.ducking=.None
+        s.remix=true
+        s.live_mix=true
+        let since=std.perf.now_ns()
+        listen(mut l,mut s,dir,0.0,false)
+        if l.player.is_none() || !s.mixing || !Av.is_playing(p) || !s.reduction.is_empty() { fail .Timing }
+        while s.mixing {
+            std.sys.Clock.sleep(std.time.nanos(10000000))
+            let elapsed=(std.perf.now_ns()-since).to_f64()/1000000000.0
+            if elapsed>120.0 { fail .Codec }
+            let clock=std.num.min(elapsed,length*0.75)
+            listen(mut l,mut s,dir,clock,false)
+            let .Some(active)=l.player else { fail .Codec }
+            if !Av.is_playing(active) || std.f64.abs(Av.current(active)-clock)>0.1 { fail .Timing }
+        }
+        if l.failed || l.playing_file==old || std.sys.Fs.exists(old)? || std.sys.Fs.exists("$old.gain")? { fail .Output }
+        s.timeline.output.audio=false
+        s.remix=true
+        listen(mut l,mut s,dir,0.0,false)
+        if s.has_audio || l.player.is_some() || s.mixing { fail .Timing }
+    }
+    print_line("{\"revision\":${t.revision},\"mix_ms\":$warm,\"max_seek_error_ms\":${error*1000.0},\"paused\":true,\"silent\":true,\"meter_bins\":$bins,\"live_remix\":$swapped}")?
+}

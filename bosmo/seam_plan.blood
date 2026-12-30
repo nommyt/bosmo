@@ -1,0 +1,81 @@
+namespace bosmo
+
+@derive(Copy)
+priv struct ReviewPeak { frame:u64,score:f64 }
+
+priv fn seam_plan(t:Timeline,spans:[Span],index:u64,move rows:Vec<SeamRow>) -> str {
+    let peaks=Vec.with_capacity<ReviewPeak>(rows.len())
+    for r in rows { peaks.push(ReviewPeak {frame:r.frame,score:r.balanced_mae}) }
+    review_plan(t,spans,index,move peaks,"Review seam","amber")
+}
+
+// Source-locked marks survive a rearrangement. Space them in output time
+// so a fast ramp cannot turn three peaks into adjacent review stops.
+priv fn review_plan(t:Timeline,spans:[Span],index:u64,move rows:Vec<ReviewPeak>,label:str,color:str) -> str {
+    let shot=t.clips[index]
+    let span=spans[index]
+    let gap=std.num.max(1,std.f64.round(1.5*t.rate.value()).to_u64())
+    let first=if index==0 {span.start} else {spans[index-1].end}
+    let stop=span.end-span.overlap
+    let existing=markers(t,spans)
+    let chosen=Vec.new<u64>()
+    let ops=""
+    rows.sort_by { a,b =>
+        if a.score>b.score { .Less }
+        else if a.score<b.score { .Greater }
+        else if a.frame<b.frame { .Less }
+        else if a.frame>b.frame { .Greater }
+        else { .Equal }
+    }
+    for row in rows {
+        if chosen.len()>=3 || row.score<=0.0 { break }
+        let local=local_frame(shot,row.frame,t.rate)
+        let f=span.start+local
+        // Nearest-neighbor mapping alone would mark frames dropped by
+        // a speed ramp, and a transition can obscure the whole seam.
+        if f<first || f>=stop || shot.sample(local,t.rate)!=row.frame { continue }
+        let near=for pin in existing {
+            if pin.output>=f+gap { break false }
+            if pin.output+gap>f { break true }
+        } else { false }
+        if near { continue }
+        let duplicate=for prev in chosen { if prev+gap>f && f+gap>prev {break true} } else { false }
+        if duplicate { continue }
+        if !chosen.is_empty() { ops.push(",") }
+        chosen.push(f)
+        let mark=Marker {frame:row.frame,label:label.clone(),color:color.clone()}
+        ops.push("{\"op\":\"mark\",\"index\":$index,\"mark\":${std.json.encode(mark)}}")
+    }
+    if chosen.is_empty() { "null" } else { "{\"revision\":${t.revision},\"ops\":[$ops]}" }
+}
+
+priv fn candidate(f:u64,gap:f64) -> SeamRow {
+    SeamRow {frame:f,raw_mae:gap,warped_mae:gap,balanced_mae:gap,shoulder_mae:gap,p95:0.0}
+}
+
+test "seam review respects both kinds of markers, playback speed, transitions and revisions" {
+    provide {std.sys.Host} {
+        let a=demo_shot()
+        a.speed=2.0
+        a.join=Join {kind:"dissolve",frames:18}
+        let t=Timeline {revision:8,clips:[a,demo_shot()]}
+        let spans=t.plan()?
+        let s=t.clips[0].clone()
+        let p=s.sample(82,t.rate)+1
+        let hot=s.sample(90,t.rate)
+        let other=s.sample(155,t.rate)
+        t.marks=[Marker {frame:22,label:"Keep"}]
+        t.clips[0].project.edit.marks=[Marker {frame:s.sample(224,t.rate),label:"Keep source"}]
+        let rows:Vec<SeamRow>=[candidate(p,8.0),candidate(hot,7.0),candidate(hot+2,6.5),candidate(other,6.0),
+            candidate(s.sample(22,t.rate),10.0),candidate(s.sample(224,t.rate),10.0),
+            candidate(s.sample(s.duration(t.rate)-2,t.rate),15.0)]
+        let plan=seam_plan(t,spans,0,rows.clone())
+        apply_batch(mut t,"",plan)?
+        assert t.revision==9 && t.marks[0].label=="Keep"
+        let m=t.clips[0].project.edit.marks
+        assert m.len()==3 && m[0].frame==hot && m[1].frame==other && m[2].label=="Keep source"
+        assert seam_plan(t,spans,0,move rows)=="null"
+        let stale:Option<()> = try apply_batch(mut t,"",plan)
+        assert stale.is_none() && t.revision==9
+    }
+}

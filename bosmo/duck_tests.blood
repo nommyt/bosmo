@@ -1,0 +1,142 @@
+namespace bosmo
+
+test "ducking is opt in and old timelines and inverse docs keep their wire representation" {
+    let t=Timeline {clips:[demo_shot()],music:[Song {path:"bed.wav",duration:2.0}]}
+    let before=std.json.encode(t)
+    assert !before.contains("ducking") && !before.contains("role")
+    let decoded=std.json.decode<Timeline>(before)?
+    assert !duck_on(decoded) && bed(decoded.music[0])
+    let b=t.clone()
+    b.output.ducking=.Some(Ducking {lookahead_ms:0,depth_db:16,camera:false})
+    b.music[0].role="voice"
+    let inverse_doc=std.json.encode(inverse(t,b))
+    assert !inverse_doc.contains("ducking") && !inverse_doc.contains("role")
+    restore(mut b,std.json.decode<Restore>(inverse_doc)?)?
+    b.revision=0
+    assert before==std.json.encode(b)
+}
+
+test "sound controls write validated settings and preserve them across split, format and undo" {
+    provide {std.sys.Host} {
+        let s=demo_studio()?
+        s.timeline.music=[Song {path:"bed.wav",duration:6.0}]
+        let d=Ducking {depth_db:17,threshold_db:-29,lookahead_ms:8,release_ms:750}
+        try_button(mut s,.Duck {config:d})?
+        assert duck_on(s.timeline)
+        try_button(mut s,.Music {action:.Keep})?
+        assert s.timeline.music[0].role=="keep"
+        try_button(mut s,.Music {action:.Bed})?
+        assert bed(s.timeline.music[0])
+        try_button(mut s,.Music {action:.Voice})?
+        s.frame=23
+        try_button(mut s,.Music {action:.Split})?
+        assert s.timeline.music[1].role=="voice"
+        try_button(mut s,.Resolution {id:1})?
+        try_button(mut s,.MixOutput)?
+        assert !duck_on(s.timeline)
+        try_button(mut s,.MixOutput)?
+        let original=s.timeline.clone()
+        apply_batch(mut s.timeline,"","{\"revision\":${original.revision},\"ops\":[{\"op\":\"ducking\",\"settings\":{\"enabled\":false}}]}")?
+        assert !duck_on(s.timeline)
+        let preset=s.timeline.output.ducking ?? Ducking {}
+        assert preset.depth_db==17 && preset.release_ms==750 && preset.threshold_db== -29
+        let diff=inverse(original,s.timeline)
+        restore(mut s.timeline,diff)?
+        assert duck_on(s.timeline) && std.json.encode(s.timeline.output.ducking)==std.json.encode(d)
+    }
+}
+
+test "unknown controls, invalid detector times, gain and lane roles fail before rendering" {
+    provide {std.sys.Host} {
+        for patch in ["\"depth_db\":0","\"depth_db\":25","\"threshold_db\":-61","\"threshold_db\":-5",
+            "\"enabled\":1","\"camera\":\"yes\"","\"release_ms\":19","\"release_ms\":3001",
+            "\"attack_ms\":0","\"attack_ms\":201","\"lookahead_ms\":51","\"hold_ms\":1001","\"attak_ms\":1"] {
+            let t=Timeline {clips:[demo_shot()]}
+            let invalid:Option<()>=try apply_batch(mut t,"","{\"revision\":0,\"ops\":[{\"op\":\"ducking\",\"settings\":{$patch}}]}")
+            assert invalid.is_none()
+        }
+        let t=Timeline {clips:[demo_shot()],music:[Song {path:"clip",role:"microphone"}]}
+        assert (try t.plan()).is_err()
+        t.music[0].role="voice"
+        t.output.ducking=.Some(Ducking {attack_ms:0,enabled:false})
+        assert (try t.plan()).is_err()
+    }
+}
+
+test "stereo energy survives phase cancellation and the bypass pair is never reduced" {
+    let source=std.bytes.Bytes.new()
+    let out=std.bytes.Bytes.new()
+    for v in [0.25f32,-0.25,0.5,-0.5,0.125,0.0625] { source.push_u32_le(std.f32.to_bits(v)) }
+    assert trigger_power(source.view_of(),24)==0.0625
+    assert reduce_block(source.view_of(),24,0.25,0.25,mut out)
+    assert channel(out.view_of(),0)==0.5 && channel(out.view_of(),4)== -0.3125
+    assert out.len()==8
+}
+
+test "duck envelope holds through brief gaps, returns to unity and excludes silence from suggestions" {
+    let e=envelope(Ducking {attack_ms:3,hold_ms:90,release_ms:160,threshold_db:-30,depth_db:12})
+    for _ in 0..1000 { advance_gain(mut e,0.0) }
+    assert e.gain==1.0 && suggested_threshold(e.levels).is_none()
+    for _ in 0..300 { advance_gain(mut e,0.01) }
+    assert std.f64.abs(e.gain-0.25118864)<0.00001
+    assert suggested_threshold(e.levels)==.Some(-20)
+    for _ in 0..80 { advance_gain(mut e,0.0) }
+    assert e.db>11.99
+    let last=e.gain
+    for _ in 0..2500 {
+        advance_gain(mut e,0.0)
+        assert e.gain>=last && e.gain<=1.0
+        last=e.gain
+    }
+    assert e.gain==1.0 && peak_stride(120000*960)==960 && peak_stride(120000*960+1)==1920
+}
+
+test "ducking uses fast mix if a routed bus is silent, absent or starts after the end" {
+    provide {std.sys.Host} {
+        let t=Timeline {clips:[demo_shot()],music:[Song {path:"song.wav",duration:2.0}],
+            output:Output {ducking:.Some(Ducking {})}}
+        let spans=t.plan()?
+        assert plan_mix(t,spans,"tmp")?.stride==16
+        t.music.push(Song {path:"fx.wav",duration:3.0,role:"keep"})
+        assert plan_mix(t,spans,"tmp")?.stride==24
+        t.music[0].start=900.0
+        assert plan_mix(t,spans,"tmp")?.stride==0
+        t.music[0].start=1.0
+        t.clips[0].volume=0.0
+        assert plan_mix(t,spans,"tmp")?.stride==0
+        t.music[1].role="voice"
+        assert plan_mix(t,spans,"tmp")?.stride==16
+        t.music[1].muted=true
+        assert plan_mix(t,spans,"tmp")?.stride==0
+    }
+}
+
+test "preview ramp keys depend on the source clock and media identity, independently of gain and color" {
+    provide {std.sys.Host} {
+        let temp=std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path=temp.join("fake.osv")?
+        std.sys.write_text(path,"sample")?
+        let s=demo_shot()
+        s.project.source=path.clone()
+        s.curve=ramp("pulse",10,550)?
+        let key=ramp_key(s,550,16001)?
+        assert !key.is_empty()
+        s.volume=25.0
+        s.project.edit.camera.pitch=30.0
+        assert ramp_key(s,550,16001)?==key
+        assert ramp_key(s,550,16002)?!=key
+        assert ramp_key(s,549,16001)?!=key
+        s.curve[1].speed=1.01
+        assert ramp_key(s,550,16001)?!=key
+        s.curve=ramp("pulse",10,550)?
+        std.sys.Fs.write_atomic(path,"second")?
+        assert ramp_key(s,550,16001)?!=key
+        let dir=temp.join("stretched")?
+        let cache=ramp_cache(dir)?
+        assert cache.room==RAMP_BYTES
+        std.sys.write_text("$dir/input.f32","12345678")?
+        let remaining=ramp_cache(dir)?
+        assert remaining.room==RAMP_BYTES-8
+    }
+}

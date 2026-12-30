@@ -1,0 +1,55 @@
+namespace bosmo
+
+// Session-local, pre-gain WSOLA audio. The monitor process owns this
+// directory and starts at most one mix worker at a time. Exports always
+// use fresh media. Never evict a file that FFmpeg may still be reading.
+priv const RAMP_BYTES:u64=268435456
+
+priv struct RampCache {
+    dir:str=""
+    room:u64=0
+    hits:u64=0
+}
+
+priv fn ramp_cache(dir:str) -> RampCache needs {std.sys.Fs} fails {std.sys.IoError} {
+    if dir.is_empty() { return RampCache {} }
+    std.sys.Fs.make_dir_all(dir)?
+    let room=RAMP_BYTES
+    for item in std.sys.Fs.list(dir)? {
+        if !(item.kind is .File) || !item.name.ends_with(".f32") { continue }
+        let len=std.sys.Fs.stat("$dir/${item.name}")?.len
+        room-=std.num.min(room,len)
+    }
+    RampCache {dir:dir.clone(),room}
+}
+
+priv fn ramp_key(s:Shot,end:u64,length:u64) -> str needs {std.sys.Fs} fails {std.sys.IoError} {
+    let stat=std.sys.Fs.stat(s.project.source)?
+    if !(stat.kind is .File) || stat.file_id().is_none() { return "" }
+    let media="${stat.dev}:${stat.inode}:${stat.inode_hi}:${stat.len}:${stat.modified.ns}:${stat.changed.ns}"
+    let time="${s.project.edit.start}:$end:$length:${s.rate.num}/${s.rate.den}"
+    digest("ws1:$media:$time:${std.json.encode(s.curve)}:${s.project.source}")
+}
+
+priv fn ramp_pcm(mut cache:RampCache,s:Shot,end:u64,length:u64,file:str) -> str
+    needs {std.sys.Fs,std.sys.Process} fails {std.sys.IoError,Issue} {
+    let key=if cache.dir.is_empty() || length>RAMP_BYTES/8 { "" } else { ramp_key(s,end,length) ?? "" }
+    let path="${cache.dir}/$key.f32"
+    if !key.is_empty() {
+        let hit:Option<std.sys.Stat>=try std.sys.Fs.stat(path)
+        if hit is .Some(st) && st.kind is .File && st.len==length*8 {
+            cache.hits+=1
+            return path
+        }
+    }
+    stretch(s,end,length,file)?
+    if !key.is_empty() && cache.room>=length*8 && (ramp_key(s,end,length) ?? "")==key {
+        // Only publish a complete buffer. On a full disk or an unsupported
+        // volume the worker can still consume its own temporary file.
+        std.sys.Fs.link_os(std.path.OsPath.from_str(file),std.path.OsPath.from_str(path)) catch {
+            std.sys.IoError { .. } => return file.clone()
+        }
+        cache.room-=length*8
+    }
+    file.clone()
+}

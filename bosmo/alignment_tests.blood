@@ -1,0 +1,325 @@
+namespace bosmo
+
+@tag("metal")
+test "Metal match selects only requested tiles with a large signed shift, rejecting blank snow" {
+    provide {Metal} {
+        let pool=Metal.push()
+        defer Metal.pop(pool)
+        let .Some(device)=Metal.device() else { fail Issue.Codec }
+        defer Metal.release(device)
+        let r=registration(device,256,192,true)?
+        defer release_registration(r)
+        let frame=Vec.filled<u8>(r.w*r.h,0)
+        let pixels=Vec.filled<u8>(256*192*4,0)
+        for y in 8..50 {
+            for x in 0..64 {
+                let value=((x*x*57+y*123+y*y*x*7)%251).to_u8()
+                frame[y*r.w+x]=value
+                for j in 0..2 {
+                    for i in 0..2 {
+                        let k=4*((2*(y-8)+j)*256+2*(x+11)+i)
+                        for c in 0..3 { pixels[k+c]=value }
+                    }
+                }
+            }
+        }
+        let _=Metal.upload(Metal.data(r.rgba),pixels.view_of(),pixels.len())
+        let out=Vec.filled<f32>(r.count*4,0.0)
+        register_frame(r,frame,[(r.count-1).to_f32(),0.0],mut out.view_of_mut())?
+        assert out[2]==0.0 && out[6]>0.99 && out[7]>0.2
+        assert std.f32.abs(out[4]-11.0)<0.15 && std.f32.abs(out[5]+8.0)<0.15
+    }
+}
+
+test "alignment rejects weak evidence and a validation set moving in the opposite direction" {
+    let e=Evidence {frames:18,held:6}
+    let id=digest("test")
+    assert (try estimate(e,id,.None)).is_err()
+    for i in 0..120 {
+        let a=if i%2==0 { SeamPoint {x:1.0,z:0.0,y:0.52} } else { SeamPoint {x:0.0,z:1.0,y:-0.32} }
+        e.train.push(a)
+        if i%9==0 { e.train.push(SeamPoint {x:1.0,z:0.0,y:-2.8}) }
+        if i<30 { e.check.push(a) }
+    }
+    let fit=estimate(e,id,.Some(89))?
+    assert std.f32.abs(fit.yaw-0.52)<0.02 && std.f32.abs(fit.pitch+0.32)<0.02 && fit.validation==30
+    for i in 0..e.check.len() { e.check[i].y*= -1.0 }
+    assert (try estimate(e,id,.None)).is_err()
+    let s=demo_studio()?
+    let p=s.timeline.clips[0].project.clone()
+    assert (try with_alignment(p,fit,digest("other"))).is_err()
+    for _ in 0..2 {
+        let patch=with_alignment(p,fit,id)?
+        change(mut p,patch)?
+        assert p.edit.flow && p.edit.seam_yaw==fit.yaw && p.edit.seam_pitch==fit.pitch
+    }
+    s.timeline.clips[0].speed=0.5
+    assert (try alignment_shot(s.timeline,0)).is_err()
+    fit.yaw=3.0
+    assert (try with_alignment(p,fit,id)).is_err()
+}
+
+test "project trim defaults survive undo and affect only a raw recording from matching lenses" {
+    provide {std.sys.Host} {
+        let s=demo_studio()?
+        assert !std.json.encode(s.timeline).contains("lens_trims")
+        let id=digest("test")
+        let item=LensTrim {rig:id.clone(),yaw:0.45,pitch:-0.3}
+        let e=Edit {start:0,end:3}
+        import_trim(mut e,[item.clone()],digest("other"))
+        assert e.seam_yaw==0.0
+        import_trim(mut e,[item.clone()],id)
+        assert e.seam_yaw==0.45
+        assert (try validate_trims([item.clone(),item])).is_err()
+        if std.sys.Env.var("BOSMO_TEST_TIMELINE") is .Some(base) {
+            let tmp=std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let dir=tmp.path()
+            let t=open_sequence("$base/.bosmo/timeline.json")?
+            let source=t.clips[0].project.source.clone()
+            let profile=Alignment {rig:rig_signature(load(source)?.cam),yaw:0.4,pitch:-0.25,frames:18,
+                matches:125,validation:42,before_deg:0.54,after_deg:0.19}
+            let file="$dir/input.json"
+            write_new(file,std.json.encode(profile))?
+            t.revision=0
+            t.clips[0].project.edit.flow=true
+            t.clips[0].project.edit.seam_pitch=0.0
+            let original="$dir/shot.bosmo"
+            create(original,t.clips[0].project)?
+            std.sys.Fs.make_dir_all("$dir/.bosmo")?
+            write_new("$dir/.bosmo/timeline.json",std.json.encode(t))?
+            refresh(mut s,move t)?
+            s.folder.root=dir.clone()
+            s.frame=0
+            let job=Analysis {root:dir.clone(),revision:1,index:0,output:file.clone(),seam:true}
+            let stale=false
+            accept_analysis(mut s,job) catch { Issue.Revision => { stale=true }, _ => ? }
+            assert stale
+            job.revision=0
+            job.root="other"
+            stale=false
+            accept_analysis(mut s,job) catch { Issue.Revision => { stale=true }, _ => ? }
+            assert stale
+            job.root=dir.clone()
+            accept_analysis(mut s,job)?
+            assert std.sys.Fs.exists("$dir/Seam-01-r1.json")?
+            assert s.timeline.clips[0].project.edit.seam_pitch== -0.25
+            studio_action(mut s,dir,.RememberSeam)?
+            assert s.timeline.lens_trims.len()==1
+            studio_action(mut s,dir,.ClearTrims)?
+            assert s.timeline.lens_trims.is_empty()
+            studio_action(mut s,dir,.Undo)?
+            assert s.timeline.lens_trims.len()==1
+            let ops="[{\"op\":\"add\",\"source\":${std.json.encode(source)}},{\"op\":\"add\",\"project\":${std.json.encode(original)}}]"
+            let result=save_sequence(dir,"studio","{\"revision\":4,\"ops\":$ops}")?
+            let n=result.clips.len()
+            assert result.clips[n-2].project.edit.seam_pitch== -0.25
+            assert result.clips[n-1].project.edit.seam_pitch==0.0
+        }
+    }
+}
+
+test "Smooth motion stays within the fitted turns, bakes once and never transfers to another ride" {
+    let e=Edit {start:10,end:41,level:3}
+    let profile=Alignment {rig:digest("test"),frames:10,matches:120,validation:40,
+        before_deg:0.55,after_deg:0.24,pitch:-0.2,yaw:0.45,
+        heading:[BearingSample {frame:10,yaw:-0.3},BearingSample {frame:20,yaw:0.3},
+            BearingSample {frame:30,yaw:0.8},BearingSample {frame:40,yaw:0.0}]}
+    let p=Project {source:"clip.osv",frames:90,edit:e}
+    profile.source=heading_source(p)
+    let patch=with_alignment(p,profile,profile.rig)?
+    change(mut p,patch)?
+    assert p.edit.heading.len()==4 && p.edit.keys.is_empty()
+    for i in 10..30 { assert p.edit.heading_adjustment(i+1)>p.edit.heading_adjustment(i) }
+    for i in 30..40 { assert p.edit.heading_adjustment(i+1)<p.edit.heading_adjustment(i) }
+    assert p.edit.heading_adjustment(30)==0.8
+    assert p.edit.heading_adjustment(89)==0.0
+    p.source="different.osv"
+    assert with_alignment(p,profile,profile.rig)?.heading.is_none()
+    let path=Path {raw:Vec.filled<f32>(90,0.0),horizon:Vec.filled<f32>(90,0.0),smooth:Vec.filled<f32>(90,0.0)}
+    let view=capture_view(p.edit,path,30)?
+    assert view.keys.is_empty() && view.camera.yaw==0.0
+    bake(mut p.edit,path,0.0)?
+    assert p.edit.level==2 && p.edit.heading.is_empty()
+    assert std.f32.abs(p.edit.at(30).yaw-0.8)<0.001
+    profile.heading[1].frame=10
+    assert (try validate_heading(profile.heading,90)).is_err()
+    profile.heading[1].frame=11
+    assert (try validate_heading(profile.heading,90)).is_err()
+}
+
+test "heading validation needs consistent lookahead, orientation support and the same source time" {
+    let e=Evidence {}
+    let p=Project {source:"test",frames:120,edit:Edit {start:0,end:120,level:3}}
+    for j in 0..24 {
+        let a=BearingSample {frame:j*5,yaw:0.42}
+        if j%3==2 { e.validation.push(a) } else { e.turns.push(a) }
+    }
+    let path=checked_heading(e,5,p)
+    assert path.len()==17 && path[16].frame==119
+    p.edit.level=2
+    assert checked_heading(e,5,p).is_empty()
+    p.edit.level=3
+    for j in 0..e.validation.len() { e.validation[j].yaw= -0.42 }
+    assert checked_heading(e,5,p).is_empty()
+    let points=Vec.filled<Drift>(40,Drift {lever:0.9,turn:0.42})
+    for _ in 0..6 { points.push(Drift {lever:0.3,turn:-2.8}) }
+    let .Some(m)=fit_turn(points,35) else { fail Issue.Alignment }
+    assert std.f32.abs(m.yaw-0.42)<0.005
+}
+
+test "streamed reference flags the second of a repeated pair before consuming that frame" {
+    let c=Cadence {frames:1}
+    let prev:f64=0.0
+    let older:f64=0.0
+    let v=Vec.filled<u8>(68,30)
+    for i in 0..34 { v[i]=0 }
+    advance_reference(mut c,mut older,mut prev,v,34)?
+    for i in 0..34 { v[i]=30 }
+    advance_reference(mut c,mut older,mut prev,v,34)?
+    assert c.candidates==0
+    for i in 34..68 { v[i]=80 }
+    advance_reference(mut c,mut older,mut prev,v,34)?
+    assert c.candidates==1 && c.repeats[0].second==2
+    for i in 0..34 { v[i]=80 }
+    advance_reference(mut c,mut older,mut prev,v,34)?
+    for i in 34..68 { v[i]=30 }
+    assert (try advance_reference(mut c,mut older,mut prev,v,34)).is_err()
+}
+
+test "camera inspector routes matching, applying and canceling to distinct actions" {
+    provide {ui.WindowHost} {
+        let s=demo_studio()?
+        s.frame=30
+        s.timeline.clips[0].project.edit.flow=true
+        let w=ui.Scene.open<Control>(512,1344.0,848.0)
+        w.prefer(.Instant)
+        let sh=ui.Window.headless(.Dark)
+        let text=ui.OutlineText {}
+        let _=w.step_with(s,mut sh,text,studio_draw)
+        for x in [1125.0f32,1250.0f32] {
+            w.input_with(mut s,.Down {x,y:619.0},studio_draw,studio_on)
+            w.input_with(mut s,.Up {x,y:619.0},studio_draw,studio_on)
+            if x<1200.0 { assert s.pending.take() is .Some(.MatchSeam) }
+            else { assert s.pending.take() is .Some(.Asset {kind:.Seam}) }
+        }
+        s.analysis=.Some(Analysis {root:"test",revision:0,index:0,output:"temp.json",seam:true})
+        w.invalidate()
+        let _=w.step_with(s,mut sh,text,studio_draw)
+        w.input_with(mut s,.Down {x:1125.0,y:157.0},studio_draw,studio_on)
+        w.input_with(mut s,.Up {x:1125.0,y:157.0},studio_draw,studio_on)
+        assert s.pending.take() is .Some(.StopTrack)
+        assert s.timeline.revision==0
+    }
+}
+
+test "a common shift needs broad evidence and a gain on separate frames" {
+    let e=Evidence {frames:24,held:8}
+    let id=digest("camera")
+    for i in 0..160 {
+        let sign:f64=if i%2==0 {1.0} else {-1.0}
+        let x=if i%4<2 {sign} else {0.0}
+        let z=if i%4>=2 {sign} else {0.0}
+        let sample=SeamPoint {x,z,y:x*0.52-z*0.21+0.14}
+        if i%13==0 {e.train.push(SeamPoint {x,z,y:-2.0})}
+        e.train.push(sample)
+        if i<40 {e.check.push(sample)}
+    }
+    let a=estimate(e,id,.None)?
+    let .Some(v)=a.shift else {fail Issue.Alignment}
+    assert std.f32.abs(v-0.14)<0.012 && a.after_deg<0.02
+    assert std.f32.abs(a.yaw-0.52)<0.02 && std.f32.abs(a.pitch+0.21)<0.02
+    for j in 0..e.check.len() {e.check[j].y-=0.14}
+    let fallback=estimate(e,id,.None)?
+    assert fallback.shift.is_none()
+    let narrow=Vec.filled<SeamPoint>(32,SeamPoint {x:1.0,z:0.0,y:0.4})
+    assert !spans_overlap(narrow)
+    narrow.push(SeamPoint {x:-1.0,z:0.0,y:0.4})
+    assert !spans_overlap(narrow)
+    e.check=narrow
+    assert estimate(e,id,.None)?.shift.is_none()
+}
+
+test "a Ride match follows the shot, suspends on a mode change and bakes only once" {
+    let p=Project {source:"board.osv",frames:120,edit:Edit {start:0,end:120,level:4}}
+    let e=Evidence {}
+    for j in 0..24 {
+        let a=BearingSample {frame:j*5,yaw:0.41}
+        if j%3==2 { e.validation.push(a) } else { e.turns.push(a) }
+    }
+    let fit=checked_heading(e,5,p)
+    assert fit.len()==17 && heading_level(fit)==4 && fit[16].level==.Some(4)
+    let profile=Alignment {rig:digest("camera"),frames:16,matches:104,validation:27,source:heading_source(p),
+        before_deg:0.42,after_deg:0.11,pitch:-0.25,yaw:0.41,heading:fit,shift:.Some(0.12)}
+    let data=std.json.encode(profile)
+    let saved=std.json.decode<Alignment>(data)?
+    let patch=with_alignment(p,saved,saved.rig)?
+    change(mut p,patch)?
+    assert p.edit.heading_adjustment(60)==0.41 && p.edit.seam_shift==.Some(0.12)
+    assert with_alignment(p,saved,saved.rig)?.heading.is_some()
+    p.edit.level=3
+    assert p.edit.heading_adjustment(60)==0.0
+    assert with_alignment(p,saved,saved.rig)?.heading.is_none()
+    p.edit.level=4
+    let path=Path {raw:Vec.filled<f32>(120,0.0),horizon:Vec.filled<f32>(120,0.0),
+        smooth:Vec.filled<f32>(120,0.0),ride:Vec.filled<f32>(120,0.0)}
+    bake(mut p.edit,path,0.0)?
+    assert std.f32.abs(p.edit.at(60).yaw-0.41)<0.001 && p.edit.heading.is_empty()
+    p.edit.start=1
+    let other=with_alignment(p,saved,saved.rig)?
+    assert other.heading.is_none() && other.seam_shift==.Some(0.0)
+    change(mut p,other)?
+    assert p.edit.seam_shift.is_none() && p.edit.seam_pitch== -0.25
+    saved.shift=.Some(0.51)
+    assert (try with_alignment(p,saved,saved.rig)).is_err()
+    saved.heading[0].level=.None
+    assert (try validate_heading(saved.heading,120)).is_err()
+}
+
+@tag("metal")
+test "repeated detail returns the first peak and a low confidence margin" {
+    provide {Metal} {
+        let pool=Metal.push()
+        defer Metal.pop(pool)
+        let .Some(device)=Metal.device() else {fail Issue.Codec}
+        defer Metal.release(device)
+        let r=registration(device,256,192,true)?
+        defer release_registration(r)
+        let frame=Vec.filled<u8>(r.w*r.h,0)
+        let pixels=Vec.filled<u8>(256*192*4,0)
+        for y in 14..26 {
+            for x in 14..26 {
+                let value=((x*x*57+y*123+y*y*x*7)%251).to_u8()
+                frame[y*r.w+x]=value
+                for copy in [0u64,16u64] {
+                    for j in 0..2 {
+                        for i in 0..2 {
+                            let k=4*((2*y+j)*256+2*(x-8+copy)+i)
+                            for c in 0..3 {pixels[k+c]=value}
+                        }
+                    }
+                }
+            }
+        }
+        let _=Metal.upload(Metal.data(r.rgba),pixels.view_of(),pixels.len())
+        let out=Vec.filled<f32>(r.count*4,0.0)
+        register_frame(r,frame,[0.0],mut out.view_of_mut())?
+        assert out[2]>0.99 && out[3]<0.001 && std.f32.abs(out[0]+8.0)<0.2
+        register_frame(r,frame,[(r.count-1).to_f32()],mut out.view_of_mut())?
+        assert out[2]==0.0
+    }
+}
+
+test "reference matching leaves room for validation and both endpoint anchors" {
+    for frames in 12..902 {
+        let e=Edit {start:113,end:113+frames,level:4}
+        let last=frames-1
+        let step=reference_stride(e,last)
+        let count=(last-1)/step+1
+        assert step>0 && count<=160 && count-count/3+2<=120
+        if frames==633 {assert count==158}
+        if frames>900 {assert count<=60}
+        e.level=2
+        assert (last-1)/reference_stride(e,last)+1<=60
+    }
+}

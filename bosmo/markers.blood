@@ -1,0 +1,127 @@
+namespace bosmo
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Marker {
+    pub frame: u64
+    pub label: str = ""
+    pub color: str = "amber"
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Mark {
+    pub frame: u64
+    pub to: Option<u64> = .None
+    pub label: Option<str> = .None
+    pub color: Option<str> = .None
+    pub remove: bool = false
+}
+
+@derive(std.Json)
+pub struct Pin { pub output: u64,pub index: Option<u64>,pub marker: Marker }
+
+priv fn validate_marks(rows: [Marker],limit: u64) fails { Issue } {
+    let colors: Vec<str>=["amber","mint","blue","rose","violet"]
+    let next: u64=0
+    for m in rows {
+        if m.frame<next || m.frame>=limit || !colors.contains(m.color) { fail .Project }
+        let count: u64=0
+        for ch: u32 in m.label.chars() {
+            if ch<32 || (ch>=127 && ch<160) || count>=80 { fail .Project }
+            count+=1
+        }
+        next=m.frame+1
+    }
+}
+
+priv fn place_mark(mut rows: Vec<Marker>,m: Mark,start: u64,end: u64) fails { Issue } {
+    let index=for i in 0..rows.len() { if rows[i].frame==m.frame { break i } } else { rows.len() }
+    if m.remove {
+        if m.to.is_some() || m.label.is_some() || m.color.is_some() { fail .Project }
+        let _=rows.remove(index) catch { _ => fail .Frame }
+        return
+    }
+    let frame=m.to ?? m.frame
+    if frame<start || frame>=end || (index==rows.len() && m.to.is_some()) { fail .Frame }
+    for row in rows { if row.frame==frame && frame!=m.frame { fail .Frame } }
+    let pin=if index<rows.len() { rows[index].clone() } else { Marker { frame } }
+    pin.frame=frame
+    if m.label is .Some(label) { pin.label=label.clone() }
+    if m.color is .Some(color) { pin.color=color.clone() }
+    validate_marks([pin.clone()],end)?
+    if index<rows.len() { let _=rows.remove(index) catch { _ => fail .Frame } }
+    let i=for j in 0..rows.len() { if rows[j].frame>frame { break j } } else { rows.len() }
+    rows.insert(i,pin) catch { _ => fail .Frame }
+}
+
+priv fn local_frame(s: Shot,f: u64,rate: Rate) -> u64 {
+    let n=s.duration(rate)
+    let lo: u64=0
+    let hi=n
+    while lo<hi {
+        let mid=(lo+hi)/2
+        if s.sample(mid,rate)<f { lo=mid+1 } else { hi=mid }
+    }
+    if lo>0 && (lo==n || f-s.sample(lo-1,rate)<s.sample(lo,rate)-f) { lo-1 } else { lo }
+}
+
+pub fn markers(t: Timeline,spans: [Span]) -> Vec<Pin> {
+    let pins=Vec.new<Pin>()
+    for m in t.marks {
+        if m.frame>=total(spans) { break }
+        pins.push(Pin { output:m.frame,index:.None,marker:m.clone() })
+    }
+    for i in 0..t.clips.len() {
+        let s=t.clips[i]
+        let e=s.project.edit
+        for m in e.marks {
+            if m.frame<e.start || m.frame>=e.end { continue }
+            pins.push(Pin { output:spans[i].start+local_frame(s,m.frame,t.rate),index:.Some(i),marker:m.clone() })
+        }
+    }
+    pins.sort_by { a,b => if a.output<b.output { .Less } else if a.output==b.output { .Equal } else { .Greater } }
+    pins
+}
+
+@derive(Copy)
+priv struct Window { start: u64,end: u64 }
+
+priv fn highlights(mut t: Timeline,i: u64,before: u64,after: u64,color: Option<str>) fails { Issue } {
+    if i>=t.clips.len() { fail .Frame }
+    let original=t.clips[i].clone()
+    let e=original.project.edit
+    let windows=Vec.new<Window>()
+    for m in e.marks {
+        if m.frame<e.start || m.frame>=e.end { continue }
+        if color is .Some(c) { if c!=m.color { continue } }
+        let start=m.frame-std.num.min(before,m.frame-e.start)
+        let end=m.frame+1+std.num.min(after,e.end-1-m.frame)
+        let n=windows.len()
+        if n>0 && start<=windows[n-1].end { windows[n-1].end=end }
+        else { windows.push(Window { start,end }) }
+    }
+    if windows.is_empty() || windows.len()+t.clips.len()-1>512 { fail .Frame }
+    let _=t.clips.remove(i) catch { _ => fail .Frame }
+    for j in 0..windows.len() {
+        let s=original.clone()
+        s.project.edit.start=windows[j].start
+        s.project.edit.end=windows[j].end
+        if j+1<windows.len() { s.join=Join {} }
+        t.clips.insert(i+j,s) catch { _ => fail .Frame }
+    }
+}
+
+test "markers follow a ramp, collisions fail and adjacent highlight windows merge" {
+    let s=demo_shot()
+    s.curve=ramp("rush",10,550)?
+    for f in [20u64,28,330] { place_mark(mut s.project.edit.marks,Mark { frame:f },10,550)? }
+    assert (try place_mark(mut s.project.edit.marks,Mark { frame:20,to:.Some(28) },10,550)).is_err()
+    assert s.project.edit.marks[0].frame==20
+    let t=Timeline { clips:[s] }
+    highlights(mut t,0,5,8,.None)?
+    let spans=t.plan()?
+    assert spans.len()==2 && t.clips[0].project.edit.start==15 && t.clips[0].project.edit.end==37
+    let rows=markers(t,spans)
+    assert rows.len()==3 && rows[2].index==.Some(1) && rows[2].output>=spans[1].start
+}

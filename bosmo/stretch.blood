@@ -1,0 +1,115 @@
+namespace bosmo
+
+/// Stereo waveform-similarity overlap/add. A 10 ms output hop and ±6 ms
+/// search at 48 kHz. The sample position comes directly from the video
+/// speed curve on every hop, avoiding accumulated timing error on ramps.
+priv const HOP: u64 = 480
+priv const SEARCH: u64 = 288
+
+priv fn score_block(tail: [f32], window: [f32], offset: u64, step: u64, limit: f32) -> f32 {
+    let score: f32 = 0.0
+    let j: u64 = 0
+    while j<HOP {
+        let a = tail[2*j]-window[2*(j+offset)]
+        let b = tail[2*j+1]-window[2*(j+offset)+1]
+        score += a*a+b*b
+        if score>limit { break }
+        j+=step
+    }
+    score
+}
+
+priv fn align_block(tail: [f32], window: [f32], target: u64) -> u64 {
+    let best = target
+    let score = score_block(tail,window,best,8,1.0e20)
+    if score<=0.00000001 { return target }
+    let j: u64 = 0
+    while j<=target+SEARCH {
+        let error = score_block(tail,window,j,8,score)
+        if error<score { best = j; score = error }
+        j+=4
+    }
+    let center = best
+    score = score_block(tail,window,best,1,1.0e20)
+    for i in (center-std.num.min(4,center))..(std.num.min(center+4,target+SEARCH)+1) {
+        let error = score_block(tail,window,i,1,score)
+        if error<score { best=i; score=error }
+    }
+    best
+}
+
+priv fn overlap(mut previous: [f32], pcm: [f32], at: u64, count: u64, initial: bool, mut dst: std.bytes.Bytes) {
+    for j in 0..count {
+        let x = j.to_f32()/HOP.to_f32()
+        let w = if initial { 1.0 } else { x*x*(3.0-2.0*x) }
+        for ch in 0..2 {
+            let i = 2*j+ch
+            let value = previous[i]+w*(pcm[2*at+i]-previous[i])
+            dst.push_u32_le(std.f32.to_bits(value))
+            previous[i] = pcm[2*(at+HOP)+i]
+        }
+    }
+}
+
+priv fn stretch(s: Shot,end: u64,length: u64,file: str)
+    needs { std.sys.Process,std.sys.Fs } fails { Issue,std.sys.IoError } {
+    let cmd = media_tool("ffmpeg")
+    let start = s.project.edit.start
+    let fps = s.rate.value()
+    cmd.args = ["-nostdin","-v","error","-ss",time_string(start.to_f64()/fps),"-t",
+        time_string((end-start).to_f64()/fps),"-i",s.project.source.clone(),"-map","0:a:0",
+        "-ac","2","-ar","48000","-f","f32le","pipe:1"]
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stdin = .Null
+    opts.stderr = .Inherit
+    let input = std.sys.spawn_io(cmd,opts)?
+    defer std.sys.IoChild.abort(move input)
+    let output = std.sys.Fs.open(file,.CreateNew)?
+    defer { std.sys.Fs.close(move output) ?? () }
+    let bytes = std.bytes.Bytes.with_capacity(131072)
+    let dst = std.bytes.Bytes.with_capacity(65536)
+    let pcm = Vec.filled<f32>((2*HOP+2*SEARCH)*2,0.0)
+    let tail = Vec.filled<f32>(HOP*2,0.0)
+    let origin = s.elapsed(start.to_f64())
+    let base: u64 = 0
+    let done = false
+    let pos: u64 = 0
+    while pos<length {
+        let source = s.position(origin+pos.to_f64()*fps/48000.0)
+        let goal = sample_count(std.num.max(0.0,(source-start.to_f64())/fps))
+        let left = goal-std.num.min(SEARCH,goal)
+        let needed = left+pcm.len()/2
+        while !done && base+bytes.len()/8<needed {
+            if input.read_stdout_some(mut bytes)?==0 {
+                done=true
+                if input.wait_within(5000000000)? != .Some(std.sys.Exit.Code(0)) { fail .Codec }
+            }
+        }
+        let consumed = std.num.min(left-base,bytes.len()/8)
+        bytes.consume(consumed*8)
+        base = left
+        let raw = bytes.view_of()
+        for i in 0..pcm.len() {
+            pcm[i] = if (i+1)*4<=raw.len() { std.f32.from_bits(std.bytes.load_u32_le(raw,i*4)) } else { 0.0 }
+        }
+        let at = if pos==0 { 0 } else { align_block(tail,pcm,goal-left) }
+        let count = std.num.min(HOP,length-pos)
+        overlap(mut tail.view_of_mut(),pcm,at,count,pos==0,mut dst)
+        pos+=count
+        if dst.len()>=60000 || pos==length {
+            std.sys.Fs.write_all(output,dst.view_of())?
+            dst.clear()
+        }
+    }
+}
+
+test "overlap finds matching stereo phase and writes a partial final block" {
+    let data = Vec.filled<f32>((2*HOP+2*SEARCH)*2,0.0)
+    let prior = Vec.filled<f32>(2*HOP,0.0)
+    for i in 0..data.len() { data[i] = std.f32.sin(i.to_f32()*0.03)+0.001*i.to_f32() }
+    for j in 0..prior.len() { prior[j]=data[j+248] }
+    assert align_block(prior,data,SEARCH)==124
+    let out = std.bytes.Bytes.with_capacity(1024)
+    overlap(mut prior.view_of_mut(),data,124,17,false,mut out)
+    assert out.len()==17*8 && std.bytes.load_u32_le(out.view_of(),0)==std.f32.to_bits(data[248])
+}
