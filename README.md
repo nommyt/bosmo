@@ -14,6 +14,20 @@ Install FFmpeg with FFprobe. Open Bosmo, choose a folder of OSV recordings and c
 - **Track.** [Box a subject and repair a gap](BOSMO-TRACKING.md) using a compatible local embedding pack. Review estimates through occlusions. Model weights, camera LUTs and test recordings are separate.
 - **Deliver.** Export a landscape, portrait, square or panoramic video. Continue editing while the render runs.
 
+## macOS updates
+
+On an Apple silicon Mac with Xcode command line tools, FFmpeg and a signed-in GitHub CLI, the opt-in [updater](packaging/update-macos.py) checks the latest release and its GitHub attestation before installing. It pins the repository, workflow, main branch and commit. Run from this checkout with your regular account.
+
+```sh
+packaging/update-macos.py --check
+packaging/update-macos.py --install
+packaging/update-macos.py --enable
+```
+
+The per-user LaunchAgent checks at login and every five minutes. It waits while Bosmo or its rendering processes are running. The last installed app and update log are under `~/Library/Application Support/Bosmo/Updates`. Run `packaging/update-macos.py --disable` to stop checks. To roll back, disable updates, quit Bosmo and restore `Previous.app` to `/Applications/Bosmo.app`. The updater is separate from the editor. Rerun the enable command to upgrade the helper.
+
+For development on a trusted source checkout, run `packaging/update-macos.py --enable --checkout "$PWD"` instead. Every minute this checks local main for a new commit. It requires the checked-out commit, origin/main and GitHub main to agree. It builds a clean source snapshot locally and runs the full native tests before installation. This mode uses the local Blood compiler, ImageMagick and SDK. It leaves uncommitted work alone. Pull main to pick up changes pushed from another machine.
+
 ## Agent workflow
 
 ```sh

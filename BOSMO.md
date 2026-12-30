@@ -2,6 +2,8 @@
 
 Bosmo is an in-progress, local Blood port of Rosmo 0.27, based on `f88bc1f`. Use it to turn DJI Osmo 360 recordings into stabilized, graded HEVC movies or [edit a multi-shot sequence](BOSMO-TIMELINE.md) with speed ramps, music, captions, markers and transitions. The Blood package builds independently of Cargo. The original Rust implementation lives separately. You can use both editors on separate project files.
 
+In Bosmo 0.2.7, [duck music under camera sound or narration](BOSMO-TIMELINE.md#music-ducking). The mix continues playing while a gain adjustment is prepared. Enable automatic updates using the [installation guide](README.md#macos-updates).
+
 In Bosmo 0.2.6, use **B** for a live before-color preview. Sliders, profiles and compatible cuts keep the active decoder and stitch. Motion matching reads more of the turns, and the optical flow pass rechecks the current pair of lenses at a finer scale. [Measurements and limits](BOSMO-BENCHMARKS.md#stitching-heading-and-color-cuts-in-bosmo-026)
 
 In Bosmo 0.2.5, [match a reference movie](BOSMO-ALIGNMENT.md) in Smooth or Ride, adjust the seam shift on the current shot, and press **M** to compare the original gyro and stitch with your corrections.

@@ -1,5 +1,11 @@
 # Bosmo and Rosmo on 0014 and 0056
 
+## Sound in Bosmo 0.2.7
+
+On a 12.11 s portrait 0014 edit with two transitions, a speed ramp, camera audio at 28% and music at 64%, the suggested threshold was −23 dB. At 10 dB depth the measured mean reduction was 3.98 dB across 581,381 stereo samples. The monitor mix and standalone AAC file matched byte for byte. Their decoded audio also matched the exported movie. A stereo tone test at 12 dB depth measured a 12 dB change in music during the voice interval. Separate bypass tones retained their levels within 0.3 dB. The test checks lookahead, hold and release using decoded samples.
+
+Over six alternating runs after one warmup, median time to prepare the mix fell from 278 to 232 ms with the ramp cache. On a 28.16 s timeline with four music layers and a 0.5×–1×–0.5× curve, median time went from 574 to 500 ms. Each comparison changed the threshold. Cached and fresh AAC and meter data matched for every pair. The measurements include process launch and exclude playback device latency.
+
 ## Stitching, heading and color cuts in Bosmo 0.2.6
 
 The new optical flow pass keeps a recent estimate where the lenses agree. It lets go when an object crosses the overlap and corrects the estimate against a narrower patch of the current sensors. This also runs without a reference movie. On every sampled frame in these ranges the balanced mean absolute difference between the two corrected luma samples at the cut was lower. The comparison uses 4,096 directions per frame, in 8-bit equivalent codes, with a fresh history per recording.

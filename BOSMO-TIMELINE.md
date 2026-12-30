@@ -173,3 +173,33 @@ One slider drag commits one change to the shot where the drag began. **Save view
 ```
 
 For a single file, pass just the inner `changes` object to `bosmo agent edit OLD.bosmo NEW.bosmo patch.json`. The read-only `seams` report measures the lenses at the chosen cut before this common rotation and grading. Use an exported movie to judge the effect on framing.
+## Music ducking
+
+In **Edit → Sound**, select a lane and choose **Music**, **Voice** or **Bypass**. Enable **Music ducking** to reduce all music lanes together as the camera or narration gets louder. Set the trigger to **Voice only** if wind or board noise is getting in the way. Camera audio remains in the mix. A bypass track keeps its level and never triggers a dip. The output limiter still acts on the final mix.
+
+The green chart shows music reduction through the timeline. The white cursor and number follow the playhead. **Use measured** sets the threshold near the loudest fifth of active trigger levels, ignoring silence below −60 dBFS. Treat it as a starting point. A lower threshold causes more ducking. A longer release brings the music back more slowly. Analysis responds to level, including wind and impacts. It does not recognize speech.
+
+Use a revisioned edit on a timeline with a music track. For narration, add an audio lane with `role` set to `voice` or change its role with the `audio` operation.
+
+```json
+{
+  "revision": 2,
+  "ops": [
+    {"op":"audio","lane":0,"settings":{"role":"music"}},
+    {"op":"ducking","settings":{"enabled":true,"camera":true,"depth_db":10,"threshold_db":-23,"release_ms":320}}
+  ]
+}
+```
+
+The optional `output.ducking` object is absent on earlier timelines. Use the `ducking` operation to patch individual settings and `enabled:false` to bypass while retaining the values. A first edit enables ducking by default. Accepted integer ranges follow.
+
+| Field | Default | Range |
+| --- | ---: | ---: |
+| depth_db | 10 | 1–24 |
+| threshold_db | −22 | −60 to −6 |
+| lookahead_ms | 12 | 0–50 |
+| attack_ms | 6 | 1–200 |
+| hold_ms | 90 | 0–1000 |
+| release_ms | 320 | 20–3000 |
+
+`timeline DIR mix NEW.m4a` reports reduction and suggested threshold when a music lane and a trigger are present. Mean reduction includes periods without music. The preview worker can reuse up to 256 MiB of pre-gain speed-ramp audio per session. Camera file identity, timestamps, trim, speed knots, rate and exact output sample count must match. Export always rebuilds the mix. A gain edit keeps the previous mix playing until its replacement is ready. Cuts and mute changes take effect immediately. Older builds may reject timelines containing roles or ducking settings.
