@@ -299,7 +299,7 @@ pub fn main() -> u8 {
         if args.is_empty() { args.push("studio") }
         if !args.is_empty() && args[0] == "agent" { args = args.slice(1, args.len()) }
         if args.len()==1 && args[0]=="--version" {
-            std.sys.Stdio.eprintln("Bosmo 0.2.7")
+            std.sys.Stdio.eprintln("Bosmo 0.2.8")
             return 0
         }
         if args.is_empty() || args[0] == "--help" {

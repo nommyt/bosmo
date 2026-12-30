@@ -74,7 +74,7 @@ priv fn scopes_panel(s:Studio,mut v:ui.View<Control>) {
     v.col("scopes",ui.Box {gap:6.0}) { v =>
         v.row("title",ui.Box {align:.Center,justify:.SpaceBetween}) { v =>
             let label=match s.area {0=>"Full frame",1=>"Top third",_=>"Bottom third"}
-            tool(mut v,"area",label,100.0,false,.ScopeArea)
+            dropdown(mut v,"area",label,106.0,.Area,s.area)
             v.row("options",ui.Box {gap:4.0}) { v =>
                 tool(mut v,"luma","Y",36.0,s.chart==0,.Chart {id:0})
                 tool(mut v,"rgb","RGB",48.0,s.chart==1,.Chart {id:1})

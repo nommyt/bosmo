@@ -1,0 +1,102 @@
+namespace bosmo
+
+@derive(Copy)
+priv enum ListKind { Format,Transfer,Area,Smoothing,Lens,Seam,Context }
+
+@derive(Copy)
+priv struct Popup { kind:ListKind,x:f32,y:f32,active:u64=0 }
+
+priv fn dropdown(mut v:ui.View<Control>,key:str,label:str,width:f32,kind:ListKind,active:u64) {
+    let style=v.style(ui.Style {bg:.Some(ink(0x2a2e35)),hover_bg:.Some(ink(0x3c424c)),
+        pressed_bg:.Some(ink(0x4a5059)),radius:6.0})
+    v.row(key,ui.Box {w:.Fixed {pt:width},h:.Fixed {pt:30.0},pad:ui.Insets.xy(8.0,0.0),
+        align:.Center,justify:.SpaceBetween,style}) { v =>
+        v.text("value",label,face(mut v,12.0,0xe5e8ec,ui.FACE_SEMIBOLD))
+        v.canvas("arrow",ui.Size {w:10.0,h:8.0}) { mut c,_ =>
+            stroke(mut c,1.0,2.0,5.0,6.0,1.5,0xc1cad7)
+            stroke(mut c,5.0,6.0,9.0,2.0,1.5,0xc1cad7)
+        }
+    }
+    v.on_input { move e =>
+        match e.kind {
+            .Down {button:.Left,..} => .Take
+            .Up {button:.Left} => if e.x>=0.0 && e.y>=0.0 && e.x<e.rect.w && e.y<e.rect.h {
+                .Send(.Popup {menu:Popup {kind,x:e.rect.x,y:e.rect.y+e.rect.h+5.0,active}})
+            } else { .Take }
+            _ => .Pass
+        }
+    }
+}
+
+priv fn list_action(kind:ListKind,id:u64) -> Control {
+    match kind {
+        .Format => .Ratio {id}
+        .Transfer => .Transfer {id}
+        .Area => .ScopeArea {id}
+        .Smoothing => .Follow {kind:2,smooth:id*20}
+        .Lens => .Lens {action:id==1}
+        .Seam => .Flow {enabled:id==1}
+        .Context => .Dismiss
+    }
+}
+
+priv fn menu_item(mut v:ui.View<Control>,name:str,command:Control,active:bool) {
+    let fg=if command is .Erase { 0xff9696 } else if active { 0xffc16c } else { 0xeef2f7 }
+    let style=v.style(ui.Style {
+        bg:.Some(ink(if active {0x40362b} else {0x252a31})),color:.Some(ink(fg))
+        hover_bg:.Some(ink(if command is .Erase {0x573037} else {0x3a4654}))
+        pressed_bg:.Some(ink(0x445365)),radius:5.0,pad:ui.Insets.xy(10.0,4.0)
+        text_align:.Some(.Left),font:ui.Font {size_pt:13.0,face:ui.FACE_MEDIUM,explicit_face:true}
+    })
+    v.button_box(name,if active {"✓   $name"} else { name },.Fill,.Fixed {pt:30.0},style,command)
+}
+
+priv fn options(s:Studio,mut v:ui.View<Control>,popup:Popup) {
+    let labels:Vec<str>=match popup.kind {
+        .Format => ["16:9   Landscape","9:16   Portrait","1:1   Square","360°   Panorama"]
+        .Transfer => ["Legacy","Rec.709","sRGB"]
+        .Area => ["Full frame","Top third","Bottom third"]
+        .Smoothing => ["0%","20%","40%","60%","80%","100%"]
+        .Lens => ["Standard","Action lens"]
+        .Seam => ["Fixed seam","Optical flow"]
+        .Context => []
+    }
+    let count=if popup.kind is .Context {
+        if picked_key(s) || s.spans.len()>1 { 3 } else { 2 }
+    } else { labels.len() }
+    let height=12.0+count.to_f32()*30.0
+    let vp=v.vp()
+    let x=std.num.clamp(popup.x,8.0,vp.w-204.0)
+    let preferred=if popup.kind is .Context { popup.y-height-6.0 }
+        else if popup.y+height>vp.h-8.0 { popup.y-height-40.0 } else { popup.y }
+    let y=std.num.clamp(preferred,8.0,vp.h-height-8.0)
+    let shield=v.style(ui.Style {overlay:true,blocks_input:true})
+    v.stack("options",ui.Box {style:shield,w:.Fill,h:.Fill}) { v =>
+        v.key(.Escape,ui.Mods {},.Dismiss)
+        v.rect("outside",ui.Box {w:.Fill,h:.Fill})
+        v.on_click(.Dismiss)
+        v.on_input { move e => if e.kind is .Down {button:.Right,..} { .Send(.Dismiss) } else { .Pass } }
+        v.col("placement",ui.Box {pad:ui.Insets {left:x,top:y},w:.Fill,h:.Fill}) { v =>
+            let style=v.style(ui.Style {overlay:true,blocks_input:true,bg:.Some(ink(0x252a31)),
+                border_w:1.0,border:.Some(ink(0x49515c)),radius:9.0,shadow_blur:14.0,shadow_dy:6.0,shadow_alpha:0.36})
+            v.col("choices",ui.Box {style,w:.Fixed {pt:196.0},h:.Fixed {pt:height},pad:ui.Insets.all(6.0)}) { v =>
+                if popup.kind is .Context {
+                    if picked_key(s) {
+                        menu_item(mut v,"Previous keyframe",.KeyStep {forward:false},false)
+                        menu_item(mut v,"Next keyframe",.KeyStep {forward:true},false)
+                        menu_item(mut v,"Delete keyframe",.Erase,false)
+                    } else {
+                        menu_item(mut v,"Duplicate clip",.Duplicate,false)
+                        if s.spans.len()>1 { menu_item(mut v,"Keep only this clip",.Keep,false) }
+                        menu_item(mut v,"Remove clip",.Erase,false)
+                    }
+                } else {
+                    for j in 0..labels.len() {
+                        let active=if popup.kind is .Smoothing {popup.active==j*20} else {popup.active==j}
+                        menu_item(mut v,labels[j],if active {.Dismiss} else {list_action(popup.kind,j)},active)
+                    }
+                }
+            }
+        }
+    }
+}

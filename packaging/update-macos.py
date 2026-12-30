@@ -111,6 +111,8 @@ def verify_archive(archive, commit):
 
 def update(check_only=False):
     current = validate(APP) if APP.exists() or APP.is_symlink() else None
+    if not api("/releases?per_page=1"):
+        return "Waiting for the first published macOS build"
     release = api("/releases/latest")
     tag = release["tag_name"]
     if not tag.startswith("mac-") or not SHA.fullmatch(tag[4:]):
@@ -156,28 +158,52 @@ def local_update(checkout, check_only=False):
     git("merge-base", "--is-ancestor", current, commit)
     if check_only:
         return f"Available {commit}"
-    if busy():
-        return "Bosmo is in use. Waiting for it to quit."
-    if api("")["id"] != REPO_ID or api("/commits/main")["sha"] != commit:
+    # Prepare once even when the user is still editing. Only the developer
+    # path caches a local build. Downloaded releases always require attestation.
+    ready = STATE / "Prepared.app"
+    if ready.is_symlink():
+        raise RuntimeError("Unexpected staging path")
+    if ready.exists() and validate(ready) != commit:
+        shutil.rmtree(ready)
+    if ready.exists() and busy():
+        return "Prepared update waiting for Bosmo to quit"
+
+    def matches_main():
+        return (git("rev-parse", "refs/heads/main") == commit
+                and git("rev-parse", "refs/remotes/origin/main") == commit
+                and git("rev-parse", "HEAD") == commit and git("branch", "--show-current") == "main"
+                and api("")["id"] == REPO_ID and api("/commits/main")["sha"] == commit)
+
+    if not matches_main():
         raise RuntimeError("The checkout does not match GitHub main")
-    os.environ.update(PATH=f"{HOME}/.blood/bin:{PATH}", BOSMO_COMMIT=commit)
-    if "SDKROOT" not in os.environ:
-        os.environ["SDKROOT"] = run("/usr/bin/xcrun", "--sdk", "macosx", "--show-sdk-path")
-    with tempfile.TemporaryDirectory(dir=STATE) as tmp:
-        source = Path(tmp) / "src"
-        source.mkdir()
-        tar = Path(tmp) / "src.tar"
-        git("archive", "--format=tar", "-o", tar, commit)
-        run("/usr/bin/tar", "-xf", tar, "-C", source)
-        for step in (["blood", "check", "--all-errors"], ["blood", "lint"],
-                     ["blood", "test", "--engine", "native"], ["packaging/bosmo-macos.sh"]):
-            subprocess.run(step, cwd=source, check=True, timeout=600)
-        if git("rev-parse", "refs/heads/main") != commit or api("/commits/main")["sha"] != commit:
-            return "A newer change arrived. Deferring installation."
-        with tempfile.TemporaryDirectory(dir=APP.parent, prefix=".bosmo-") as stage:
-            candidate = Path(stage) / APP.name
-            run("/usr/bin/ditto", source / "target" / APP.name, candidate)
-            return install(APP, current, candidate, commit)
+    if not ready.exists():
+        os.environ.update(PATH=f"{HOME}/.blood/bin:{PATH}", BOSMO_COMMIT=commit,
+                          BLOOD_DB=str(STATE / "build-db"))
+        if "SDKROOT" not in os.environ:
+            os.environ["SDKROOT"] = run("/usr/bin/xcrun", "--sdk", "macosx", "--show-sdk-path")
+        with tempfile.TemporaryDirectory(dir=STATE) as tmp:
+            source = Path(tmp) / "src"
+            source.mkdir()
+            tar = Path(tmp) / "src.tar"
+            git("archive", "--format=tar", "-o", tar, commit)
+            run("/usr/bin/tar", "-xf", tar, "-C", source)
+            for step in (["blood", "check", "--all-errors"], ["blood", "lint"],
+                         ["blood", "test", "--engine", "native"], ["packaging/bosmo-macos.sh"]):
+                subprocess.run(step, cwd=source, check=True, timeout=600)
+            built = source / "target" / APP.name
+            validate(built, commit)
+            if not matches_main():
+                return "A newer change arrived. Deferring installation."
+            os.rename(built, ready)
+        if busy():
+            return f"Prepared {commit}. Quit Bosmo to finish the update."
+    with tempfile.TemporaryDirectory(dir=APP.parent, prefix=".bosmo-") as stage:
+        candidate = Path(stage) / APP.name
+        run("/usr/bin/ditto", ready, candidate)
+        message = install(APP, current, candidate, commit)
+    if message.startswith("Installed "):
+        shutil.rmtree(ready)
+    return message
 
 
 def stop():
@@ -238,7 +264,7 @@ def main():
             return
         check = args.check or not (args.install or args.scheduled)
         message = local_update(args.checkout.resolve(), check) if args.checkout else update(check)
-        if not args.scheduled or not message.startswith("Up to date"):
+        if not args.scheduled or not message.startswith(("Up to date", "Prepared update waiting")):
             print(datetime.datetime.now().isoformat(timespec="seconds"), message)
 
 

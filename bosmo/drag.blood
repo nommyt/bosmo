@@ -50,25 +50,14 @@ priv fn ruler_drag(s:Studio,scale:f32,x:f32,y:f32,dx:f32,ratio:f32,finish:bool) 
             return .Slide {part:Part {kind:.Sound,index:j,origin,at:frame,length},finish}
         }
     }
-    if y>=37.0 && y<=57.0 {
-        let best:Option<Part> = .None
-        let distance:f32=8.0
-        for i in 0..s.spans.len() {
-            let span=s.spans[i]
-            if x+distance<span.start.to_f32()*scale || x-distance>span.end.to_f32()*scale { continue }
-            let shot=t.clips[i]
-            let e=shot.project.edit
-            for k in e.keys {
-                if k.frame<e.start || k.frame>=e.end { continue }
-                let origin=span.start+local_frame(shot,k.frame,t.rate)
-                let gap=std.f32.abs(origin.to_f32()*scale-x)
-                if gap>=distance { continue }
-                distance=gap
-                let frame=slide_frame(origin,delta,span.start,span.end-1)
-                best=.Some(Part {kind:.Key,index:i,key:k.frame,origin,at:frame})
-            }
-        }
-        if best is .Some(part) { return .Slide {part,finish} }
+    if key_hit(s,scale,x,y) is .Some(p) && p.source is .Some(key) {
+        let span=s.spans[p.index]
+        let frame=slide_frame(p.frame,delta,span.start,span.end-1)
+        return .Slide {part:Part {kind:.Key,index:p.index,key,origin:p.frame,at:frame},finish}
+    }
+    if y>=28.0 && y<75.0 {
+        let frame=std.num.min(n-1,std.f32.floor(std.num.max(0.0,ratio)*n.to_f32()).to_u64())
+        return .PickClip {frame}
     }
     .Seek {ratio}
 }

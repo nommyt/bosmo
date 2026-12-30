@@ -54,7 +54,7 @@ priv fn lens_edit(s:Studio,c:Control) -> str fails { Issue } {
     if i>=s.timeline.clips.len() { fail .Frame }
     let p=s.timeline.clips[i].project
     let patch=Changes {revision:p.revision}
-    if c is .Lens { patch.action=.Some(!p.edit.action) }
+    if c is .Lens {action} { patch.action=.Some(action) }
     else if s.tweak is .Some(a) {
         if a.axis==39 { patch.bank=.Some(a.value) }
         else if a.axis==40 { patch.curvature=.Some(a.value/100.0) }

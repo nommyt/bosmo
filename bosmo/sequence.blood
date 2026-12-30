@@ -224,3 +224,47 @@ test "joins stay on boundaries, must leave one solo frame and cannot outlive a s
     t.clips[2].join = Join { kind:"dissolve",frames:1 }
     assert (try t.plan()).is_err()
 }
+
+// Lift the selected shot out of transitions. Rebase timed overlays and audio
+// to its original in point in the same undoable timeline transaction.
+priv fn keep_clip(mut t:Timeline,index:u64) fails { Issue } {
+    if index>=t.clips.len() { fail .Frame }
+    let span=t.plan()?[index]
+    let shot=t.clips[index].clone()
+    shot.join=Join {}
+    t.clips=[move shot]
+    let marks=Vec.new<Marker>()
+    for m in t.marks {
+        if m.frame<span.start || m.frame>=span.end { continue }
+        let mark=m.clone()
+        mark.frame-=span.start
+        marks.push(move mark)
+    }
+    t.marks=move marks
+    let cues=Vec.new<Caption>()
+    for c in t.captions {
+        if c.end<=span.start || c.start>=span.end { continue }
+        let cue=c.clone()
+        cue.start=std.num.max(c.start,span.start)-span.start
+        cue.end=std.num.min(c.end,span.end)-span.start
+        cues.push(move cue)
+    }
+    t.captions=move cues
+    let start=span.start.to_f64()/t.rate.value()
+    let end=span.end.to_f64()/t.rate.value()
+    let tracks=Vec.new<Song>()
+    for m in t.music {
+        let a=std.num.max(start,m.start)
+        let stop=if m.duration>0.0 { m.start+m.duration } else { end }
+        let b=std.num.min(end,stop)
+        if b-a<0.001 { continue }
+        let track=m.clone()
+        track.start=a-start
+        track.offset+=a-m.start
+        track.duration=b-a
+        track.fade_in=std.num.clamp(m.fade_in-(a-m.start),0.0,track.duration)
+        track.fade_out=std.num.clamp(m.fade_out-(stop-b),0.0,track.duration-track.fade_in)
+        tracks.push(move track)
+    }
+    t.music=move tracks
+}

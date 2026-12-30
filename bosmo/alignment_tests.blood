@@ -206,8 +206,8 @@ test "camera inspector routes matching, applying and canceling to distinct actio
         s.analysis=.Some(Analysis {root:"test",revision:0,index:0,output:"temp.json",seam:true})
         w.invalidate()
         let _=w.step_with(s,mut sh,text,studio_draw)
-        w.input_with(mut s,.Down {x:1125.0,y:157.0},studio_draw,studio_on)
-        w.input_with(mut s,.Up {x:1125.0,y:157.0},studio_draw,studio_on)
+        w.input_with(mut s,.Down {x:1125.0,y:147.0},studio_draw,studio_on)
+        w.input_with(mut s,.Up {x:1125.0,y:147.0},studio_draw,studio_on)
         assert s.pending.take() is .Some(.StopTrack)
         assert s.timeline.revision==0
     }

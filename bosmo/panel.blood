@@ -79,13 +79,15 @@ priv fn inspector(s: Studio,mut v: ui.View<Control>) {
         slider(mut v,3,"Field of view",cam.fov,5.0,175.0)
         v.row("keyline",ui.Box { align:.Center,justify:.SpaceBetween }) { v =>
             tool(mut v,"set","◆   Set keyframe",132.0,false,.Key)
-            v.text("count","${e.keys.len()} keys",hint)
+            let count:u64=0
+            for k in e.keys { if k.frame>=e.start && k.frame<e.end { count+=1 } }
+            v.text("count",if count==1 {"1 key"} else {"$count keys"},hint)
         }
         v.rect("border",ui.Box { h:.Fixed {pt:1.0},style:panel(mut v,0x363b43,0.0) })
         v.row("stabilizer",ui.Box {align:.Center,justify:.SpaceBetween}) { v =>
             v.text("stab","STABILIZATION",hint)
             if s.timeline.output.format==0 {
-                tool(mut v,"lens",if e.action { "Action lens" } else { "Standard" },104.0,false,.Lens)
+                dropdown(mut v,"lens",if e.action { "Action lens" } else { "Standard" },108.0,.Lens,if e.action {1} else {0})
             }
         }
         v.row("stabilize",ui.Box { gap:2.0 }) { v =>
@@ -97,7 +99,7 @@ priv fn inspector(s: Studio,mut v: ui.View<Control>) {
         }
         v.row("motion",ui.Box {gap:8.0}) { v =>
             tool(mut v,"dips","Mark steep tilts",112.0,false,.MarkTilt)
-            tool(mut v,"flow",if e.flow { "Optical flow" } else { "Fixed seam" },120.0,false,.Flow)
+            dropdown(mut v,"flow",if e.flow { "Optical flow" } else { "Fixed seam" },120.0,.Seam,if e.flow {1} else {0})
         }
         v.row("review",ui.Box { gap:8.0 }) { v =>
             tool(mut v,"map","Seam map   S",112.0,s.inspection.mode==1,.Inspect {mode:1})
@@ -127,6 +129,13 @@ priv fn inspector(s: Studio,mut v: ui.View<Control>) {
 }
 
 priv fn studio_draw(s: Studio,mut v: ui.View<Control>) {
+    v.stack("window",ui.Box {w:.Fill,h:.Fill}) { v =>
+        studio_body(s,mut v)
+        if s.popup is .Some(menu) { options(s,mut v,menu) }
+    }
+}
+
+priv fn studio_body(s: Studio,mut v: ui.View<Control>) {
     let vp=v.vp()
     let t=s.timeline
     let n=total(s.spans)
@@ -138,10 +147,14 @@ priv fn studio_draw(s: Studio,mut v: ui.View<Control>) {
     let clock=face(mut v,13.0,0xffbd65,ui.FACE_TABULAR_MONO)
     let slot=ui.ExternalSlot {raw:1u32}
     let width=std.num.max(80.0,vp.w-332.0)
-    let height=std.num.max(80.0,vp.h-312.0)
+    let height=std.num.max(80.0,vp.h-302.0)
     let scale=std.num.min(width/w.to_f32(),height/h.to_f32())
     let size=ui.Size { w:w.to_f32()*scale,h:h.to_f32()*scale }
-    v.col("studio",ui.Box { h:.Fill,gap:12.0,pad:ui.Insets.all(16.0),style:panel(mut v,0x101216,0.0) }) { v =>
+    v.col("studio",ui.Box { w:.Fill,h:.Fill,gap:12.0,pad:ui.Insets {top:6.0,bottom:16.0,left:16.0,right:16.0},style:panel(mut v,0x101216,0.0) }) { v =>
+        if s.picked.is_some() {
+            v.key(.Backspace,ui.Mods {},.Erase)
+            v.key(.Delete,ui.Mods {},.Erase)
+        }
         v.key(.Space,ui.Mods {},.Toggle)
         v.key(.Escape,ui.Mods {},.Cancel)
         v.key(.Left,ui.Mods {},.Step {forward:false})
@@ -157,10 +170,16 @@ priv fn studio_draw(s: Studio,mut v: ui.View<Control>) {
         v.key(.Char {ch:122u32},ui.Mods {cmd:true},.Undo)
         v.key(.Char {ch:122u32},ui.Mods {cmd:true,shift:true},.Redo)
         v.row("bar",ui.Box { h:.Fixed {pt:34.0},align:.Center,gap:9.0 }) { v =>
-            v.text("wordmark","bosmo",face(mut v,24.0,0xffb34a,ui.FACE_USER))
-            v.text("slash","/",subtle)
-            if s.notice.is_empty() && vp.w>1080.0 { v.text("name",brief(s.name,16),white) }
-            v.text("status",if s.notice.is_empty() { "Saved  ·  r${t.revision}" } else { s.notice },subtle)
+            // The full-size content view shares the first row with AppKit.
+            v.spacer("window-buttons",.Fixed {pt:64.0},.Fixed {pt:1.0})
+            v.text("wordmark","bosmo",face(mut v,22.0,0xffb34a,ui.FACE_USER))
+            if s.notice.is_empty() {
+                if vp.w>=1180.0 {
+                    v.text("slash","/",subtle)
+                    v.text("name",brief(s.name,if vp.w>=1300.0 {22} else {13}),white)
+                }
+                v.text("status",if vp.w<1090.0 {"r${t.revision}"} else {"Saved  ·  r${t.revision}"},subtle)
+            } else { v.text("status",brief(s.notice,if vp.w<1160.0 {14} else if vp.w<1320.0 {30} else {50}),subtle) }
             v.space()
             tool(mut v,"projects","Projects",78.0,s.pane==2,.Pane { id:2 })
             tool(mut v,"media","Media",64.0,s.pane==1,.Pane { id:1 })
@@ -170,7 +189,7 @@ priv fn studio_draw(s: Studio,mut v: ui.View<Control>) {
             tool(mut v,"undo","Undo",60.0,false,.Undo)
             tool(mut v,"redo","Redo",60.0,false,.Redo)
             if n>0 {
-                tool(mut v,"ratio",format,72.0,false,.Ratio)
+                dropdown(mut v,"ratio",format,82.0,.Format,t.output.format)
             }
             if s.exporting is .Some(rev) {
                 if vp.w>=1190.0 { v.text("revision","r$rev",subtle) }
@@ -260,18 +279,36 @@ priv fn tracks(s: Studio,mut v: ui.View<Control>) {
             v.text("timeline","Timeline",face(mut v,16.0,0xf5f7fa,ui.FACE_USER))
             let shots=if s.spans.len()==1 { "1 shot" } else { "${s.spans.len()} shots" }
             if s.ghost is .Some(g) { v.text("move","Move to   ${code_time(g.at,t.rate)}",subtle) }
+            else if s.picked is .Some(p) {
+                let name=if p.source.is_some() {"Keyframe"} else {"Clip ${p.index+1}"}
+                v.text("selected","$name   ·   ${code_time(p.frame,t.rate)}",face(mut v,12.0,0xffc372,ui.FACE_SEMIBOLD))
+            }
             else { v.text("length","$shots   ·   ${s.pins.len()} marks",subtle) }
             v.space()
-            if !s.pins.is_empty() && v.vp().w>=1190.0 {
+            if s.picked.is_some() {
+                if picked_key(s) {
+                    tool(mut v,"prev-key","‹ Key",60.0,false,.KeyStep {forward:false})
+                    tool(mut v,"next-key","Key ›",60.0,false,.KeyStep {forward:true})
+                    tool(mut v,"delete-key","Delete keyframe",128.0,false,.Erase)
+                } else {
+                    if s.spans.len()>1 { tool(mut v,"keep","Keep only clip",114.0,false,.Keep) }
+                    tool(mut v,"remove-clip","Remove clip",104.0,false,.Erase)
+                }
+            }
+            if !s.pins.is_empty() && v.vp().w>=1190.0 && s.picked.is_none() {
                 tool(mut v,"prev-pin","‹ Mark",68.0,false,.Visit {forward:false})
                 tool(mut v,"next-pin","Mark ›",68.0,false,.Visit {forward:true})
             }
-            tool(mut v,"previous","Previous cut",98.0,false,.Cut {forward:false})
-            tool(mut v,"next","Next cut",78.0,false,.Cut {forward:true})
+            if s.picked.is_none() || v.vp().w>=1160.0 {
+                tool(mut v,"previous","Previous cut",98.0,false,.Cut {forward:false})
+                tool(mut v,"next","Next cut",78.0,false,.Cut {forward:true})
+            }
             tool(mut v,"split","Split",64.0,false,.Split)
             tool(mut v,"mark","+ Marker",84.0,false,.Mark)
-            tool(mut v,"left","Move left",82.0,false,.Shift {right:false})
-            tool(mut v,"right","Move right",92.0,false,.Shift {right:true})
+            if !picked_key(s) {
+                tool(mut v,"left","Move left",82.0,false,.Shift {right:false})
+                tool(mut v,"right","Move right",92.0,false,.Shift {right:true})
+            }
         }
         v.row("time",ui.Box { justify:.SpaceBetween }) { v =>
             for i in 0..9 {
@@ -358,12 +395,44 @@ priv fn tracks(s: Studio,mut v: ui.View<Control>) {
                 c.tri_solid(ui.canvas.Pt.new(x-4.0,2.0),ui.canvas.Pt.new(x+4.0,2.0),ui.canvas.Pt.new(x,10.0),ink(color),0u32)
             }
             let x=s.frame.to_f32()*scale
+            if s.picked is .Some(p) && p.source.is_none() {
+                let span=s.spans[p.index]
+                let a=span.start.to_f32()*scale+1.0
+                let b=std.num.max(a+1.0,(span.end-span.overlap).to_f32()*scale-1.0)
+                stroke(mut c,a,29.0,b,29.0,2.5,0xffc46a)
+                stroke(mut c,a,65.0,b,65.0,2.5,0xffc46a)
+                stroke(mut c,a,29.0,a,65.0,2.5,0xffc46a)
+                stroke(mut c,b,29.0,b,65.0,2.5,0xffc46a)
+            }
             if s.drop_at is .Some(at) {
                 let dx=if at<s.spans.len() { s.spans[at].start.to_f32()*scale } else { width-2.0 }
                 stroke(mut c,dx,0.0,dx,89.0,4.0,0x6bfed0)
             }
             stroke(mut c,x,1.0,x,87.0,2.0,0xffb34a)
             stroke(mut c,x-4.0,2.0,x+4.0,2.0,4.0,0xffb34a)
+            if s.picked is .Some(p) && p.source.is_some() {
+                let k=p.frame.to_f32()*scale
+                // Paint the selected diamond last so even dense keys stay readable.
+                for side in [-1.0f32,1.0f32] {
+                    stroke(mut c,k-8.0,47.0,k,47.0+side*9.0,3.5,0x191c21)
+                    stroke(mut c,k+8.0,47.0,k,47.0+side*9.0,3.5,0x191c21)
+                }
+                for j in 0..15 {
+                    let dx=j.to_f32()-7.0
+                    let h=8.0-std.f32.abs(dx)
+                    stroke(mut c,k+dx,47.0-h,k+dx,47.0+h,1.2,0xffbd57)
+                }
+            }
+        }
+        v.on_input { move e =>
+            match e.kind {
+                .Down {button:.Right,..} => .Send(.Point {x:e.x,y:e.y})
+                .Move | .Up {button:.Right} => if s.pointer.is_some() {
+                    .Send(.Motion {x:e.x,y:e.y,width:e.rect.w,left:e.rect.x,top:e.rect.y,finish:e.kind is .Up})
+                } else { .Pass }
+                .Cancel => .Send(.Cancel)
+                _ => .Pass
+            }
         }
         v.on_drag { e =>
             if e.kind is .Cancel { .Some(.Cancel) }

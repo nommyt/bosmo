@@ -1,0 +1,117 @@
+namespace bosmo
+
+test "timeline selection seeks the key view and deletes the exact split copy during playback" {
+    provide { ui.WindowHost,std.sys.Host } {
+        let s=demo_studio()?
+        let keys:Vec<Key>=[Key {frame:60,view:Camera {yaw:23.0}},Key {frame:158,view:Camera {yaw:42.0}}]
+        s.timeline.clips[0].project.edit.keys=keys.clone()
+        s.timeline.clips[1].project.edit.keys=keys.clone()
+        let w=ui.Scene.open<Control>(512,1344.0,848.0)
+        w.prefer(.Instant)
+        let sh=ui.Window.headless(.Dark)
+        let text=ui.OutlineText {}
+        let _=w.step_with(s,mut sh,text,studio_draw)
+        w.input_with(mut s,.Down {x:150.0,y:776.0},studio_draw,studio_on)
+        w.input_with(mut s,.Up {x:150.0,y:776.0},studio_draw,studio_on)
+        assert s.picked is .Some(Pick {index:0,source:.Some(60),..})
+        assert s.frame==50 && current_view(s).yaw==23.0 && s.pending.is_none()
+        step_key(mut s,true)
+        assert s.frame==140 && cursor(s)==(1u64,158u64) && current_view(s).yaw==42.0
+        s.playing=true
+        s.frame=202
+        w.invalidate()
+        let _=w.step_with(s,mut sh,text,studio_draw)
+        w.input_with(mut s,.Key {key:.Backspace,mods:ui.Mods {}},studio_draw,studio_on)
+        assert s.pending.take() is .Some(.Erase)
+        try_button(mut s,.Erase)?
+        assert s.timeline.clips[1].project.edit.keys.len()==1 && s.timeline.clips[0].project.edit.keys.len()==2
+        assert s.picked.is_none() && s.playing
+        w.input_with(mut s,.Key {key:.Delete,mods:ui.Mods {}},studio_draw,studio_on)
+        assert s.pending.is_none()
+    }
+}
+
+test "timeline selection right click and right drag route to different actions" {
+    provide {ui.WindowHost,std.sys.Host} {
+        let s=demo_studio()?
+        let w=ui.Scene.open<Control>(512,1344.0,848.0)
+        w.prefer(.Instant)
+        let sh=ui.Window.headless(.Dark)
+        let text=ui.OutlineText {}
+        let _=w.step_with(s,mut sh,text,studio_draw)
+        let time:u64=120000000
+        for k in [ui.engine.EV_DOWN,ui.engine.EV_MOVE,ui.engine.EV_UP] {
+            let ev=ui.engine.HostEvent {kind:k,mods:1u32<<ui.engine.BUTTON_SHIFT,
+                a:if k==ui.engine.EV_DOWN { 2400 } else { 19200 },b:12416,t_ns:time}
+            assert sh.route_event_with(ev,mut w,mut s,studio_draw,studio_on)
+            let _=w.step_with(s,mut sh,text,studio_draw)
+            if k==ui.engine.EV_MOVE { assert s.drop_at==.Some(2u64) && s.pending.is_none() }
+            time+=50000000
+        }
+        assert s.popup.is_none() && s.pending.take() is .Some(.MoveClip {index:0,to:1})
+        try_button(mut s,.MoveClip {index:0,to:1})?
+        assert s.timeline.clips[0].project.edit.start==130
+        w.invalidate()
+        let _=w.step_with(s,mut sh,text,studio_draw)
+        for k in [ui.engine.EV_DOWN,ui.engine.EV_UP] {
+            let ev=ui.engine.HostEvent {kind:k,mods:1u32<<ui.engine.BUTTON_SHIFT,a:2400,b:12416,t_ns:time}
+            assert sh.route_event_with(ev,mut w,mut s,studio_draw,studio_on)
+            let _=w.step_with(s,mut sh,text,studio_draw)
+            time+=50000000
+        }
+        assert s.popup is .Some(Popup {kind:.Context,..}) && s.pending.is_none()
+        w.input_with(mut s,.Down {x:235.0,y:749.0},studio_draw,studio_on)
+        w.input_with(mut s,.Up {x:235.0,y:749.0},studio_draw,studio_on)
+        assert s.popup.is_none() && s.pending.take() is .Some(.Erase)
+        try_button(mut s,.Erase)?
+        assert s.spans.len()==1 && s.timeline.clips[0].project.edit.start==10
+    }
+}
+
+test "timeline selection format dropdown chooses portrait directly and dismisses outside" {
+    provide {ui.WindowHost,std.sys.Host} {
+        let s=demo_studio()?
+        let w=ui.Scene.open<Control>(512,1344.0,848.0)
+        w.prefer(.Instant)
+        let sh=ui.Window.headless(.Dark)
+        let text=ui.OutlineText {}
+        let _=w.step_with(s,mut sh,text,studio_draw)
+        for pass in 0..2 {
+            w.input_with(mut s,.Down {x:1160.0,y:24.0},studio_draw,studio_on)
+            w.input_with(mut s,.Up {x:1160.0,y:24.0},studio_draw,studio_on)
+            assert s.popup is .Some(Popup {kind:.Format,..}) && s.pending.is_none()
+            let _=w.step_with(s,mut sh,text,studio_draw)
+            let x:f32=if pass==0 {350.0} else {1200.0}
+            w.input_with(mut s,.Down {x,y:94.0},studio_draw,studio_on)
+            w.input_with(mut s,.Up {x,y:94.0},studio_draw,studio_on)
+            assert s.popup.is_none() && !s.playing
+            let _=w.step_with(s,mut sh,text,studio_draw)
+        }
+        assert s.pending.take() is .Some(.Ratio {id:1})
+        try_button(mut s,.Ratio {id:1})?
+        assert s.timeline.output.format==1
+    }
+}
+
+test "timeline selection preserves overlays, trims music and undoes keep in one revision" {
+    provide {std.sys.Host} {
+        let tmp=std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir=tmp.path()
+        let s=demo_studio()?
+        s.timeline.marks=[Marker {frame:1},Marker {frame:120}]
+        s.timeline.captions=[Caption {start:102,end:162,text:"Test"}]
+        s.timeline.music=[Song {path:"track.wav",duration:12.0,offset:2.0}]
+        std.sys.Fs.make_dir_all("$dir/.bosmo")?
+        write_new("$dir/.bosmo/timeline.json",std.json.encode(s.timeline))?
+        pick_clip(mut s,180)
+        studio_action(mut s,dir,.Keep)?
+        assert s.timeline.revision==1 && s.spans.len()==1 && total(s.spans)==420
+        assert s.timeline.clips[0].project.edit.start==130 && s.frame==0
+        assert s.timeline.music[0].offset>5.73 && s.timeline.music[0].offset<5.74
+        assert s.timeline.captions[0].start==0 && s.timeline.captions[0].end==50
+        assert s.timeline.marks.len()==1 && s.timeline.marks[0].frame==8
+        studio_action(mut s,dir,.Undo)?
+        assert s.spans.len()==2 && s.timeline.music[0].offset==2.0 && s.picked.is_none()
+    }
+}

@@ -1,0 +1,130 @@
+namespace bosmo
+
+// Selection belongs to a clip, not to the moving playback cursor. A key's
+// source frame remains unambiguous even when speed changes skip a sample.
+@derive(Copy)
+priv struct Pick { index:u64,frame:u64,source:Option<u64> = .None }
+
+@derive(Copy)
+priv struct Press { x:f32,y:f32,moved:bool=false }
+
+priv fn clear_pick(mut s:Studio) {
+    s.picked=.None
+    s.pointer=.None
+    s.drop_at=.None
+    s.popup=.None
+}
+
+priv fn clip_target(s:Studio) -> u64 {
+    if s.picked is .Some(p) && p.source.is_none() { p.index } else { shot_at(s.spans,s.frame) }
+}
+
+priv fn picked_key(s:Studio) -> bool {
+    if s.picked is .Some(p) { p.source.is_some() } else { false }
+}
+
+priv fn inspecting_key(s:Studio) -> Option<Pick> {
+    if !s.playing && s.picked is .Some(p) && p.source.is_some() && p.frame==s.frame { .Some(p) }
+    else { .None }
+}
+
+priv fn pick_key(mut s:Studio,index:u64,source:u64,frame:u64) {
+    seek(mut s,frame)
+    s.inspection=Inspection {}
+    s.picked=.Some(Pick {index,source:.Some(source),frame})
+}
+
+priv fn pick_clip(mut s:Studio,frame:u64) {
+    seek(mut s,frame)
+    s.picked=.Some(Pick {index:shot_at(s.spans,s.frame),frame:s.frame})
+}
+
+priv fn key_hit(s:Studio,scale:f32,x:f32,y:f32) -> Option<Pick> {
+    if y<37.0 || y>57.0 { return .None }
+    let best:Option<Pick> = .None
+    let distance:f32=8.0
+    for i in 0..s.spans.len() {
+        let span=s.spans[i]
+        if x+distance<span.start.to_f32()*scale || x-distance>span.end.to_f32()*scale { continue }
+        let shot=s.timeline.clips[i]
+        let e=shot.project.edit
+        for k in e.keys {
+            if k.frame<e.start || k.frame>=e.end { continue }
+            let frame=span.start+local_frame(shot,k.frame,s.timeline.rate)
+            let gap=std.f32.abs(frame.to_f32()*scale-x)
+            if gap>=distance { continue }
+            distance=gap
+            best=.Some(Pick {index:i,frame,source:.Some(k.frame)})
+        }
+    }
+    best
+}
+
+// Step in source order, including keys which land on the same output pixel.
+priv fn step_key(mut s:Studio,forward:bool) {
+    let (i,f)=cursor(s)
+    let index=i
+    let source=f
+    if s.picked is .Some(p) && p.source is .Some(k) { index=p.index;source=k }
+    let best:Option<Pick> = .None
+    for j in 0..s.spans.len() {
+        if (forward && j<index) || (!forward && j>index) { continue }
+        let shot=s.timeline.clips[j]
+        let e=shot.project.edit
+        for k in e.keys {
+            if k.frame<e.start || k.frame>=e.end { continue }
+            if j==index && (if forward { k.frame<=source } else { k.frame>=source }) { continue }
+            let frame=s.spans[j].start+local_frame(shot,k.frame,s.timeline.rate)
+            best=.Some(Pick {index:j,frame,source:.Some(k.frame)})
+            if forward { break }
+        }
+        if forward && best.is_some() { break }
+    }
+    if best is .Some(p) && p.source is .Some(k) { pick_key(mut s,p.index,k,p.frame) }
+}
+
+priv fn erase_op(s:Studio) -> str fails { Issue } {
+    let .Some(p)=s.picked else { fail .Frame }
+    if p.index>=s.spans.len() { fail .Frame }
+    if p.source is .Some(k) {
+        let project=s.timeline.clips[p.index].project
+        if k<project.edit.start || k>=project.edit.end { fail .Frame }
+        for key in project.edit.keys {
+            if key.frame==k {
+                return "{\"op\":\"shot\",\"index\":${p.index},\"changes\":{\"revision\":${project.revision},\"remove\":[$k]}}"
+            }
+        }
+        fail .Frame
+    }
+    "{\"op\":\"remove\",\"index\":${p.index}}"
+}
+
+priv fn press_track(mut s:Studio,x:f32,y:f32) {
+    if y>=28.0 && y<75.0 { s.pointer=.Some(Press {x,y}) }
+}
+
+priv fn move_track(mut s:Studio,x:f32,y:f32,width:f32,left:f32,top:f32,finish:bool) {
+    let .Some(press)=s.pointer else { return }
+    let n=total(s.spans)
+    if finish { s.pointer=.None }
+    let scale=width/n.to_f32()
+    let frame=std.num.min(n-1,std.f32.floor(std.num.max(0.0,press.x/scale)).to_u64())
+    let index=shot_at(s.spans,frame)
+    let moved=press.moved || std.f32.abs(x-press.x)>=4.0 || std.f32.abs(y-press.y)>=4.0
+    if moved {
+        if !finish { s.pointer=.Some(Press {x:press.x,y:press.y,moved:true}) }
+        if y<0.0 || y>90.0 || x<0.0 || x>width { return }
+        let slot=insertion(s.spans,x/width)
+        let to=if slot>index { slot-1 } else { slot }
+        if !finish {
+            s.picked=.Some(Pick {index,frame})
+            if to!=index { s.drop_at=.Some(slot) }
+        } else if to!=index { s.pending=.Some(.MoveClip {index,to}) }
+        else { pick_clip(mut s,frame) }
+    } else if finish {
+        if key_hit(s,scale,press.x,press.y) is .Some(key) && key.source is .Some(k) {
+            pick_key(mut s,key.index,k,key.frame)
+        } else { pick_clip(mut s,frame) }
+        s.popup=.Some(Popup {kind:.Context,x:left+x,y:top+y})
+    }
+}

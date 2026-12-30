@@ -9,6 +9,14 @@ concurrency:
   group: bosmo-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  updater:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 -IB packaging/test_updates.py
   macos:
     if: github.ref == 'refs/heads/main'
     runs-on: macos-latest
@@ -35,6 +43,7 @@ jobs:
           if ! command -v magick >/dev/null; then HOMEBREW_NO_AUTO_UPDATE=1 brew install imagemagick; fi
       - name: Check Blood and run the tests that do not need physical Metal hardware
         run: |
+          python3 -IB packaging/test_updates.py
           blood version
           blood check --all-errors
           blood lint
@@ -53,6 +62,16 @@ jobs:
         with:
           subject-path: Bosmo-macOS-arm64.zip
           create-storage-record: false
+      - name: Verify the archive using the same policy as the updater
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3 4; do
+            if python3 -IB -c 'import os, runpy; runpy.run_path("packaging/update-macos.py")["verify_archive"]("Bosmo-macOS-arm64.zip", os.environ["GITHUB_SHA"])'; then exit 0; fi
+            sleep "$((attempt * 5))"
+          done
+          exit 1
       - name: Publish a unique release for this commit
         env:
           GH_TOKEN: ${{ github.token }}

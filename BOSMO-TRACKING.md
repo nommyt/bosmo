@@ -9,7 +9,7 @@ To package a local copy of the model with the app, run `BOSMO_SNOW_PACK=/path/to
 1. Choose a frame where the subject is easy to distinguish. Move outside any transition. Select **Camera → Track subject**. The editor holds that frame for selection.
 2. Drag a box around the subject on the video, keeping the background out of the box. Escape cancels selection. Tracking starts at that source frame and goes forward to the end of the shot or the next follow boundary.
 3. Review the result. Mint indicates visual matches, amber indicates estimates. Use **Next gap** to visit an estimated span. A match can still be wrong. Check nearby people, fast turns and trees, particularly where the subject changes size.
-4. Use **Follow from** and **Follow until** at the playhead to trim the active range. **Smooth** cycles the strength. Use **Track again** for a correction starting at a clear frame. **Clear follow** removes that section. Undo restores the last edit.
+4. Use **Follow from** and **Follow until** at the playhead to trim the active range. Choose the strength from the **Smooth** menu. Use **Track again** for a correction starting at a clear frame. **Clear follow** removes that section. Undo restores the last edit.
 
 Tracking runs in a local worker. Playback and seeking are available during analysis. A saved change to the timeline or a folder switch invalidates a pending result. Run tracking again after making the change. Only one tracking job runs in a window. **Cancel tracking** stops it. Project files contain observations and can be opened and rendered without the original model.
 

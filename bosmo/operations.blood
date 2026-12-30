@@ -169,6 +169,10 @@ priv fn apply_one(mut t: Timeline, root: str, op: std.json.Cursor)
             t.clips[i].join = Join {}
             t.add(i+1,copy)?
         }
+        "keep" => {
+            fields(op,"index")?
+            keep_clip(mut t,i)?
+        }
         "remove" => {
             fields(op,"index")?
             let _ = t.clips.remove(i) catch { _ => fail .Frame }

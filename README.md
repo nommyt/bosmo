@@ -2,13 +2,15 @@
 
 A local DJI Osmo 360 editor written in [Blood](https://github.com/anomalyco/blood). Reframe two fisheye streams, stabilize from the camera gyro, edit a multi-shot timeline and export 10-bit HEVC. The desktop app and headless CLI share the same timeline and render engine.
 
-**Apple silicon test build · 0.2.7** · [Mac builds](https://github.com/nommyt/bosmo/releases) · [Editor guide](BOSMO.md) · [Timeline API](BOSMO-TIMELINE.md) · [Benchmarks](BOSMO-BENCHMARKS.md)
+**Apple silicon test build · 0.2.8** · [Mac builds](https://github.com/nommyt/bosmo/releases) · [Editor guide](BOSMO.md) · [Timeline API](BOSMO-TIMELINE.md) · [Benchmarks](BOSMO-BENCHMARKS.md)
 
 ## Start editing
 
 Install FFmpeg with FFprobe. Open Bosmo, choose a folder of OSV recordings and click a recording in Media to start a timeline. Use separate folders for independent timelines. Bosmo stores edits in `.bosmo` under the project and writes exports alongside it.
 
 - **Frame the shot.** Right-drag to look around during playback. Scroll to zoom. Left-click or press Space to play or pause. Use a saved angle or camera path on the next clip.
+- **Cut a short clip.** Split at both ends, click the blue section between the cuts, then choose **Keep only clip** and **Export**. Command-Z restores the timeline. Right-click a clip for more actions or right-drag to change its order.
+- **Review a keyframe.** Click a diamond to seek to its camera view. Use the adjacent key arrows to separate crowded points. Delete or Backspace removes the highlighted item. Escape clears selection.
 - **Review the stitch.** Compare fixed and optical flow stitching, Horizon, Lock, Smooth and Ride. [Match a reference export](BOSMO-ALIGNMENT.md) and press M to inspect the correction.
 - **Edit.** Trim, split, reorder, crossfade, retime, mix audio and add titles. Duck music under original sound or a voice track. Load a CUBE, adjust a profile and press B to compare with the ungraded image.
 - **Track.** [Box a subject and repair a gap](BOSMO-TRACKING.md) using a compatible local embedding pack. Review estimates through occlusions. Model weights, camera LUTs and test recordings are separate.
@@ -26,7 +28,7 @@ packaging/update-macos.py --enable
 
 The per-user LaunchAgent checks at login and every five minutes. It waits while Bosmo or its rendering processes are running. The last installed app and update log are under `~/Library/Application Support/Bosmo/Updates`. Run `packaging/update-macos.py --disable` to stop checks. To roll back, disable updates, quit Bosmo and restore `Previous.app` to `/Applications/Bosmo.app`. The updater is separate from the editor. Rerun the enable command to upgrade the helper.
 
-For development on a trusted source checkout, run `packaging/update-macos.py --enable --checkout "$PWD"` instead. Every minute this checks local main for a new commit. It requires the checked-out commit, origin/main and GitHub main to agree. It builds a clean source snapshot locally and runs the full native tests before installation. This mode uses the local Blood compiler, ImageMagick and SDK. It leaves uncommitted work alone. Pull main to pick up changes pushed from another machine.
+For development on a trusted source checkout, run `packaging/update-macos.py --enable --checkout "$PWD"` instead. Every minute this checks local main for a new commit. It requires the checked-out commit, origin/main and GitHub main to agree. It builds a clean source snapshot locally and runs the full native tests. A tested update waits in `Prepared.app` until the editor and its rendering processes have quit. This mode uses the local Blood compiler, ImageMagick and SDK. It leaves uncommitted work alone. Pull main to pick up changes pushed from another machine.
 
 ## Agent workflow
 

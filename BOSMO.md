@@ -2,6 +2,13 @@
 
 Bosmo is an in-progress, local Blood port of Rosmo 0.27, based on `f88bc1f`. Use it to turn DJI Osmo 360 recordings into stabilized, graded HEVC movies or [edit a multi-shot sequence](BOSMO-TIMELINE.md) with speed ramps, music, captions, markers and transitions. The Blood package builds independently of Cargo. The original Rust implementation lives separately. You can use both editors on separate project files.
 
+In Bosmo 0.2.8, use the menu beside Export to choose portrait, landscape, square or 360°. Lens, seam, smoothing, color input and histogram region have their own menus.
+
+- **Review a keyframe.** Click its diamond. While paused, the preview shows that exact source frame and angle even inside a dissolve or speed ramp. During playback, the playhead keeps moving. The amber selection stays on the key you picked. Use **‹ Key** and **Key ›** to reach closely spaced keys. Drag a diamond to retime it.
+- **Remove an item.** Click a diamond or the blue clip body, then press Delete or Backspace. You can also right-click the item or use the timeline toolbar. Escape closes a menu or clears the selection. Command-Z undoes a change.
+- **Move a clip.** Right-drag across neighboring clips. The mint line shows the destination. Release to insert, or drag outside the timeline to cancel.
+- **Export one section.** Split at both ends. Click the section above or below the row of diamonds and choose **Keep only clip**, then **Export**. This edits the saved timeline, including timed captions and music. Undo once to restore the other clips. Original recordings remain untouched.
+
 In Bosmo 0.2.7, [duck music under camera sound or narration](BOSMO-TIMELINE.md#music-ducking). The mix continues playing while a gain adjustment is prepared. Enable automatic updates using the [installation guide](README.md#macos-updates).
 
 In Bosmo 0.2.6, use **B** for a live before-color preview. Sliders, profiles and compatible cuts keep the active decoder and stitch. Motion matching reads more of the turns, and the optical flow pass rechecks the current pair of lenses at a finer scale. [Measurements and limits](BOSMO-BENCHMARKS.md#stitching-heading-and-color-cuts-in-bosmo-026)
@@ -206,7 +213,7 @@ Use a valid nonempty OSV timeline for the optional GPU test. It compares a live 
 
 ### Evaluate the snow and the board
 
-In Color, select **Y** for luma, **RGB** to see each channel, or **Off** to stop collecting statistics. Click **Full frame** to cycle through the top and bottom thirds. This lets you examine bright snow and the darker board separately. The chart groups four codes per point and uses square-root height. The clipping indicators and agent results use all 256 bins.
+In Color, select **Y** for luma, **RGB** to see each channel, or **Off** to stop collecting statistics. Use the **Full frame** menu to choose the top or bottom third. This lets you examine bright snow and the darker board separately. The chart groups four codes per point and uses square-root height. The clipping indicators and agent results use all 256 bins.
 
 ```sh
 target/bosmo studio Board 495 --rgb

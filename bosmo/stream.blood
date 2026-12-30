@@ -42,6 +42,7 @@ priv struct Canvas {
     w: u64,h: u64,preview: bool,layer: Handle
     title: Option<TitlePatch> = .None
     camera: Option<Camera> = .None
+    solo: Option<Pick> = .None
     display: Option<Handle> = .None
     meter: Option<Meter> = .None
     tweak: Option<Adjustment> = .None
@@ -255,6 +256,14 @@ priv fn outgoing(span: Span,f: u64) -> Layer {
 priv fn composite(mut a: Option<Stream>, mut b: Option<Stream>, t: Timeline, spans: [Span], i: u64,
     f: u64, end: u64, canvas: Canvas, planes: [Handle], mut pixels: [u8])
     needs { std.sys.Fs,Av,Metal } fails { Issue,std.sys.IoError } {
+    // A key may fall between output samples, or on either side of a dissolve.
+    // Only the paused monitor requests an isolated source frame.
+    if canvas.preview && canvas.solo is .Some(p) && p.source is .Some(key) && f==p.frame {
+        let pos=Address {index:p.index,frame:key,last:t.clips[p.index].project.edit.end-1,layer:Layer {}}
+        if p.index==i { project_sample(mut a,t,pos,canvas,planes,mut pixels)? }
+        else { project_sample(mut b,t,pos,canvas,planes,mut pixels)? }
+        return
+    }
     let layer = outgoing(spans[i],f)
     project_sample(mut a,t,address(t,spans,i,f,end,layer),canvas,planes,mut pixels)?
     if layer.side==0 { return }
