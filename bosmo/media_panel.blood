@@ -29,11 +29,14 @@ priv fn clip_label(name: str) -> (str,str) {
 // Snap a dragged source to the nearest visible cut. Spans in a transition
 // overlap. Use the start of the incoming shot, just as the playhead does.
 priv fn insertion(spans: [Span],ratio: f32) -> u64 {
+    insertion_at(spans,std.num.clamp(ratio,0.0,1.0).to_f64()*total(spans).to_f64())
+}
+
+priv fn insertion_at(spans:[Span],f:f64) -> u64 {
     let n=total(spans)
-    let f=std.num.clamp(ratio,0.0,1.0)*n.to_f32()
     for i in 0..spans.len() {
         let b=if i+1<spans.len() { spans[i+1].start } else { n }
-        if f<(spans[i].start+b).to_f32()*0.5 { return i }
+        if f<(spans[i].start+b).to_f64()*0.5 { return i }
     }
     spans.len()
 }
@@ -60,7 +63,7 @@ priv fn file_item(s: Studio,mut v: ui.View<Control>,id: u64) {
         let vp=v.vp()
         v.on_drag { e =>
             let over=e.y>=vp.h-135.0 && e.y<=vp.h-16.0 && e.x>=24.0 && e.x<vp.w-24.0
-            let at=insertion(s.spans,(e.x-32.0)/(vp.w-64.0))
+            let at=ruler_slot(s,(e.x-30.0)/(vp.w-64.0))
             let click=std.f32.abs(e.dx)<5.0 && std.f32.abs(e.dy)<5.0
             if e.kind is .End && (click || over || count==0) {
                 .Some(.Insert {media:id,at:if click { count } else { at }})

@@ -2,7 +2,7 @@
 
 A local DJI Osmo 360 editor written in [Blood](https://github.com/anomalyco/blood). Reframe two fisheye streams, stabilize from the camera gyro, edit a multi-shot timeline and export 10-bit HEVC. The desktop app and headless CLI share the same timeline and render engine.
 
-**Apple silicon test build · 0.2.8** · [Mac builds](https://github.com/nommyt/bosmo/releases) · [Editor guide](BOSMO.md) · [Timeline API](BOSMO-TIMELINE.md) · [Benchmarks](BOSMO-BENCHMARKS.md)
+**Apple silicon test build · 0.2.9** · [Mac builds](https://github.com/nommyt/bosmo/releases) · [Editor guide](BOSMO.md) · [Timeline API](BOSMO-TIMELINE.md) · [Benchmarks](BOSMO-BENCHMARKS.md)
 
 ## Start editing
 
@@ -10,7 +10,7 @@ Install FFmpeg with FFprobe. Open Bosmo, choose a folder of OSV recordings and c
 
 - **Frame the shot.** Right-drag to look around during playback. Scroll to zoom. Left-click or press Space to play or pause. Use a saved angle or camera path on the next clip.
 - **Cut a short clip.** Split at both ends, click the blue section between the cuts, then choose **Keep only clip** and **Export**. Command-Z restores the timeline. Right-click a clip for more actions or right-drag to change its order.
-- **Review a keyframe.** Click a diamond to seek to its camera view. Use the adjacent key arrows to separate crowded points. Delete or Backspace removes the highlighted item. Escape clears selection.
+- **Review a keyframe.** Click a diamond to seek to its camera view. Scroll to zoom around the pointer, Shift-scroll to pan and use **Fit** to zoom out. Use the adjacent key arrows to separate crowded points. Delete or Backspace removes the highlighted item. Escape clears selection.
 - **Review the stitch.** Compare fixed and optical flow stitching, Horizon, Lock, Smooth and Ride. [Match a reference export](BOSMO-ALIGNMENT.md) and press M to inspect the correction.
 - **Edit.** Trim, split, reorder, crossfade, retime, mix audio and add titles. Duck music under original sound or a voice track. Load a CUBE, adjust a profile and press B to compare with the ungraded image.
 - **Track.** [Box a subject and repair a gap](BOSMO-TRACKING.md) using a compatible local embedding pack. Review estimates through occlusions. Model weights, camera LUTs and test recordings are separate.

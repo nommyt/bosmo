@@ -6,8 +6,8 @@
 <key>CFBundleName</key><string>Bosmo</string>
 <key>CFBundleDisplayName</key><string>Bosmo</string>
 <key>CFBundleIconFile</key><string>bosmo.icns</string>
-<key>CFBundleShortVersionString</key><string>0.2.8</string>
-<key>CFBundleVersion</key><string>10</string>
+<key>CFBundleShortVersionString</key><string>0.2.9</string>
+<key>CFBundleVersion</key><string>11</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>NSHighResolutionCapable</key><true/>
 <key>NSMoviesFolderUsageDescription</key><string>Open your camera recordings and save edited videos in your project.</string>

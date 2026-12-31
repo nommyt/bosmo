@@ -2,6 +2,8 @@
 
 Bosmo is an in-progress, local Blood port of Rosmo 0.27, based on `f88bc1f`. Use it to turn DJI Osmo 360 recordings into stabilized, graded HEVC movies or [edit a multi-shot sequence](BOSMO-TIMELINE.md) with speed ramps, music, captions, markers and transitions. The Blood package builds independently of Cargo. The original Rust implementation lives separately. You can use both editors on separate project files.
 
+In Bosmo 0.2.9, scroll over the timeline to zoom around the pointer. Scroll sideways or hold Shift while scrolling to move along the edit. **+** and **−** zoom around the playhead and **Fit** shows the whole timeline. The thin blue bar shows how much of the timeline is visible. Zooming leaves the saved edit and export range unchanged.
+
 In Bosmo 0.2.8, use the menu beside Export to choose portrait, landscape, square or 360°. Lens, seam, smoothing, color input and histogram region have their own menus.
 
 - **Review a keyframe.** Click its diamond. While paused, the preview shows that exact source frame and angle even inside a dissolve or speed ramp. During playback, the playhead keeps moving. The amber selection stays on the key you picked. Use **‹ Key** and **Key ›** to reach closely spaced keys. Drag a diamond to retime it.

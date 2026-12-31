@@ -115,3 +115,65 @@ test "timeline selection preserves overlays, trims music and undoes keep in one 
         assert s.spans.len()==2 && s.timeline.music[0].offset==2.0 && s.picked.is_none()
     }
 }
+
+test "timeline zoom holds the pointer and selects the same key at either scale" {
+    provide {ui.WindowHost} {
+        let s=demo_studio()?
+        s.timeline.clips[1].project.edit.keys=[Key {frame:284,view:Camera {pitch:26.0}}]
+        let w=ui.Scene.open<Control>(512,1344.0,848.0)
+        w.prefer(.Instant)
+        let sh=ui.Window.headless(.Dark)
+        let text=ui.OutlineText {}
+        let _=w.step_with(s,mut sh,text,studio_draw)
+        w.input_with(mut s,.Wheel {x:670.0,y:776.0,dy:-50.0},studio_draw,studio_on)
+        let view=visible(s)
+        assert view.count<532 && view.start>0
+        assert ruler_frame(view,0.5)==266
+        assert s.frame==115 && s.timeline.revision==0 && s.preview.is_none()
+        let _=w.step_with(s,mut sh,text,studio_draw)
+        w.input_with(mut s,.Down {x:670.0,y:776.0},studio_draw,studio_on)
+        w.input_with(mut s,.Up {x:670.0,y:776.0},studio_draw,studio_on)
+        assert s.picked is .Some(Pick {index:1,source:.Some(284),..})
+        assert s.frame==266 && current_view(s).pitch==26.0
+        zoom_ruler(mut s,0.0,0.0,1.0)
+        let p=visible(s)
+        assert p.start+p.count==532 && s.frame==266
+        seek(mut s,1)
+        assert visible(s).start==0 && s.picked.is_none()
+        zoom_ruler(mut s,0.5,2.0,0.0)
+        assert visible(s).count==532
+    }
+}
+
+test "timeline zoom maps right drag, media, captions and music into output time" {
+    let s=demo_studio()?
+    s.ruler=Ruler {start:50,count:160}
+    s.timeline.captions=[Caption {start:70,end:110,text:"Clip"}]
+    s.timeline.music=[Song {path:"music.wav",start:70.0/s.timeline.rate.value(),duration:4.0}]
+    let title=ruler_drag(s,4.0,100.0,18.0,20.0,0.0,true)
+    assert title is .Slide {part:Part {kind:.Title,at:75,..},..}
+    let music=ruler_drag(s,4.0,100.0,82.0,20.0,0.0,true)
+    assert music is .Slide {part:Part {kind:.Sound,at:75,..},..}
+    assert ruler_slot(s,0.10)==1 && ruler_slot(s,0.9)==1
+    assert ruler_drag(s,4.0,320.0,60.0,0.0,0.5,true) is .PickClip {frame:130}
+    press_track(mut s,320.0,60.0)
+    move_track(mut s,4.0,60.0,640.0,30.0,729.0,true)
+    assert s.pending.take() is .Some(.MoveClip {index:1,to:0})
+    press_track(mut s,320.0,60.0)
+    move_track(mut s,4.0,140.0,640.0,30.0,729.0,true)
+    assert s.pending.is_none() && s.popup.is_none()
+}
+
+test "timeline zoom accumulates precise pan and follows playback only across a visible edge" {
+    let s=demo_studio()?
+    s.ruler=Ruler {start:30,count:24}
+    for _ in 0..10 { zoom_ruler(mut s,0.0,0.0,0.005) }
+    assert visible(s).start==31
+    playback_cursor(mut s,116)
+    assert visible(s).start==31
+    seek(mut s,54)
+    playback_cursor(mut s,55)
+    assert visible(s).start==43
+    for _ in 0..12 { zoom_ruler(mut s,0.5,0.005,0.0) }
+    assert visible(s).count==25
+}

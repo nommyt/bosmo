@@ -10,7 +10,7 @@ cp packaging/bosmo.plist "$app/Contents/Info.plist"
 revision=${BOSMO_COMMIT:-$(git rev-parse HEAD 2>/dev/null || echo local)}
 plutil -insert BosmoCommit -string "$revision" "$app/Contents/Info.plist"
 if [ -n "${GITHUB_RUN_NUMBER:-}" ]; then
-    plutil -replace CFBundleVersion -string "10.$GITHUB_RUN_NUMBER.${GITHUB_RUN_ATTEMPT:-1}" "$app/Contents/Info.plist"
+    plutil -replace CFBundleVersion -string "11.$GITHUB_RUN_NUMBER.${GITHUB_RUN_ATTEMPT:-1}" "$app/Contents/Info.plist"
 fi
 cp THIRD_PARTY.md BOSMO*.md licenses/Bloodshot-MIT.txt licenses/osvcut-Apache-2.0.txt "$app/Contents/Resources/"
 cp vendor/objc/LICENSE "$app/Contents/Resources/Blood-MIT.txt"

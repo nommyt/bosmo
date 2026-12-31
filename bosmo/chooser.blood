@@ -49,6 +49,7 @@ priv fn open_folder(mut s: Studio,root: str) needs { std.sys.Fs,std.sys.Env }
     let recent=recent_projects("open",root,folder.videos.len())?
     refresh(mut s,move t)?
     s.inspection=Inspection {}
+    s.ruler=Ruler {}
     s.playing=false
     s.frame=0
     s.name=std.path.file_name(root) ?? "Project"

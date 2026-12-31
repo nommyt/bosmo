@@ -40,7 +40,9 @@ priv enum Control {
     Toggle
     Mute
     Step { forward: bool }
-    Seek { ratio: f32 }
+    Seek { frame:u64 }
+    Magnify { anchor:f32=-1.0,step:f32=0.0,pan:f32=0.0 }
+    FitTimeline
     Slide { part:Part,finish:bool }
     DeleteKey
     PickClip { frame:u64 }
@@ -113,6 +115,7 @@ priv struct Studio {
     offline:bool=false
     ghost:Option<Part> = .None
     picked:Option<Pick> = .None
+    ruler:Ruler=Ruler {}
     pointer:Option<Press> = .None
     popup:Option<Popup> = .None
     page: u64=0
@@ -188,6 +191,7 @@ priv fn reset_gesture(mut s: Studio) {
 
 priv fn seek(mut s: Studio,f: u64) {
     s.frame=std.num.min(total(s.spans)-1,f)
+    reveal_frame(mut s)
     s.jump=true
     reset_gesture(mut s)
 }
@@ -232,6 +236,8 @@ priv fn studio_on(mut s: Studio,move msg: Control,move commands: ui.Cmds<Control
     if msg is .ScopeArea {id} { s.area=id;s.repaint=true;return commands }
     if msg is .Band {id} { s.band=id;return commands }
     if msg is .Page { id } { s.page=id;s.reset_covers=true;return commands }
+    if msg is .Magnify {anchor,step,pan} { zoom_ruler(mut s,anchor,step,pan);return commands }
+    if msg is .FitTimeline { s.ruler=Ruler {};return commands }
     if msg is .Hover { at } { s.drop_at=at;return commands }
     s.drop_at=.None
     if msg is .OpenFolder || msg is .RecentFolder || msg is .Link || msg is .Rescan || msg is .Insert {
@@ -355,7 +361,7 @@ priv fn studio_on(mut s: Studio,move msg: Control,move commands: ui.Cmds<Control
             let f=if forward { s.frame+1 } else { s.frame-std.num.min(1,s.frame) }
             seek(mut s,f)
         }
-        .Seek { ratio } => seek(mut s,std.f32.round(ratio*(n-1).to_f32()).to_u64())
+        .Seek { frame } => seek(mut s,frame)
         .Slide {part,finish} => {
             if finish {
                 s.ghost=.None
@@ -478,7 +484,7 @@ priv fn refresh(mut s: Studio,move t: Timeline) fails { Issue } {
     if s.lane>=t.music.len() { s.lane=if t.music.is_empty() { 0 } else { t.music.len()-1 } }
     s.timeline=t
     s.spans=spans
-    if s.spans.is_empty() { s.frame=0;s.playing=false;reset_gesture(mut s) }
+    if s.spans.is_empty() { s.ruler=Ruler {};s.frame=0;s.playing=false;reset_gesture(mut s) }
     else { let f=s.frame;seek(mut s,f) }
 }
 
@@ -515,6 +521,7 @@ priv fn studio_action(mut s: Studio,root: str,c: Control)
         t.plan()?[dest].start
     } else { s.frame }
     refresh(mut s,move t)?
+    if c is .Keep { s.ruler=Ruler {} }
     if c is .RememberSeam { s.notice="Saved yaw and pitch for this camera" }
     if c is .ClearTrims { s.notice="Cleared project seam defaults" }
     if c is .Music {action:.Split,..} && !s.timeline.music.is_empty() { s.lane=s.timeline.music.len()-1 }
@@ -936,7 +943,7 @@ priv fn studio_loop(args:Vec<str>,requests:std.sync.Channel<DecoderWork>,respons
             let elapsed=std.perf.now_ns()-origin
             let pos=first+(elapsed.to_f64()*s.timeline.rate.value()/1000000000.0).to_u64()
             let f=std.num.min(total(s.spans)-1,pos)
-            if f!=s.frame { s.frame=f;dirty=true }
+            if f!=s.frame { playback_cursor(mut s,f);dirty=true }
             if pos>=total(s.spans) { s.playing=false;dirty=true }
         }
         if dirty {

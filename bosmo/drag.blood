@@ -22,7 +22,8 @@ priv fn slide_frame(origin:u64,delta:f32,lo:u64,hi:u64) -> u64 {
 priv fn ruler_drag(s:Studio,scale:f32,x:f32,y:f32,dx:f32,ratio:f32,finish:bool) -> Control {
     let n=total(s.spans)
     let t=s.timeline
-    let at=std.num.min(n-1,std.f32.floor(std.num.max(0.0,x/scale)).to_u64())
+    let view=visible(s)
+    let at=view.start+std.num.min(view.count-1,std.f32.floor(std.num.max(0.0,x/scale)).to_u64())
     let delta=if std.f32.abs(dx)<3.0 { 0.0 } else { dx/scale }
     if y>=12.0 && y<=26.0 && t.output.format!=3 {
         if cue_at(t.captions,at) is .Some(j) {
@@ -41,7 +42,7 @@ priv fn ruler_drag(s:Studio,scale:f32,x:f32,y:f32,dx:f32,ratio:f32,finish:bool) 
         for turn in 0..t.music.len() {
             let j=(s.lane+t.music.len()-turn)%t.music.len()
             let m=t.music[j]
-            let second=x.to_f64()/scale.to_f64()/fps
+            let second=(view.start.to_f64()+x.to_f64()/scale.to_f64())/fps
             if second<m.start || second>=m.start+m.duration { continue }
             if std.f32.abs(dx)<3.0 { break }
             let origin=std.num.min(n-1,std.f64.round(m.start*fps).to_u64())
@@ -56,10 +57,10 @@ priv fn ruler_drag(s:Studio,scale:f32,x:f32,y:f32,dx:f32,ratio:f32,finish:bool) 
         return .Slide {part:Part {kind:.Key,index:p.index,key,origin:p.frame,at:frame},finish}
     }
     if y>=28.0 && y<75.0 {
-        let frame=std.num.min(n-1,std.f32.floor(std.num.max(0.0,ratio)*n.to_f32()).to_u64())
+        let frame=ruler_frame(view,ratio)
         return .PickClip {frame}
     }
-    .Seek {ratio}
+    .Seek {frame:ruler_frame(view,ratio)}
 }
 
 priv fn slide_op(s:Studio,p:Part) -> str fails { Issue } {

@@ -1,0 +1,75 @@
+namespace bosmo
+
+// The visible interval is measured in output frames. Zero count follows the
+// entire timeline, including any changes to duration. It is never serialized.
+@derive(Copy)
+priv struct Ruler {
+    start:u64=0
+    count:u64=0
+    // Preserve small trackpad deltas between integral frame boundaries.
+    pan_error:f64=0.0
+    scale_error:f64=0.0
+}
+
+priv fn visible(s:Studio) -> Ruler {
+    let n=total(s.spans)
+    if s.ruler.count==0 || s.ruler.count>=n { return Ruler {count:n} }
+    Ruler {start:std.num.min(n-s.ruler.count,s.ruler.start),count:s.ruler.count}
+}
+
+priv fn ruler_x(view:Ruler,frame:u64,scale:f32) -> f32 {
+    (frame.to_f64()-view.start.to_f64()).to_f32()*scale
+}
+
+priv fn ruler_frame(view:Ruler,ratio:f32) -> u64 {
+    let local=std.num.clamp(ratio,0.0,1.0).to_f64()*view.count.to_f64()
+    view.start+std.num.min(view.count-1,std.f64.floor(local).to_u64())
+}
+
+priv fn ruler_slot(s:Studio,ratio:f32) -> u64 {
+    let view=visible(s)
+    let frame=view.start.to_f64()+std.num.clamp(ratio,0.0,1.0).to_f64()*view.count.to_f64()
+    insertion_at(s.spans,frame)
+}
+
+priv fn reveal_frame(mut s:Studio) {
+    if s.ruler.count==0 { return }
+    let view=visible(s)
+    let n=total(s.spans)
+    if n==view.count { s.ruler=Ruler {};return }
+    if s.frame<view.start || s.frame>=view.start+view.count {
+        let left=s.frame-std.num.min(s.frame,view.count/2)
+        s.ruler=Ruler {start:std.num.min(n-view.count,left),count:view.count}
+    }
+}
+
+priv fn zoom_ruler(mut s:Studio,anchor:f32,step:f32,pan:f32) {
+    if s.pointer.is_some() || s.ghost.is_some() || s.drop_at.is_some() { return }
+    let n=total(s.spans)
+    let view=visible(s)
+    if n==0 { return }
+    let factor=std.f32.exp2(std.num.clamp(step,-2.0,2.0)).to_f64()
+    let exact=std.num.clamp((view.count.to_f64()+s.ruler.scale_error)*factor,
+        std.num.min(24,n).to_f64(),n.to_f64())
+    let count=std.f64.round(exact).to_u64()
+    if count==n { s.ruler=Ruler {scale_error:exact-n.to_f64()};return }
+    let ratio=if anchor<0.0 {
+        std.num.clamp((s.frame.to_f64()-view.start.to_f64())/view.count.to_f64(),0.0,1.0)
+    } else { std.num.clamp(anchor.to_f64(),0.0,1.0) }
+    let shift=(view.count.to_f64()-count.to_f64())*ratio+pan.to_f64()*view.count.to_f64()
+    let origin=std.num.clamp(view.start.to_f64()+shift+s.ruler.pan_error,0.0,(n-count).to_f64())
+    let start=std.f64.round(origin).to_u64()
+    s.ruler=Ruler {start,count,pan_error:origin-start.to_f64(),scale_error:exact-count.to_f64()}
+}
+
+// Page with playback only when the cursor actually crosses the right edge.
+// Scrolling ahead to inspect an upcoming edit should leave the view there.
+priv fn playback_cursor(mut s:Studio,frame:u64) {
+    let view=visible(s)
+    let end=view.start+view.count
+    let follow=s.frame>=view.start && s.frame<end && frame>=end
+    s.frame=frame
+    if follow && s.ghost.is_none() && s.pointer.is_none() && s.popup.is_none() && s.drop_at.is_none() {
+        reveal_frame(mut s)
+    }
+}

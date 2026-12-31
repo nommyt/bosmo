@@ -270,7 +270,9 @@ priv fn tracks(s: Studio,mut v: ui.View<Control>) {
     let n=total(s.spans)
     let (current,_)=cursor(s)
     let width=v.vp().w-64.0
-    let scale=width/n.to_f32()
+    let view=visible(s)
+    let end=view.start+view.count
+    let scale=width/view.count.to_f32()
     let subtle=face(mut v,12.0,0x9fa9b8,ui.FACE_MEDIUM)
     let t=s.timeline
     v.col("track",ui.Box { h:.Fixed {pt:178.0},pad:ui.Insets.all(14.0),
@@ -285,6 +287,11 @@ priv fn tracks(s: Studio,mut v: ui.View<Control>) {
             }
             else { v.text("length","$shots   ·   ${s.pins.len()} marks",subtle) }
             v.space()
+            if v.vp().w>=1200.0 || s.picked.is_none() {
+                tool(mut v,"out","−",32.0,false,.Magnify {step:1.0})
+                tool(mut v,"in","+",32.0,false,.Magnify {step:-1.0})
+            }
+            tool(mut v,"fit","Fit",40.0,false,.FitTimeline)
             if s.picked.is_some() {
                 if picked_key(s) {
                     tool(mut v,"prev-key","‹ Key",60.0,false,.KeyStep {forward:false})
@@ -299,7 +306,7 @@ priv fn tracks(s: Studio,mut v: ui.View<Control>) {
                 tool(mut v,"prev-pin","‹ Mark",68.0,false,.Visit {forward:false})
                 tool(mut v,"next-pin","Mark ›",68.0,false,.Visit {forward:true})
             }
-            if s.picked.is_none() || v.vp().w>=1160.0 {
+            if s.picked.is_none() || v.vp().w>=1260.0 {
                 tool(mut v,"previous","Previous cut",98.0,false,.Cut {forward:false})
                 tool(mut v,"next","Next cut",78.0,false,.Cut {forward:true})
             }
@@ -312,24 +319,34 @@ priv fn tracks(s: Studio,mut v: ui.View<Control>) {
         }
         v.row("time",ui.Box { justify:.SpaceBetween }) { v =>
             for i in 0..9 {
-                v.text("tick$i",code_time(i*n/8,t.rate),face(mut v,11.0,0x909baa,ui.FACE_MONO))
+                v.text("tick$i",code_time(view.start+i*view.count/8,t.rate),face(mut v,11.0,0x909baa,ui.FACE_MONO))
             }
         }
         v.canvas("ruler",ui.Size {w:width,h:90.0}) { mut c,_ =>
+            c.set_clip(ui.Rect {x:0.0,y:0.0,w:width,h:90.0})
+            if view.count<n {
+                let a=width*view.start.to_f32()/n.to_f32()
+                let b=width*end.to_f32()/n.to_f32()
+                stroke(mut c,0.0,9.0,width,9.0,2.0,0x303743)
+                stroke(mut c,a,9.0,std.num.max(a+2.0,b),9.0,3.0,0x88bfd7)
+            }
             for i in 0..81 {
                 let x=i.to_f32()*width/80.0
                 stroke(mut c,x,0.0,x,if i%10==0 { 9.0 } else { 4.0 },1.0,0x525c6c)
             }
             for cue in t.captions {
-                if cue.start>=n { break }
-                let x=cue.start.to_f32()*scale
-                let b=std.num.min(n,cue.end).to_f32()*scale
+                if cue.start>=end { break }
+                if cue.end<=view.start { continue }
+                let x=ruler_x(view,std.num.max(view.start,cue.start),scale)
+                let b=ruler_x(view,std.num.min(end,cue.end),scale)
                 stroke(mut c,x+1.0,19.0,b-1.0,19.0,10.0,if t.hide_captions {0x494152} else {0xb9a8e2})
             }
             for i in 0..s.spans.len() {
                 let span=s.spans[i]
-                let a=span.start.to_f32()*scale
-                let b=(span.end-span.overlap).to_f32()*scale
+                if span.start>=end { break }
+                if span.end<=view.start { continue }
+                let a=ruler_x(view,span.start,scale)
+                let b=ruler_x(view,span.end-span.overlap,scale)
                 let bg=if current==i { 0x42779b } else { 0x2c475b }
                 stroke(mut c,a+1.5,47.0,b-1.5,47.0,36.0,bg)
                 let silent=!t.output.audio || !t.clips[i].has_audio || !t.clips[i].project.edit.audio || t.clips[i].volume==0.0
@@ -339,9 +356,9 @@ priv fn tracks(s: Studio,mut v: ui.View<Control>) {
                     let e=t.clips[i].project.edit
                     for fx in e.effects {
                         if fx.end<=e.start || fx.start>=e.end { continue }
-                        let x=a+scale*local_frame(t.clips[i],std.num.max(e.start,fx.start),t.rate).to_f32()
+                        let x=ruler_x(view,span.start+local_frame(t.clips[i],std.num.max(e.start,fx.start),t.rate),scale)
                         let stop=local_frame(t.clips[i],std.num.min(e.end,fx.end)-1,t.rate)+1
-                        stroke(mut c,x,34.0,a+scale*stop.to_f32(),34.0,3.0,0xf7bb76)
+                        stroke(mut c,x,34.0,ruler_x(view,span.start+stop,scale),34.0,3.0,0xf7bb76)
                     }
                 }
                 if span.overlap>0 {
@@ -351,7 +368,9 @@ priv fn tracks(s: Studio,mut v: ui.View<Control>) {
                 }
                 for k in t.clips[i].project.edit.keys {
                     if k.frame<t.clips[i].project.edit.start || k.frame>=t.clips[i].project.edit.end { continue }
-                    let x=a+scale*local_frame(t.clips[i],k.frame,t.rate).to_f32()
+                    let frame=span.start+local_frame(t.clips[i],k.frame,t.rate)
+                    if frame<view.start || frame>=end { continue }
+                    let x=ruler_x(view,frame,scale)
                     // Lines share the same draw batch as the blue clip strip.
                     // Filled triangles are painted underneath that batch.
                     stroke(mut c,x-5.0,47.0,x,41.0,2.2,0xeef6ff)
@@ -365,9 +384,10 @@ priv fn tracks(s: Studio,mut v: ui.View<Control>) {
             for turn in 0..t.music.len() {
                 let j=(selected+turn+1)%t.music.len()
                 let m=t.music[j]
-                let a=(m.start*rate).to_f32()*scale
-                if a>=width { continue }
-                let b=std.num.min(width,((m.start+m.duration)*rate).to_f32()*scale)
+                let a=(m.start*rate-view.start.to_f64()).to_f32()*scale
+                let b=if m.duration>0.0 {((m.start+m.duration)*rate-view.start.to_f64()).to_f32()*scale}
+                    else {ruler_x(view,n,scale)}
+                if a>=width || b<=0.0 { continue }
                 let color=if m.muted || !t.output.audio || m.volume==0.0 { 0x414956 } else if j==selected { 0x54c9af } else { 0x338476 }
                 stroke(mut c,a,82.0,b,82.0,10.0,color)
                 if j==selected && bed(m) && !m.muted && m.volume>0.0 && s.pane==4 && s.section==1 && !s.reduction.is_empty() {
@@ -375,43 +395,46 @@ priv fn tracks(s: Studio,mut v: ui.View<Control>) {
                 }
                 if m.fade_in>0.0 { stroke(mut c,a,86.0,std.num.min(b,a+(m.fade_in*rate).to_f32()*scale),78.0,1.0,0xc0efe7) }
                 if m.fade_out>0.0 {
-                    let start=((m.start+m.duration-m.fade_out)*rate).to_f32()*scale
+                    let start=b-(m.fade_out*rate).to_f32()*scale
                     if start<b { stroke(mut c,start,78.0,b,86.0,1.0,0xc0efe7) }
                 }
             }
             if s.ghost is .Some(g) {
-                let x=g.at.to_f32()*scale
+                let x=ruler_x(view,g.at,scale)
                 let y:f32=match g.kind { .Key=>47.0,.Sound=>82.0,.Title=>19.0 }
                 stroke(mut c,x,y,std.num.min(width,x+std.num.max(3.0,g.length.to_f32()*scale)),y,8.0,0xffc35f)
             }
             for span in s.sections {
-                let x=scale*span.start.to_f32()
-                let right=std.num.max(x+1.0,scale*span.end.to_f32())
+                if span.end<=view.start || span.start>=end { continue }
+                let x=ruler_x(view,span.start,scale)
+                let right=std.num.max(x+1.0,ruler_x(view,span.end,scale))
                 stroke(mut c,x,61.0,right,61.0,4.0,if span.gap { 0xfab970 } else { 0x68e2c5 })
             }
             for pin in s.pins {
-                let x=scale*pin.output.to_f32()
+                if pin.output<view.start || pin.output>=end { continue }
+                let x=ruler_x(view,pin.output,scale)
                 let color=match pin.marker.color { "mint"=>0x62efc7,"blue"=>0x78c4ff,"rose"=>0xff8b9b,"violet"=>0xc699f1,_=>0xffb34a }
                 c.tri_solid(ui.canvas.Pt.new(x-4.0,2.0),ui.canvas.Pt.new(x+4.0,2.0),ui.canvas.Pt.new(x,10.0),ink(color),0u32)
             }
-            let x=s.frame.to_f32()*scale
+            let x=ruler_x(view,s.frame,scale)
             if s.picked is .Some(p) && p.source.is_none() {
                 let span=s.spans[p.index]
-                let a=span.start.to_f32()*scale+1.0
-                let b=std.num.max(a+1.0,(span.end-span.overlap).to_f32()*scale-1.0)
+                let a=ruler_x(view,span.start,scale)+1.0
+                let b=std.num.max(a+1.0,ruler_x(view,span.end-span.overlap,scale)-1.0)
                 stroke(mut c,a,29.0,b,29.0,2.5,0xffc46a)
                 stroke(mut c,a,65.0,b,65.0,2.5,0xffc46a)
                 stroke(mut c,a,29.0,a,65.0,2.5,0xffc46a)
                 stroke(mut c,b,29.0,b,65.0,2.5,0xffc46a)
             }
             if s.drop_at is .Some(at) {
-                let dx=if at<s.spans.len() { s.spans[at].start.to_f32()*scale } else { width-2.0 }
+                let at_frame=if at<s.spans.len() { s.spans[at].start } else { n }
+                let dx=std.num.clamp(ruler_x(view,at_frame,scale),2.0,width-2.0)
                 stroke(mut c,dx,0.0,dx,89.0,4.0,0x6bfed0)
             }
             stroke(mut c,x,1.0,x,87.0,2.0,0xffb34a)
             stroke(mut c,x-4.0,2.0,x+4.0,2.0,4.0,0xffb34a)
             if s.picked is .Some(p) && p.source.is_some() {
-                let k=p.frame.to_f32()*scale
+                let k=ruler_x(view,p.frame,scale)
                 // Paint the selected diamond last so even dense keys stay readable.
                 for side in [-1.0f32,1.0f32] {
                     stroke(mut c,k-8.0,47.0,k,47.0+side*9.0,3.5,0x191c21)
@@ -426,6 +449,15 @@ priv fn tracks(s: Studio,mut v: ui.View<Control>) {
         }
         v.on_input { move e =>
             match e.kind {
+                .Wheel {dx,dy,precise} => {
+                    let sideways=e.mods.shift || std.f32.abs(dx)>std.f32.abs(dy)
+                    if sideways {
+                        let delta=if std.f32.abs(dx)>std.f32.abs(dy) {dx} else {dy}
+                        .Send(.Magnify {pan:delta/e.rect.w})
+                    } else {
+                        .Send(.Magnify {anchor:e.x/e.rect.w,step:dy*(if precise {0.008} else {0.02})})
+                    }
+                }
                 .Down {button:.Right,..} => .Send(.Point {x:e.x,y:e.y})
                 .Move | .Up {button:.Right} => if s.pointer.is_some() {
                     .Send(.Motion {x:e.x,y:e.y,width:e.rect.w,left:e.rect.x,top:e.rect.y,finish:e.kind is .Up})
