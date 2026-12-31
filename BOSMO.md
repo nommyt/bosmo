@@ -2,6 +2,10 @@
 
 Bosmo is an in-progress, local Blood port of Rosmo 0.27, based on `f88bc1f`. Use it to turn DJI Osmo 360 recordings into stabilized, graded HEVC movies or [edit a multi-shot sequence](BOSMO-TIMELINE.md) with speed ramps, music, captions, markers and transitions. The Blood package builds independently of Cargo. The original Rust implementation lives separately. You can use both editors on separate project files.
 
+Bosmo 0.2.10 remembers the last open project, output frame, timeline zoom, panel, editing section, media page and audio lane. Normal quit saves the final position. During playback the app also saves about once a second for recovery. Restarting or installing a new build opens the project paused. Projects created before this feature start at frame zero on first use. An unavailable project returns you to Projects. If the timeline changed elsewhere, the playhead stays within the new duration and the timeline fits the window.
+
+Use `bosmo studio --projects` to skip reopening. Passing a folder alone recalls that project’s position. Passing a frame explicitly overrides it. Headless renders and agent exports leave your position alone. Session data lives locally in `~/.local/share/bosmo/session.json` or your BOSMO_DATA_DIR override, separate from edits and undo history.
+
 In Bosmo 0.2.9, scroll over the timeline to zoom around the pointer. Scroll sideways or hold Shift while scrolling to move along the edit. **+** and **−** zoom around the playhead and **Fit** shows the whole timeline. The thin blue bar shows how much of the timeline is visible. Zooming leaves the saved edit and export range unchanged.
 
 In Bosmo 0.2.8, use the menu beside Export to choose portrait, landscape, square or 360°. Lens, seam, smoothing, color input and histogram region have their own menus.

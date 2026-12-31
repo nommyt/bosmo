@@ -1,0 +1,51 @@
+namespace bosmo
+
+test "resume restores output time, zoom and edit tools without changing project history" {
+    let s=demo_studio()?
+    s.frame=182
+    s.pane=4
+    s.section=1
+    s.ruler=Ruler {start:122,count:110}
+    let expected=std.json.encode(s.timeline)
+    let place=current_place(s)
+    s.playing=true
+    s.frame=30
+    s.pane=0
+    s.section=0
+    s.ruler=Ruler {}
+    restore_place(mut s,place)
+    assert !s.playing && s.jump && s.frame==182 && s.pane==4 && s.section==1
+    assert s.ruler.start==122 && s.ruler.count==110
+    assert current_place(s)==place && std.json.encode(s.timeline)==expected
+}
+
+test "resume clamps shorter edits and discards stale zoom and out of range panel choices" {
+    let s=demo_studio()?
+    let place=Place {revision:1,frame:3500,pane:10,section:9,lane:25,page:std.u64.MAX,first:200,count:40}
+    restore_place(mut s,place)
+    assert s.frame==total(s.spans)-1 && s.ruler.count==0
+    assert s.pane==0 && s.section==0 && s.lane==0 && s.page==0
+    refresh(mut s,Timeline {})?
+    restore_place(mut s,place)
+    assert s.frame==0 && s.pane==1 && !s.playing
+}
+
+test "resume keeps each project separate and recovers from damaged navigation data" {
+    provide {std.sys.Host} {
+        let tmp=std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir=tmp.path()
+        assert read_bookmarks(dir).is_empty()
+        std.sys.Fs.write_atomic("$dir/session.json","[bad")?
+        assert read_bookmarks(dir).is_empty()
+        let s=demo_studio()?
+        write_bookmark(dir,"/a",current_place(s))?
+        s.frame=200
+        write_bookmark(dir,"/b",current_place(s))?
+        s.frame=300
+        write_bookmark(dir,"/a",current_place(s))?
+        let items=read_bookmarks(dir)
+        assert items.len()==2 && items[0].root=="/a" && items[0].place.frame==300
+        assert items[1].root=="/b" && items[1].place.frame==200
+    }
+}

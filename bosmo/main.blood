@@ -299,7 +299,7 @@ pub fn main() -> u8 {
         if args.is_empty() { args.push("studio") }
         if !args.is_empty() && args[0] == "agent" { args = args.slice(1, args.len()) }
         if args.len()==1 && args[0]=="--version" {
-            std.sys.Stdio.eprintln("Bosmo 0.2.9")
+            std.sys.Stdio.eprintln("Bosmo 0.2.10")
             return 0
         }
         if args.is_empty() || args[0] == "--help" {
@@ -333,6 +333,7 @@ pub fn main() -> u8 {
             bosmo export PROJECT.bosmo OUTPUT.mp4
             bosmo compare ROSMO_BIN BOSMO_BIN INPUT.rosmo
             bosmo cadence RENDER.mp4
+            bosmo studio --projects
             bosmo studio [DIR [FRAME] [--cut|--sound|--titles|--fx|--color|--rgb|--seam-map|--fixed-view|--gyro-bypass|--before-match] [--before-color] [--detail X_PERCENT Y_PERCENT] [--measure COUNT|--realtime COUNT] [--headless-render VIEW.png]]
             bosmo scopes PROJECT.bosmo SOURCE_FRAME [X Y WIDTH HEIGHT]
             bosmo timeline DIR scopes OUTPUT_FRAME [X Y WIDTH HEIGHT]

@@ -2,12 +2,13 @@
 
 A local DJI Osmo 360 editor written in [Blood](https://github.com/anomalyco/blood). Reframe two fisheye streams, stabilize from the camera gyro, edit a multi-shot timeline and export 10-bit HEVC. The desktop app and headless CLI share the same timeline and render engine.
 
-**Apple silicon test build · 0.2.9** · [Mac builds](https://github.com/nommyt/bosmo/releases) · [Editor guide](BOSMO.md) · [Timeline API](BOSMO-TIMELINE.md) · [Benchmarks](BOSMO-BENCHMARKS.md)
+**Apple silicon test build · 0.2.10** · [Mac builds](https://github.com/nommyt/bosmo/releases) · [Editor guide](BOSMO.md) · [Timeline API](BOSMO-TIMELINE.md) · [Benchmarks](BOSMO-BENCHMARKS.md)
 
 ## Start editing
 
 Install FFmpeg with FFprobe. Open Bosmo, choose a folder of OSV recordings and click a recording in Media to start a timeline. Use separate folders for independent timelines. Bosmo stores edits in `.bosmo` under the project and writes exports alongside it.
 
+- **Pick up where you left off.** Bosmo reopens the last project paused at your playhead, with the same timeline zoom and tools. Each project remembers its own position. Run `bosmo studio --projects` to start at the project browser.
 - **Frame the shot.** Right-drag to look around during playback. Scroll to zoom. Left-click or press Space to play or pause. Use a saved angle or camera path on the next clip.
 - **Cut a short clip.** Split at both ends, click the blue section between the cuts, then choose **Keep only clip** and **Export**. Command-Z restores the timeline. Right-click a clip for more actions or right-drag to change its order.
 - **Review a keyframe.** Click a diamond to seek to its camera view. Scroll to zoom around the pointer, Shift-scroll to pan and use **Fit** to zoom out. Use the adjacent key arrows to separate crowded points. Delete or Backspace removes the highlighted item. Escape clears selection.

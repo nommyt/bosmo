@@ -1,0 +1,115 @@
+namespace bosmo
+
+// Editor navigation belongs to this Mac. Never write it into a project,
+// its undo history, or an export snapshot.
+@derive(Copy, Eq, std.Json)
+priv struct Place {
+    frame:u64
+    revision:u64
+    pane:u64
+    section:u64
+    lane:u64
+    page:u64
+    first:u64
+    count:u64
+}
+
+@derive(std.Json)
+priv struct Bookmark { root:str,place:Place }
+
+priv struct Recorder {
+    root:str=""
+    saved:Option<Place> = .None
+    next:u64=0
+    active:bool=false
+    playing:bool=false
+}
+
+priv fn data_dir() -> str needs { std.sys.Env } fails { Issue } {
+    std.sys.Env.var("BOSMO_DATA_DIR") ?? "${home()?}/.local/share/bosmo"
+}
+
+priv fn read_bookmarks(dir:str) -> Vec<Bookmark> needs { std.sys.Fs } {
+    let text=read_json("$dir/session.json") ?? ""
+    std.json.decode<Vec<Bookmark>>(text) ?? []
+}
+
+priv fn write_bookmark(dir:str,root:str,place:Place) needs { std.sys.Fs } fails {std.sys.IoError} {
+    std.sys.Fs.make_dir_all(dir)?
+    let fd=std.sys.Fs.open("$dir/session.lock",.ReadWriteCreate)?
+    defer { std.sys.Fs.close(move fd) ?? () }
+    std.sys.Fs.lock(fd,.Exclusive)?
+    let items:Vec<Bookmark>=[Bookmark {root:root.clone(),place}]
+    for other in read_bookmarks(dir) {
+        if items.len()>=32 { break }
+        if other.root!=root { items.push(other.clone()) }
+    }
+    std.sys.Fs.write_atomic("$dir/session.json",std.json.encode(items))?
+}
+
+priv fn current_place(s:Studio) -> Place {
+    Place {frame:s.frame,revision:s.timeline.revision,pane:s.pane,section:s.section,
+        lane:s.lane,page:s.page,first:s.ruler.start,count:s.ruler.count}
+}
+
+priv fn save_place(mut state:Recorder,s:Studio,force:bool)
+    needs {std.sys.Fs,std.sys.Env,std.sys.Stdio} {
+    if !state.active && s.spans.is_empty() { return }
+    let now=std.perf.now_ns()
+    if !force && now<state.next && !(state.playing && !s.playing) { return }
+    state.playing=s.playing
+    let place=current_place(s)
+    if state.saved==.Some(place) && state.root==s.folder.root { return }
+    let dir=data_dir() ?? ""
+    if dir.is_empty() { return }
+    write_bookmark(dir,s.folder.root,place) catch {
+        std.sys.IoError {..} => {
+            std.sys.Stdio.eprintln("Could not save the Bosmo playhead")
+            state.next=now+5000000000
+            return
+        }
+    }
+    state.active=true
+    state.root=s.folder.root.clone()
+    state.saved=.Some(place)
+    state.next=now+(if s.playing {1000000000} else {200000000})
+}
+
+priv fn restore_place(mut s:Studio,place:Place) {
+    let n=total(s.spans)
+    s.playing=false
+    s.frame=if n==0 {0} else {std.num.min(place.frame,n-1)}
+    s.pane=if n==0 {1} else if place.pane<=4 {place.pane} else {0}
+    s.section=if place.section<=3 {place.section} else {0}
+    s.lane=if place.lane<s.timeline.music.len() {place.lane} else {0}
+    s.page=if !s.folder.videos.is_empty() && place.page<=(s.folder.videos.len()-1)/PAGE {place.page} else {0}
+    s.ruler=Ruler {}
+    if place.revision==s.timeline.revision && place.count>=24 && place.count<n {
+        s.ruler=Ruler {start:std.num.min(n-place.count,place.first),count:place.count}
+    }
+    s.jump=true
+    s.reset_covers=true
+}
+
+priv fn recall_place(mut s:Studio) needs {std.sys.Fs,std.sys.Env} {
+    let dir=data_dir() ?? ""
+    if dir.is_empty() { return }
+    for b in read_bookmarks(dir) {
+        if b.root==s.folder.root { restore_place(mut s,b.place);return }
+    }
+}
+
+// An explicit project or frame always wins. Only the no-argument desktop
+// launch picks a project, and only one still in the recent folder list.
+priv fn resume_project(mut s:Studio) -> bool needs { std.sys.Fs,std.sys.Env } {
+    if s.recent.is_empty() { return false }
+    let dir=data_dir() ?? ""
+    let saved=if dir.is_empty() { Vec.new<Bookmark>() } else { read_bookmarks(dir) }
+    let root=if saved.is_empty() { s.recent[0].root.clone() } else { saved[0].root.clone() }
+    let known=for item in s.recent { if item.root==root {break true} } else {false}
+    if !known { return false }
+    let loaded:Option<()> = try open_folder(mut s,root)
+    if loaded.is_some() { return true }
+    s.notice="Last project unavailable · choose a folder"
+    false
+}

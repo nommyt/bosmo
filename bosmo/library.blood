@@ -140,7 +140,7 @@ priv fn home() -> str needs { std.sys.Env } fails { Issue } {
 
 priv fn recent_projects(action: str,root: str,count: u64) -> Vec<Recent> needs { std.sys.Fs,std.sys.Env }
     fails { std.sys.IoError,Issue,std.json.Bad } {
-    let dir=std.sys.Env.var("BOSMO_DATA_DIR") ?? "${home()?}/.local/share/bosmo"
+    let dir=data_dir()?
     let path="$dir/projects.json"
     if action=="recent" && !std.sys.Fs.exists(path)? { return [] }
     std.sys.Fs.make_dir_all(dir)?
