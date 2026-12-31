@@ -45,6 +45,7 @@ jobs:
         run: |
           python3 -IB packaging/test_updates.py
           blood version
+          blood pkg fetch
           blood check --all-errors
           blood lint
           blood test --engine native --skip-tag metal

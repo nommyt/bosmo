@@ -26,6 +26,7 @@ Tested on Apple M1 Max with macOS 27.2.1. The direct path needs Metal and hardwa
 ```sh
 export SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk
 blood --version
+blood pkg fetch
 blood check
 blood test --engine native
 blood lint

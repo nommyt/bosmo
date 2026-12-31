@@ -48,6 +48,7 @@ Use Apple command line tools, Blood 0.0.24, ImageMagick and FFmpeg on an Apple s
 
 ```sh
 export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+blood pkg fetch
 blood check --all-errors
 blood lint
 blood test --engine native

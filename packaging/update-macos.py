@@ -187,7 +187,7 @@ def local_update(checkout, check_only=False):
             tar = Path(tmp) / "src.tar"
             git("archive", "--format=tar", "-o", tar, commit)
             run("/usr/bin/tar", "-xf", tar, "-C", source)
-            for step in (["blood", "check", "--all-errors"], ["blood", "lint"],
+            for step in (["blood", "pkg", "fetch"], ["blood", "check", "--all-errors"], ["blood", "lint"],
                          ["blood", "test", "--engine", "native"], ["packaging/bosmo-macos.sh"]):
                 subprocess.run(step, cwd=source, check=True, timeout=600)
             built = source / "target" / APP.name
