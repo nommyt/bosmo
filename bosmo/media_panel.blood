@@ -50,7 +50,7 @@ priv fn file_item(s: Studio,mut v: ui.View<Control>,id: u64) {
     let tile=v.style(ui.Style { bg:.Some(ink(0x252932)),hover_bg:.Some(ink(0x333b47)),
         pressed_bg:.Some(ink(0x3a4651)),radius:6.0 })
     v.row("file$id",ui.Box { style:tile,h:.Fixed {pt:56.0},gap:8.0,align:.Center,pad:ui.Insets.all(7.0) }) { v =>
-        if has_cover(s,id) { v.image("cover",ui.Size {w:72.0,h:40.5},ui.ImageId.external(cover_slot(id))) }
+        if has_cover(s,id) { v.image("cover",ui.Size {w:72.0,h:40.5},cover_image(s,id)) }
         else { v.rect("loading",ui.Box { w:.Fixed {pt:72.0},h:.Fixed {pt:40.5},style:panel(mut v,0x121519,3.0) }) }
         v.col("meta",ui.Box { gap:3.0,w:.Fixed {pt:112.0} }) { v =>
             v.text("name",brief(name,14),face(mut v,13.0,0xf3f4f6,ui.FACE_SEMIBOLD))
@@ -153,7 +153,7 @@ priv fn contact_sheet(s: Studio,mut v: ui.View<Control>) {
                 v.col("tile$id",ui.Box { style:card,w:.Fixed {pt:width},align:.Center }) { v =>
                     v.row("poster",ui.Box { h:.Fixed {pt:height},align:.Center,justify:.Center,style:panel(mut v,0x08090c,6.0) }) { v =>
                         if has_cover(s,id) {
-                            v.image("still",ui.Size { w:height*16.0/9.0,h:height },ui.ImageId.external(cover_slot(id)))
+                            v.image("still",ui.Size { w:height*16.0/9.0,h:height },cover_image(s,id))
                         } else {
                             v.text("number",pad(id+1,2),face(mut v,24.0,0x7c8795,ui.FACE_MONO))
                         }

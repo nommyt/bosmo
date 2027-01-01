@@ -2,7 +2,7 @@
 
 A local DJI Osmo 360 editor written in [Blood](https://github.com/anomalyco/blood). Reframe two fisheye streams, stabilize from the camera gyro, edit a multi-shot timeline and export 10-bit HEVC. The desktop app and headless CLI share the same timeline and render engine.
 
-**Apple silicon test build · 0.2.10** · [Mac builds](https://github.com/nommyt/bosmo/releases) · [Editor guide](BOSMO.md) · [Timeline API](BOSMO-TIMELINE.md) · [Benchmarks](BOSMO-BENCHMARKS.md)
+**0.2.10** · [Omarchy and Linux](#omarchy-and-linux) · [Apple silicon](#build-on-macos) · [Builds](https://github.com/nommyt/bosmo/releases) · [Editor guide](BOSMO.md) · [Timeline API](BOSMO-TIMELINE.md) · [Benchmarks](BOSMO-BENCHMARKS.md)
 
 ## Start editing
 
@@ -16,6 +16,36 @@ Install FFmpeg with FFprobe. Open Bosmo, choose a folder of OSV recordings and c
 - **Edit.** Trim, split, reorder, crossfade, retime, mix audio and add titles. Duck music under original sound or a voice track. Load a CUBE, adjust a profile and press B to compare with the ungraded image.
 - **Track.** [Box a subject and repair a gap](BOSMO-TRACKING.md) using a compatible local embedding pack. Review estimates through occlusions. Model weights, camera LUTs and test recordings are separate.
 - **Deliver.** Export a landscape, portrait, square or panoramic video. Continue editing while the render runs.
+
+## Omarchy and Linux
+
+Build on x86-64 Linux with [Blood 0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24) on PATH. On Omarchy, install any missing packages and use the desktop builder from this checkout.
+
+```sh
+omarchy pkg add base-devel git clang python curl ffmpeg mpv pango libglvnd mesa wayland libxcb libxkbcommon ttf-dejavu zenity
+packaging/bosmo-linux.py
+target/bosmo --backend
+target/bosmo studio
+```
+
+Arch users can install the same packages with `pacman`. Studio needs a working Vulkan driver. Keep the NVIDIA driver and its userspace libraries in sync. For software Vulkan use `vulkan-swrast`. See [Linux build and testing](BOSMO.md#build-on-linux) for other distributions, development builds and footage checks.
+
+The default selects NVIDIA first, then another hardware adapter, then Mesa software rendering. Choose a backend for one process with `BOSMO_BACKEND=nvidia`, `gpu` or `cpu`. For example, run `BOSMO_BACKEND=cpu target/bosmo --backend` to check the software renderer. Set `BOSMO_VERBOSE=1` during playback or export to see the decoders and encoder actually used.
+
+## Linux installation and updates
+
+Run `packaging/update-linux.py --local` to install the current build for your account. It places a launcher at `~/.local/bin/bosmo` and a desktop entry in the application menu. The builder also writes `target/Bosmo-Linux-x86_64.tar.gz`. Keep the extracted Bosmo directory together with its lib folder. An extracted trusted build can install itself with `./Bosmo/update-linux.py --local`.
+
+For published builds, install `github-cli` and sign in with `gh auth login`. From a trusted checkout, check for a release and install it with these commands.
+
+```sh
+packaging/update-linux.py --check
+packaging/update-linux.py --install
+```
+
+The [Linux workflow](.github/workflows/linux.yml) tests on Arch and publishes a separate `linux-<commit>` release on main. The updater checks the GitHub repository identity, commit history and build attestation from that workflow before unpacking a download. It launches the staged binary with `--version` before switching the current symlink. Missing libraries or a running installed editor or render leave the current build in place. Local installs trust the files you built.
+
+Automatic checks are optional. Run `packaging/update-linux.py --enable` to install a systemd user timer that checks about every 30 minutes. Run it again to refresh the helper. See `journalctl --user -u bosmo-update.service` for results. Run `packaging/update-linux.py --disable` to stop checks. To return to the previous build, disable checks, quit Bosmo, then run `packaging/update-linux.py --rollback`. Both builds live under `~/.local/share/bosmo/linux`. Projects stay in their own folders.
 
 ## macOS updates
 
@@ -43,7 +73,7 @@ p="$HOME/Movies/My Project"
 
 Use `bosmo --help` for commands. The [timeline guide](BOSMO-TIMELINE.md) covers revisioned JSON batches, undo, progress and cancellation.
 
-## Build from source
+## Build on macOS
 
 Use Apple command line tools, Blood 0.0.24, ImageMagick and FFmpeg on an Apple silicon Mac with Metal and hardware HEVC support. See [setup notes](BOSMO.md#build-on-macos) if the linker needs an explicit SDK.
 
@@ -57,8 +87,8 @@ packaging/bosmo-macos.sh
 open target/Bosmo.app
 ```
 
-The [build workflow](.github/workflows/macos.yml) tests the non-Metal subset on pushes to main, builds the app and creates a GitHub artifact attestation. Builds are ad hoc signed and have no Apple notarization. GPU, camera and player checks need physical hardware. The scripts named `bosmo-check-*` also require the separate local demo kit.
+The [macOS build workflow](.github/workflows/macos.yml) tests the non-Metal subset on pushes to main, builds the app and creates a GitHub artifact attestation. Builds are ad hoc signed and have no Apple notarization. GPU, camera and player checks need physical hardware. The scripts named `bosmo-check-*` also require the separate local demo kit.
 
 ## Current limits
 
-The editor targets the tested 10-bit dual-lens OSV layout with DJMD metadata on Apple silicon. General MP4/MOV input, Linux and a persistent export queue remain open. Fast trees, nearby objects and long tracking gaps still need visual review. This independent project has no affiliation with DJI. See [credits](THIRD_PARTY.md).
+The editor targets the tested 10-bit dual-lens OSV layout with DJMD metadata on Apple silicon and x86-64 Linux. General MP4/MOV input and a persistent export queue remain open. Fast trees, nearby objects and long tracking gaps still need visual review. This independent project has no affiliation with DJI. See [credits](THIRD_PARTY.md).

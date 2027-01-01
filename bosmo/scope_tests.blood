@@ -3,30 +3,32 @@ namespace bosmo
 @tag("metal")
 test "Metal histogram handles transparency, mixed clipping and a cropped second pass" {
     provide { Metal } {
-        let pool=Metal.push()
-        defer Metal.pop(pool)
-        let .Some(d)=Metal.device() else { fail Issue.Codec }
-        defer Metal.release(d)
-        let .Some(q)=Metal.queue(d) else { fail Issue.Codec }
-        defer Metal.release(q)
+        let pool=begin_pool()
+        defer end_pool(pool)
+        let .Some(d)=render_device() else { fail Issue.Codec }
+        defer release_resource(d)
+        let q=if std.os.target() is .Linux { d } else {let .Some(queue)=Metal.queue(d) else { fail Issue.Codec };queue }
+        defer { if std.os.target() is .MacOs { release_resource(q) } }
         let m=meter(d,3,2)?
         defer release_meter(.Some(m))
         let rgba:Vec<u8>=[0,0,0,255, 255,255,255,255, 99,99,99,0,
                           255,0,0,255, 0,255,0,255, 0,0,255,255]
-        let .Some(buf)=Metal.buffer(d,24,0) else { fail Issue.Codec }
-        defer Metal.release(buf)
-        let _=Metal.upload(Metal.data(buf),rgba.view_of(),24)
+        let .Some(buf)=render_buffer(d,24,0) else { fail Issue.Codec }
+        defer release_resource(buf)
+        let _=Metal.upload(buffer_data(buf),rgba.view_of(),24)
         for i in 0..2 {
-            let .Some(cmd)=Metal.command(q) else { fail Issue.Codec }
+            let cmd=if std.os.target() is .Linux { d } else {let .Some(command)=Metal.command(q) else { fail Issue.Codec };command }
             let roi=m
             roi.x=1
             assert (try encode_histogram(cmd,buf,roi,3,2)).is_err()
             if i==0 { roi.x=0 }
             else { roi.y=1;roi.h=1;roi.w=2 }
             encode_histogram(cmd,buf,roi,3,2)?
-            Metal.commit(cmd)
-            Metal.wait(cmd)
-            assert Metal.status(cmd)==4
+            if std.os.target() is .MacOs {
+                Metal.commit(cmd)
+                Metal.wait(cmd)
+                assert Metal.status(cmd)==4
+            }
             let value=read_meter(roi)?
             assert value.histogram.y[182]==1 && value.histogram.y[18]==1
             if i==0 {

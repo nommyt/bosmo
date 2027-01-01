@@ -3,10 +3,10 @@ namespace bosmo
 @tag("metal")
 test "Metal match selects only requested tiles with a large signed shift, rejecting blank snow" {
     provide {Metal} {
-        let pool=Metal.push()
-        defer Metal.pop(pool)
-        let .Some(device)=Metal.device() else { fail Issue.Codec }
-        defer Metal.release(device)
+        let pool=begin_pool()
+        defer end_pool(pool)
+        let .Some(device)=render_device() else { fail Issue.Codec }
+        defer release_resource(device)
         let r=registration(device,256,192,true)?
         defer release_registration(r)
         let frame=Vec.filled<u8>(r.w*r.h,0)
@@ -23,7 +23,7 @@ test "Metal match selects only requested tiles with a large signed shift, reject
                 }
             }
         }
-        let _=Metal.upload(Metal.data(r.rgba),pixels.view_of(),pixels.len())
+        let _=Metal.upload(buffer_data(r.rgba),pixels.view_of(),pixels.len())
         let out=Vec.filled<f32>(r.count*4,0.0)
         register_frame(r,frame,[(r.count-1).to_f32(),0.0],mut out.view_of_mut())?
         assert out[2]==0.0 && out[6]>0.99 && out[7]>0.2
@@ -279,10 +279,10 @@ test "a Ride match follows the shot, suspends on a mode change and bakes only on
 @tag("metal")
 test "repeated detail returns the first peak and a low confidence margin" {
     provide {Metal} {
-        let pool=Metal.push()
-        defer Metal.pop(pool)
-        let .Some(device)=Metal.device() else {fail Issue.Codec}
-        defer Metal.release(device)
+        let pool=begin_pool()
+        defer end_pool(pool)
+        let .Some(device)=render_device() else {fail Issue.Codec}
+        defer release_resource(device)
         let r=registration(device,256,192,true)?
         defer release_registration(r)
         let frame=Vec.filled<u8>(r.w*r.h,0)
@@ -301,7 +301,7 @@ test "repeated detail returns the first peak and a low confidence margin" {
                 }
             }
         }
-        let _=Metal.upload(Metal.data(r.rgba),pixels.view_of(),pixels.len())
+        let _=Metal.upload(buffer_data(r.rgba),pixels.view_of(),pixels.len())
         let out=Vec.filled<f32>(r.count*4,0.0)
         register_frame(r,frame,[0.0],mut out.view_of_mut())?
         assert out[2]>0.99 && out[3]<0.001 && std.f32.abs(out[0]+8.0)<0.2

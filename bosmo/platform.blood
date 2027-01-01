@@ -1,0 +1,111 @@
+namespace bosmo
+
+// Keep autoreleased objects local to each frame on Darwin. Linux
+// resources have explicit lifetimes even when the decoder changes threads.
+priv fn begin_pool() -> Option<Handle> needs { Metal } {
+    if std.os.target() is .Linux { return .None }
+    .Some(Metal.push())
+}
+
+priv fn end_pool(pool:Option<Handle>) needs { Metal } {
+    if std.os.target() is .Linux { return }
+    if pool is .Some(h) { Metal.pop(h) }
+}
+
+priv fn render_device() -> Option<Handle> needs { Metal } {
+    if std.os.target() is .Linux { return Metal.gl_device() }
+    Metal.device()
+}
+
+priv fn render_buffer(device:Handle,n:u64,mode:u64) -> Option<Handle> needs { Metal } {
+    if std.os.target() is .Linux { return Metal.allocate(n) }
+    Metal.buffer(device,n,mode)
+}
+
+priv fn buffer_data(h:Handle) -> Handle needs { Metal } {
+    if std.os.target() is .Linux { return Metal.bytes(h) }
+    Metal.data(h)
+}
+
+priv fn release_resource(h:Handle) needs { Metal } {
+    if std.os.target() is .Linux { return Metal.free(h) }
+    Metal.release(h)
+}
+
+priv fn read_sample(track:Handle) -> Option<Handle> needs { Av } {
+    if std.os.target() is .Linux { return Av.read(track) }
+    Av.next(track)
+}
+
+priv fn release_sample(h:Handle) needs { Av } {
+    if std.os.target() is .Linux { return Av.free(h) }
+    Av.release(h)
+}
+
+priv fn player_play(h:Handle) -> bool needs { Av } {
+    if std.os.target() is .Linux { return Av.resume(h) }
+    Av.play(h)
+}
+
+priv fn player_pause(h:Handle) needs { Av } {
+    if std.os.target() is .Linux { return Av.stop(h) }
+    Av.pause(h)
+}
+
+priv fn player_running(h:Handle) -> bool needs { Av } {
+    if std.os.target() is .Linux { return Av.playing(h) }
+    Av.is_playing(h)
+}
+
+priv fn player_duration(h:Handle) -> f64 needs { Av } {
+    if std.os.target() is .Linux { return Av.length(h) }
+    Av.duration(h)
+}
+
+priv fn player_position(h:Handle) -> f64 needs { Av } {
+    if std.os.target() is .Linux { return Av.position(h) }
+    Av.current(h)
+}
+
+priv fn player_seek(h:Handle,s:f64) needs { Av } {
+    if std.os.target() is .Linux { return Av.seek(h,s) }
+    Av.seek_time(h,s)
+}
+
+priv fn player_volume(h:Handle,g:f32) needs { Av } {
+    if std.os.target() is .Linux { return Av.gain(h,g) }
+    Av.volume(h,g)
+}
+
+priv fn linux_dialog(kind:u64,value:str) -> str needs { Panels } fails { Issue } {
+    let data=Vec.filled<u8>(if kind==3 {1601} else {262144},0)
+    let n=provide {std.mem.Arena} {
+        let s=std.ffi.CStr.from_str(value) catch { _ => fail .Project }
+        Panels.dialog_text(kind,s,mut data.view_of_mut())
+    }
+    if n<0 { fail .Project }
+    std.text.from_utf8_slice(data.view_of()[0..n.to_u64()]) catch { _ => fail .Project }
+}
+
+priv fn paint_linux(mut g:Gpu,a:Handle,b:Handle,targets:[Handle],frame:u64,mut pixels:[u8],
+    args:[f32],w:u64,h:u64,flow_only:bool) needs {Metal} fails {Issue} {
+    let flags:u32=if g.history {1} else {0}
+    if g.reuse { flags|=2 }
+    if flow_only { flags|=4 }
+    let title:Vec<f32>=[]
+    let mask:Option<Handle> = .None
+    if g.title is .Some(t) {
+        title=[t.x.to_f32(),t.y.to_f32(),t.w.to_f32(),t.h.to_f32(),if t.yellow {1.0} else {0.0}]
+        mask=.Some(t.mask)
+    }
+    let destination=g.display
+    if targets.len()==1 { destination=.Some(targets[0]) }
+    if g.meter is .Some(m) && destination.is_none() { destination=.Some(m.pipe) }
+    if !Metal.draw(g.queue,a,b,frame,args,flags,g.layer,mask,title,destination,mut pixels,w,h) { fail .Surface }
+    if flow_only { return }
+    g.history=true
+    if g.meter is .Some(m) && args[104]!=1.0 {
+        let .Some(image)=destination else { fail .Surface }
+        if !Metal.histogram(image,m.bins,m.x,m.y,m.w,m.h,w) { fail .Frame }
+    }
+}

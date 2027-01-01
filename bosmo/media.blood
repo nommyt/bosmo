@@ -127,6 +127,7 @@ priv fn process(project: Project, clip: Clip, start: u64, count: u64, mode: Mode
         }
     }
     .None => {
+        if std.os.target() is .Linux { fail .Reader }
         let reader = decoder(project,clip,start,count)?
         defer std.sys.IoChild.abort(move reader)
         let g = gpu(code, input, output, table.values,project.edit.flow,program)?

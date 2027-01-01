@@ -104,7 +104,6 @@ test "a failed speculative reader can be retried without blocking shutdown" {
     }
 }
 
-@target(os: "macos")
 @tag("metal")
 test "a warm seam agrees with a cold decoder through a dissolve and after skipping its first pair" {
     assert reusable_pair(true,false,true,201,200)
@@ -136,8 +135,8 @@ test "a warm seam agrees with a cold decoder through a dissolve and after skippi
                     defer {requests.close();task.join_ok()}
                     for frame in (cut-1)..(cut+6) {
                         if frame>=cut && frame<cut+skip {continue}
-                        let pool=Metal.push()
-                        defer Metal.pop(pool)
+                        let pool=begin_pool()
+                        defer end_pool(pool)
                         prepare_next(mut state,requests,responses,t,spans,0,frame,n,warm.canvas,root,true,mut warm.left,mut warm.right)
                         if frame==cut+skip {
                             let .Some(incoming)=warm.right else {fail Issue.Sample}

@@ -1,30 +1,35 @@
 namespace bosmo
 
-@target(os: "macos")
 pub extern service Writer {
-    @objc_class("AVAssetWriter") fn cls() -> Handle
-    @objc("assetWriterWithURL:fileType:error:") fn create(cls: Handle, url: Handle, kind: Handle, err: Option<Handle>) -> Option<Handle>
-    @objc_class("AVAssetWriterInput") fn input_class() -> Handle
-    @objc("assetWriterInputWithMediaType:outputSettings:") fn input(cls: Handle, kind: Handle, options: Handle) -> Option<Handle>
-    @objc("setMediaTimeScale:") fn media_scale(input: Handle, value: i32)
-    @objc("setMovieTimeScale:") fn movie_scale(writer: Handle, value: i32)
-    @objc("canAddInput:") fn can_add(writer: Handle, input: Handle) -> bool
-    @objc("addInput:") fn add(writer: Handle, input: Handle)
-    @objc_class("AVAssetWriterInputPixelBufferAdaptor") fn adapter_type() -> Handle
-    @objc("assetWriterInputPixelBufferAdaptorWithAssetWriterInput:sourcePixelBufferAttributes:")
+    @target(os: "macos") @objc_class("AVAssetWriter") fn cls() -> Handle
+    @target(os: "macos") @objc("assetWriterWithURL:fileType:error:") fn create(cls: Handle, url: Handle, kind: Handle, err: Option<Handle>) -> Option<Handle>
+    @target(os: "macos") @objc_class("AVAssetWriterInput") fn input_class() -> Handle
+    @target(os: "macos") @objc("assetWriterInputWithMediaType:outputSettings:") fn input(cls: Handle, kind: Handle, options: Handle) -> Option<Handle>
+    @target(os: "macos") @objc("setMediaTimeScale:") fn media_scale(input: Handle, value: i32)
+    @target(os: "macos") @objc("setMovieTimeScale:") fn movie_scale(writer: Handle, value: i32)
+    @target(os: "macos") @objc("canAddInput:") fn can_add(writer: Handle, input: Handle) -> bool
+    @target(os: "macos") @objc("addInput:") fn add(writer: Handle, input: Handle)
+    @target(os: "macos") @objc_class("AVAssetWriterInputPixelBufferAdaptor") fn adapter_type() -> Handle
+    @target(os: "macos") @objc("assetWriterInputPixelBufferAdaptorWithAssetWriterInput:sourcePixelBufferAttributes:")
     fn adapter(cls: Handle, input: Handle, opts: Handle) -> Option<Handle>
-    @objc("startWriting") fn start(writer: Handle) -> bool
-    @objc("startSessionAtSourceTime:") fn begin(writer: Handle, move t: Stamp)
-    @objc("endSessionAtSourceTime:") fn end(writer: Handle, move t: Stamp)
-    @objc("pixelBufferPool") fn pool(adapter: Handle) -> Option<Handle>
-    @objc("isReadyForMoreMediaData") fn ready(input: Handle) -> bool
-    @objc("appendPixelBuffer:withPresentationTime:") fn send(adapter: Handle, frame: Handle, move t: Stamp) -> bool
-    @objc("markAsFinished") fn done(input: Handle)
-    @objc("cancelWriting") fn cancel(writer: Handle)
-    @objc_block("once") fn callback(f: () -> ()) -> objc.OnceBlock<fn() -> ()>
-    @objc("finishWritingWithCompletionHandler:") fn finish(writer: Handle, callback: objc.OnceBlock<fn() -> ()>)
-    fn allocate(allocator: Option<Handle>, pool: Handle, mut pixel: u64) -> i32 = "CVPixelBufferPoolCreatePixelBuffer"
-    fn delay(micros: u32) -> i32 = "usleep"
+    @target(os: "macos") @objc("startWriting") fn start(writer: Handle) -> bool
+    @target(os: "macos") @objc("startSessionAtSourceTime:") fn begin(writer: Handle, move t: Stamp)
+    @target(os: "macos") @objc("endSessionAtSourceTime:") fn end(writer: Handle, move t: Stamp)
+    @target(os: "macos") @objc("pixelBufferPool") fn pool(adapter: Handle) -> Option<Handle>
+    @target(os: "macos") @objc("isReadyForMoreMediaData") fn ready(input: Handle) -> bool
+    @target(os: "macos") @objc("appendPixelBuffer:withPresentationTime:") fn send(adapter: Handle, frame: Handle, move t: Stamp) -> bool
+    @target(os: "macos") @objc("markAsFinished") fn done(input: Handle)
+    @target(os: "macos") @objc("cancelWriting") fn cancel(writer: Handle)
+    @target(os: "macos") @objc_block("once") fn callback(f: () -> ()) -> objc.OnceBlock<fn() -> ()>
+    @target(os: "macos") @objc("finishWritingWithCompletionHandler:") fn finish(writer: Handle, callback: objc.OnceBlock<fn() -> ()>)
+    @target(os: "macos") fn allocate(allocator: Option<Handle>, pool: Handle, mut pixel: u64) -> i32 = "CVPixelBufferPoolCreatePixelBuffer"
+    @target(os: "macos") fn delay(micros: u32) -> i32 = "usleep"
+
+    @target(os: "linux") fn open(path:std.ffi.CStr,w:u64,h:u64,num:u64,den:u64) -> Option<Handle> = "bosmo_writer"
+    @target(os: "linux") fn surface(writer:Handle) -> Handle = "bosmo_surface"
+    @target(os: "linux") fn append(writer:Handle,index:u64) -> bool = "bosmo_append"
+    @target(os: "linux") fn flush(writer:Handle,count:u64) -> bool = "bosmo_flush"
+    @target(os: "linux") fn close(writer:Handle) = "bosmo_release"
 }
 
 priv fn ns(key: std.ffi.CStr) -> Handle needs { Metal } { Metal.text(Metal.string(), key) }
@@ -77,21 +82,27 @@ priv fn output_pixel(adapter:Handle,w:u64,h:u64) -> Handle needs { Av, Writer } 
     let raw:u64=0
     if Writer.allocate(.None,pool,mut raw)!=0 || raw==0 { fail .Surface }
     let pixel=Handle {raw}
-    errdefer Av.release(pixel)
+    errdefer release_sample(pixel)
     if Av.width(pixel)!=w || Av.height(pixel)!=h || Av.format(pixel)!=X420 { fail .Surface }
     pixel
 }
 
 priv fn write_frame(mut g: Gpu, reader: Reader, adapter: Handle, w: u64, h: u64,
     frame: u64, pts: Stamp, args: [f32]) needs { Av, Writer, Metal } fails { Issue } {
-    let local = Metal.push()
-    defer Metal.pop(local)
+    if std.os.target() is .Linux {
+        let unused:Vec<u8>=[]
+        reader.draw(mut g,[Writer.surface(adapter)],frame,mut unused.view_of_mut(),args,w,h)?
+        if !Writer.append(adapter,pts.value.to_u64()/reader.rate.den.to_u64()) { fail .Output }
+        return
+    }
+    let local = begin_pool()
+    defer end_pool(local)
     let pixel=output_pixel(adapter,w,h)?
-    defer Av.release(pixel)
+    defer release_sample(pixel)
     let y = plane(reader.cache, pixel, w, h, 0)?
-    defer Av.release(y)
+    defer release_sample(y)
     let uv = plane(reader.cache, pixel, w, h, 1)?
-    defer Av.release(uv)
+    defer release_sample(uv)
     let unused: Vec<u8> = []
     reader.draw(mut g, [y,uv], frame, mut unused.view_of_mut(), args, w, h)?
     if !Writer.send(adapter, pixel, pts) { fail .Output }
@@ -100,14 +111,14 @@ priv fn write_frame(mut g: Gpu, reader: Reader, adapter: Handle, w: u64, h: u64,
 pub fn movie_render(project: Project, clip: Clip, start: u64, count: u64, file: str)
     -> Report needs { Av, Writer, Metal, std.sys.Fs, objc.BlockRuntime } fails { Issue, std.sys.IoError } {
     let begin = std.perf.now_ns()
-    let outer = Metal.push()
-    defer Metal.pop(outer)
+    let outer = begin_pool()
+    defer end_pool(outer)
     let reader = native_reader(project.source,clip.video,start,count)?
     defer Reader.close(move reader)
     let (w,h) = project.edit.dimensions(false)
     let rate = clip.video.rate
     let sink = start_writer(file,w,h,rate)?
-    errdefer abort_writer(sink)
+    defer close_writer(sink)
     let table = read_table(project.edit)?
     let code = "#define NATIVE 1\n#define DELIVERY 1\n"
     let program = grade_program(project.edit,table)
@@ -135,6 +146,14 @@ priv struct MovieSink { writer: Handle,input: Handle,adapter: Handle }
 
 priv fn start_writer(file: str,w: u64,h: u64,rate: Rate) -> MovieSink
     needs { Av,Writer,Metal } fails { Issue } {
+    if std.os.target() is .Linux {
+        let result=provide { std.mem.Arena } {
+            let p=std.ffi.CStr.from_str(file) catch { _ => fail .Output }
+            Writer.open(p,w,h,rate.num.to_u64(),rate.den.to_u64())
+        }
+        let .Some(writer)=result else { fail .Codec }
+        return MovieSink {writer,input:Writer.surface(writer),adapter:writer}
+    }
     let url = provide { std.mem.Arena } {
         let s = std.ffi.CStr.from_str(file) catch { _ => fail .Output }
         Av.url(Av.url_type(), ns(s))
@@ -147,11 +166,17 @@ priv fn start_writer(file: str,w: u64,h: u64,rate: Rate) -> MovieSink
     MovieSink { writer,input,adapter }
 }
 
+priv fn close_writer(sink:MovieSink) needs { Writer,Metal } {
+    if std.os.target() is .Linux { return Writer.close(sink.writer) }
+    abort_writer(sink)
+}
+
 priv fn abort_writer(sink: MovieSink) needs { Writer,Metal } {
     if Metal.status(sink.writer)==1 { Writer.cancel(sink.writer) }
 }
 
 priv fn capacity(sink: MovieSink,last: u64) needs { Writer,Metal } fails { Issue } {
+    if std.os.target() is .Linux { return }
         while !Writer.ready(sink.input) {
             if Metal.status(sink.writer) != 1 || std.perf.now_ns() - last > 30000000000 { fail .Output }
             let _ = Writer.delay(250)
@@ -160,6 +185,10 @@ priv fn capacity(sink: MovieSink,last: u64) needs { Writer,Metal } fails { Issue
 
 priv fn finish_writer(sink: MovieSink,count: u64,rate: Rate)
     needs { Writer,Metal,objc.BlockRuntime } fails { Issue } {
+    if std.os.target() is .Linux {
+        if !Writer.flush(sink.writer,count) { fail .Output }
+        return
+    }
     let writer = sink.writer
     Writer.end(writer,stamp(count,rate))
     Writer.done(sink.input)

@@ -58,7 +58,6 @@ test "inspection keeps the crop inside the output and uses full frames for trans
     }
 }
 
-@target(os: "macos")
 @tag("metal")
 test "switching inspection modes restores the held OSV frame and agrees with a fixed stitch" {
     let params=Vec.filled<f32>(120,0.0)
@@ -73,8 +72,8 @@ test "switching inspection modes restores the held OSV frame and agrees with a f
             let n=total(spans)
             let m=monitor(t,true)?
             defer close_monitor(move m)
-            let pool=Metal.push()
-            defer Metal.pop(pool)
+            let pool=begin_pool()
+            defer end_pool(pool)
             let before=std.hash.blake3(m.pixels.view_of())
             let fixed=before
             let f=std.num.min(495,spans[0].end-1)
@@ -99,7 +98,6 @@ test "switching inspection modes restores the held OSV frame and agrees with a f
     }
 }
 
-@target(os: "macos")
 @tag("metal")
 test "before match shows uncorrected pixels and leaves the current preview and output unchanged" {
     let values=Vec.filled<f32>(120,0.0)
@@ -129,8 +127,8 @@ test "before match shows uncorrected pixels and leaves the current preview and o
             defer close_monitor(move m)
             let control=monitor(original,true)?
             defer close_monitor(move control)
-            let pool=Metal.push()
-            defer Metal.pop(pool)
+            let pool=begin_pool()
+            defer end_pool(pool)
             show_frame(mut control.left,mut control.right,original,spans,0,f,n,control.canvas,[],mut control.pixels.view_of_mut())?
             let plain=std.hash.blake3(control.pixels.view_of())
             let matched=plain

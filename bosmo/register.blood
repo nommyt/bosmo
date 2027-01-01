@@ -90,15 +90,20 @@ priv fn registration_source() -> str {
     """
 }
 
-priv struct Registration {
+@derive(Copy)
+priv struct MetalRegistration {
     selected:Handle
     queue:Handle
     reduce:Handle
     match_pipe:Handle
-    rgba:Handle
     gray:Handle
     reference:Handle
     results:Handle
+}
+
+priv struct Registration {
+    mac:Option<MetalRegistration> = .None
+    rgba:Handle
     w:u64
     h:u64
     scale:u64
@@ -113,60 +118,72 @@ priv fn registration(device:Handle,width:u64,height:u64,shared:bool=false) -> Re
     if w<48 || h<48 || w*scale!=width || h*scale!=height { fail .Surface }
     let cols=(w-40)/12+1
     let count=cols*((h-40)/12+1)
+    if std.os.target() is .Linux {
+        let .Some(rgba)=Metal.allocate(width*height*4) else { fail .Surface }
+        return Registration {rgba,w,h,scale,cols,count}
+    }
     let src=registration_source()
     let text=provide { std.mem.Arena } {
         let value=std.ffi.CStr.from_str(src) catch { _ => fail .Codec }
         Metal.text(Metal.string(),value)
     }
     let .Some(lib)=Metal.compile(device,text,.None,.None) else { fail .Codec }
-    defer Metal.release(lib)
+    defer release_resource(lib)
     let reduce=build_kernel(lib,device,c"reduce_luma")?
-    errdefer Metal.release(reduce)
+    errdefer release_resource(reduce)
     let match_pipe=build_kernel(lib,device,c"match_tiles")?
-    errdefer Metal.release(match_pipe)
+    errdefer release_resource(match_pipe)
     let .Some(queue)=Metal.queue(device) else { fail .Codec }
-    errdefer Metal.release(queue)
-    let .Some(rgba)=Metal.buffer(device,width*height*4,if shared { 0 } else { 32 }) else { fail .Surface }
-    errdefer Metal.release(rgba)
-    let .Some(gray)=Metal.buffer(device,w*h*4,32) else { fail .Surface }
-    errdefer Metal.release(gray)
-    let .Some(reference)=Metal.buffer(device,w*h,0) else { fail .Surface }
-    errdefer Metal.release(reference)
-    let .Some(selected)=Metal.buffer(device,count*4,0) else {fail .Surface}
-    errdefer Metal.release(selected)
-    let .Some(results)=Metal.buffer(device,count*16,0) else { fail .Surface }
-    Registration {selected,queue,reduce,match_pipe,rgba,gray,reference,results,w,h,scale,cols,count}
+    errdefer release_resource(queue)
+    let .Some(rgba)=render_buffer(device,width*height*4,if shared { 0 } else { 32 }) else { fail .Surface }
+    errdefer release_resource(rgba)
+    let .Some(gray)=render_buffer(device,w*h*4,32) else { fail .Surface }
+    errdefer release_resource(gray)
+    let .Some(reference)=render_buffer(device,w*h,0) else { fail .Surface }
+    errdefer release_resource(reference)
+    let .Some(selected)=render_buffer(device,count*4,0) else {fail .Surface}
+    errdefer release_resource(selected)
+    let .Some(results)=render_buffer(device,count*16,0) else { fail .Surface }
+    Registration {mac:.Some(MetalRegistration {selected,queue,reduce,match_pipe,gray,reference,results}),rgba,w,h,scale,cols,count}
 }
 
 priv fn release_registration(r:Registration) needs { Metal } {
-    for h in [r.queue,r.reduce,r.match_pipe,r.rgba,r.gray,r.reference,r.selected,r.results] { Metal.release(h) }
+    release_resource(r.rgba)
+    if r.mac is .Some(m) {
+        for h in [m.queue,m.reduce,m.match_pipe,m.gray,m.reference,m.selected,m.results] { release_resource(h) }
+    }
 }
 
 priv fn register_frame(r:Registration,frame:[u8],tiles:[f32],mut features:[f32]) needs { Metal } fails { Issue } {
     if frame.len()<r.w*r.h || features.len()!=r.count*4 || tiles.len()>r.count { fail .Frame }
     if tiles.is_empty() { return }
-    let _=Metal.upload_tiles(Metal.data(r.selected),tiles,tiles.len()*4)
-    let _=Metal.upload(Metal.data(r.reference),frame,r.w*r.h)
-    let .Some(cmd)=Metal.command(r.queue) else { fail .Codec }
+    if std.os.target() is .Linux {
+        if !Metal.register(r.rgba,frame,tiles,mut features,r.w,r.h,r.scale) { fail .Surface }
+        return
+    }
+    let .Some(m)=r.mac else { fail .Surface }
+    let _=Metal.upload_tiles(buffer_data(m.selected),tiles,tiles.len()*4)
+    let _=Metal.upload(buffer_data(m.reference),frame,r.w*r.h)
+    let .Some(cmd)=Metal.command(m.queue) else { fail .Codec }
     let shape=[r.w.to_f32(),r.h.to_f32(),r.scale.to_f32(),r.cols.to_f32()]
     let .Some(a)=Metal.compute(cmd) else { fail .Codec }
-    Metal.bind(a,r.reduce)
+    Metal.bind(a,m.reduce)
     Metal.attach(a,r.rgba,0,0)
-    Metal.attach(a,r.gray,0,1)
+    Metal.attach(a,m.gray,0,1)
     Metal.constants(a,shape,16,2)
     Metal.dispatch(a,Size {x:r.w,y:r.h},Size {x:16,y:8})
     Metal.end(a)
     let .Some(b)=Metal.compute(cmd) else { fail .Codec }
-    Metal.bind(b,r.match_pipe)
-    Metal.attach(b,r.reference,0,0)
-    Metal.attach(b,r.gray,0,1)
-    Metal.attach(b,r.results,0,2)
+    Metal.bind(b,m.match_pipe)
+    Metal.attach(b,m.reference,0,0)
+    Metal.attach(b,m.gray,0,1)
+    Metal.attach(b,m.results,0,2)
     Metal.constants(b,shape,16,3)
-    Metal.attach(b,r.selected,0,4)
+    Metal.attach(b,m.selected,0,4)
     Metal.dispatch(b,Size {x:tiles.len()*256,y:1},Size {x:256,y:1})
     Metal.end(b)
     Metal.commit(cmd)
     Metal.wait(cmd)
     if Metal.status(cmd)!=4 { fail .Codec }
-    let _=Metal.read_features(mut features,Metal.data(r.results),tiles.len()*16)
+    let _=Metal.read_features(mut features,buffer_data(m.results),tiles.len()*16)
 }

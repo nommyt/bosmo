@@ -78,7 +78,7 @@ priv fn inspector(s: Studio,mut v: ui.View<Control>) {
         slider(mut v,2,"Roll",cam.roll,-180.0,180.0)
         slider(mut v,3,"Field of view",cam.fov,5.0,175.0)
         v.row("keyline",ui.Box { align:.Center,justify:.SpaceBetween }) { v =>
-            tool(mut v,"set","◆   Set keyframe",132.0,false,.Key)
+            tool(mut v,"set",if std.os.target() is .Linux { "Set keyframe" } else { "◆   Set keyframe" },132.0,false,.Key)
             let count:u64=0
             for k in e.keys { if k.frame>=e.start && k.frame<e.end { count+=1 } }
             v.text("count",if count==1 {"1 key"} else {"$count keys"},hint)
@@ -145,7 +145,7 @@ priv fn studio_body(s: Studio,mut v: ui.View<Control>) {
     let subtle=face(mut v,12.0,0x9da7b6,ui.FACE_MEDIUM)
     let white=face(mut v,14.0,0xf3f4f7,ui.FACE_SEMIBOLD)
     let clock=face(mut v,13.0,0xffbd65,ui.FACE_TABULAR_MONO)
-    let slot=ui.ExternalSlot {raw:1u32}
+    let movie=if std.os.target() is .Linux { s.movie } else { ui.ImageId.external(ui.ExternalSlot {raw:1u32}) }
     let width=std.num.max(80.0,vp.w-332.0)
     let height=std.num.max(80.0,vp.h-302.0)
     let scale=std.num.min(width/w.to_f32(),height/h.to_f32())
@@ -194,7 +194,7 @@ priv fn studio_body(s: Studio,mut v: ui.View<Control>) {
             if s.exporting is .Some(rev) {
                 if vp.w>=1190.0 { v.text("revision","r$rev",subtle) }
                 tool(mut v,"stop-export",if s.stopping {"Stopping…"} else {"${s.progress}%   ·   Cancel"},116.0,false,.StopExport)
-            } else if n>0 { tool(mut v,"export","Export   ↗",116.0,true,.Export) }
+            } else if n>0 { tool(mut v,"export",if std.os.target() is .Linux { "Export" } else { "Export   ↗" },116.0,true,.Export) }
         }
         if n==0 && s.pane==1 && !s.folder.videos.is_empty() { contact_sheet(s,mut v) }
         else if n==0 {
@@ -218,10 +218,10 @@ priv fn studio_body(s: Studio,mut v: ui.View<Control>) {
                             v.text("offline","Preview unavailable",white)
                             v.text("help","Check the recording and LUT, or relink this shot.",subtle)
                             tool(mut v,"fix","Relink OSV…",128.0,true,.Asset {kind:.Recording})
-                        } else if s.selecting { tracking_view(s,mut v,size,slot) }
+                        } else if s.selecting { tracking_view(s,mut v,size,movie) }
                         else {
                             v.stack("picture",ui.Box {w:.Fixed {pt:size.w},h:.Fixed {pt:size.h}}) { v =>
-                                v.image("movie",size,ui.ImageId.external(slot))
+                                v.image("movie",size,movie)
                                 if s.target is .Some(mark) && s.show_target && s.pane==0 && mark.frame==s.frame {
                                     v.canvas("target",size) {mut c,_ => draw_target(mut c,size,mark)}
                                 }

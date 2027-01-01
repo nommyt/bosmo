@@ -20,6 +20,11 @@ priv fn meter_frame(mut m:Monitor,mut s:Studio,mut sh:ui.Window,mut ahead:Ahead,
     let color=s.pane==3 && s.inspection.mode==UNGRADED
     m.canvas.inspection=if (s.pane==0 || color) && !s.selecting { s.inspection } else { Inspection {} }
     paint_monitor(mut m,s.timeline,s.spans,s.frame,mut sh,mut ahead,requests,responses,s.folder.root,playing)?
+    if std.os.target() is .Linux {
+        let image=sh.replace_image(s.movie,m.pixels.view_of(),m.canvas.w,m.canvas.h)
+        if image.is_none() { fail .Surface }
+        s.movie=image
+    }
     s.target=monitor_target(m,s)
     if m.canvas.meter is .Some(v) { s.meter=.Some(read_meter(v)?) }
 }

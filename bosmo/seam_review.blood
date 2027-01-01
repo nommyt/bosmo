@@ -83,8 +83,8 @@ priv fn measure_seams(project:Project,clip:Clip,args:Vec<str>,offset:u64) -> Vec
     let available=project.edit.end-start
     let count=if args.len()>offset+1 { integer(args[offset+1])? } else { std.num.min(18,available) }
     if count==0 || count>1800 || count>available { fail .Frame }
-    let pool=Metal.push()
-    defer Metal.pop(pool)
+    let pool=begin_pool()
+    defer end_pool(pool)
     let reader=native_reader(project.source,clip.video,start,count)?
     defer Reader.close(move reader)
     let bytes=Vec.filled<u8>(SEAM_SAMPLES*16,0)

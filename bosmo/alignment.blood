@@ -323,8 +323,8 @@ priv fn match_seam(p:Project,ref:str) -> Alignment
     t.rate=t.clips[0].rate
     let spans=t.plan()?
     let n=total(spans)
-    let pool=Metal.push()
-    defer Metal.pop(pool)
+    let pool=begin_pool()
+    defer end_pool(pool)
     let m=monitor(t)?
     defer close_monitor(move m)
     let file=std.sys.Fs.resolve(ref)?
@@ -358,8 +358,8 @@ priv fn match_seam(p:Project,ref:str) -> Alignment
                 }
                 .Frame {frame:f,gray} => {
                     if f!=j*step || j>=count {fail .Reference}
-                    let inner=Metal.push()
-                    defer Metal.pop(inner)
+                    let inner=begin_pool()
+                    defer end_pool(inner)
                     show_frame(mut m.left,mut m.right,t,spans,0,f,n,m.canvas,[],mut m.pixels.view_of_mut())?
                     let .Some(s)=m.left else { fail .Sample }
                     observations(mut e,r,gray.view_of(),mut v.view_of_mut(),s,p.edit.start+f,j%3==2)?

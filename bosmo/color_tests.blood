@@ -67,8 +67,8 @@ test "live grade on an OSV matches a fresh stream and cancel restores all pixels
             let ref=monitor(t,true)?
             defer close_monitor(move ref)
             let n=total(spans)
-            let pool=Metal.push()
-            defer Metal.pop(pool)
+            let pool=begin_pool()
+            defer end_pool(pool)
             let before=std.hash.blake3(m.pixels.view_of())
             for i in 0..3 {
                 m.canvas.tweak=if i==1 { .Some(a) } else { .None }
@@ -87,7 +87,6 @@ test "live grade on an OSV matches a fresh stream and cancel restores all pixels
 }
 
 
-@target(os: "macos")
 @tag("metal")
 test "a color cut preserves the seam and swaps the look even when revisions match" {
     let cut=demo_shot()
@@ -124,8 +123,8 @@ test "a color cut preserves the seam and swaps the look even when revisions matc
             let requests=std.sync.Channel.new<DecoderWork>(2)
             defer drain_work(move requests)
             for f in 0..n {
-                let pool=Metal.push()
-                defer Metal.pop(pool)
+                let pool=begin_pool()
+                defer end_pool(pool)
                 if f==3 { handoff(mut m.left,mut m.right,t,0,requests) }
                 show_frame(mut m.left,mut m.right,t,spans,f/3,f,n,m.canvas,[],mut m.pixels.view_of_mut())?
                 show_frame(mut ref.left,mut ref.right,control,original,0,f,n,ref.canvas,[],mut ref.pixels.view_of_mut())?

@@ -93,9 +93,9 @@ priv fn prime(r:Request) -> Prepared needs {Av,Metal,std.sys.Fs} fails {Issue,st
     if r.video is .Some(video) {
         let reader=native_reader(r.shot.project.source,video,r.first,r.stop-r.first+1)?
         errdefer Reader.close(move reader)
-        let .Some(a)=Av.next(reader.left) else { fail .Sample }
-        errdefer Av.release(a)
-        let .Some(b)=Av.next(reader.right) else { fail .Sample }
+        let .Some(a)=read_sample(reader.left) else { fail .Sample }
+        errdefer release_sample(a)
+        let .Some(b)=read_sample(reader.right) else { fail .Sample }
         return .Decoder {reader:move reader,pair:Pair {a,b},next:r.first+1}
     }
     let s=open_shot(r.shot,r.index,r.first,r.stop,r.preview,r.size,.None)?
@@ -116,8 +116,8 @@ priv fn read_ahead(requests:std.sync.Channel<DecoderWork>,responses:std.sync.Cha
     defer responses.close()
     while true {
         let work=requests.recv() catch { std.sync.ChannelClosed {} => return }
-        let pool=Metal.push()
-        defer Metal.pop(pool)
+        let pool=begin_pool()
+        defer end_pool(pool)
         let r=match move work {
             .Close {reader} => {Reader.close(move reader);continue}
             .Retire {stream} => {retire(.Some(move stream));continue}

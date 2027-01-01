@@ -11,8 +11,16 @@ priv fn audible(t: Timeline,n: u64) -> bool {
 
 // init returns a retained player. The caller releases it after the last seek.
 priv fn audio_player(file: str) -> Handle needs { Metal,Av } fails { Issue } {
-    let pool=Metal.push()
-    defer Metal.pop(pool)
+    let pool=begin_pool()
+    defer end_pool(pool)
+    if std.os.target() is .Linux {
+        let result=provide { std.mem.Arena } {
+            let p=std.ffi.CStr.from_str(file) catch { _ => fail .Output }
+            Av.audio(p)
+        }
+        let .Some(player)=result else { fail .Codec }
+        return player
+    }
     let url=provide { std.mem.Arena } {
         let path=std.ffi.CStr.from_str(file) catch { _ => fail .Output }
         Av.url(Av.url_type(),ns(path))
@@ -53,8 +61,8 @@ priv fn save_mix(t: Timeline,spans: [Span],file: str,monitor:bool=false,cache_di
         GainLog {}
     }
     let player=audio_player(layer)?
-    defer Metal.release(player)
-    let duration=Av.duration(player)
+    defer release_resource(player)
+    let duration=player_duration(player)
     if std.f64.abs(duration-n.to_f64()/t.rate.value())>0.05 { fail .Timing }
     if monitor && stride!=0 {
         let fd=std.sys.Fs.open("$file.gain",.CreateNew)?
@@ -81,7 +89,7 @@ priv linear struct Listen {
 }
 
 priv fn release_player(p: Option<Handle>) needs { Av,Metal } {
-    if p is .Some(h) { Av.pause(h);Metal.release(h) }
+    if p is .Some(h) { player_pause(h);release_resource(h) }
 }
 
 priv fn stop_mix(move c: Option<std.sys.IoChild>) needs { std.sys.Process } {
@@ -151,17 +159,17 @@ priv fn listen(mut l: Listen,mut s: Studio,dir: str,seconds: f64,jump: bool)
                     s.reduction=move data
                 }
             }
-            if l.silent && l.player is .Some(p) { Av.volume(p,0.0) }
+            if l.silent && l.player is .Some(p) { player_volume(p,0.0) }
         }
         if l.player.is_none() { l.failed=true;s.notice="Mix unavailable" }
     }
     if l.player is .Some(p) {
         if !on {
-            if Av.is_playing(p) { Av.pause(p) }
+            if player_running(p) { player_pause(p) }
         } else {
-            let playing=Av.is_playing(p)
-            if jump || !playing || std.f64.abs(Av.current(p)-seconds)>0.1 { Av.seek_time(p,seconds) }
-            if !playing && seconds<Av.duration(p) && !Av.play(p) {
+            let playing=player_running(p)
+            if jump || !playing || std.f64.abs(player_position(p)-seconds)>0.1 { player_seek(p,seconds) }
+            if !playing && seconds<player_duration(p) && !player_play(p) {
                 s.notice="Audio device unavailable"
                 l.failed=true
                 release_player(l.player.take())
@@ -221,16 +229,16 @@ priv fn check_audio(t: Timeline,spans: Vec<Span>) needs {
         let time=frame.to_f64()/t.rate.value()
         listen(mut l,mut s,dir,time,true)
         if l.failed { fail .Codec }
-        let first=Av.current(p)
+        let first=player_position(p)
         error=std.num.max(error,std.f64.abs(first-time))
         std.sys.Clock.sleep(std.time.nanos(150000000))
-        if !Av.is_playing(p) || Av.current(p)<=first { fail .Timing }
+        if !player_running(p) || player_position(p)<=first { fail .Timing }
     }
     s.playing=false
     listen(mut l,mut s,dir,0.0,false)
-    let hold=Av.current(p)
+    let hold=player_position(p)
     std.sys.Clock.sleep(std.time.nanos(40000000))
-    if Av.is_playing(p) || std.f64.abs(hold-Av.current(p))>0.005 || error>0.1 { fail .Timing }
+    if player_running(p) || std.f64.abs(hold-player_position(p))>0.005 || error>0.1 { fail .Timing }
     let bins=s.reduction.len()
     let swapped=duck_on(t)
     if swapped {
@@ -244,7 +252,7 @@ priv fn check_audio(t: Timeline,spans: Vec<Span>) needs {
         s.live_mix=true
         let since=std.perf.now_ns()
         listen(mut l,mut s,dir,0.0,false)
-        if l.player.is_none() || !s.mixing || !Av.is_playing(p) || !s.reduction.is_empty() { fail .Timing }
+        if l.player.is_none() || !s.mixing || !player_running(p) || !s.reduction.is_empty() { fail .Timing }
         while s.mixing {
             std.sys.Clock.sleep(std.time.nanos(10000000))
             let elapsed=(std.perf.now_ns()-since).to_f64()/1000000000.0
@@ -252,7 +260,7 @@ priv fn check_audio(t: Timeline,spans: Vec<Span>) needs {
             let clock=std.num.min(elapsed,length*0.75)
             listen(mut l,mut s,dir,clock,false)
             let .Some(active)=l.player else { fail .Codec }
-            if !Av.is_playing(active) || std.f64.abs(Av.current(active)-clock)>0.1 { fail .Timing }
+            if !player_running(active) || std.f64.abs(player_position(active)-clock)>0.1 { fail .Timing }
         }
         if l.failed || l.playing_file==old || std.sys.Fs.exists(old)? || std.sys.Fs.exists("$old.gain")? { fail .Output }
         s.timeline.output.audio=false

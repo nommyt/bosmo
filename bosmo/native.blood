@@ -13,95 +13,108 @@ priv struct Interval {
     duration: i64, rate: i32, valid: u32 = 1, origin: i64 = 0
 }
 
-@target(os: "macos")
 pub extern service Panels {
-    @objc_class("NSOpenPanel") fn picker_type() -> Handle
-    @objc_class("NSAlert") fn alert_type() -> Handle
-    @objc("new") fn alert(cls: Handle) -> Handle
-    @objc("setMessageText:") fn message(alert:Handle,value:Handle)
-    @objc("setAccessoryView:") fn accessory(alert:Handle,field:Handle)
-    @objc("addButtonWithTitle:") fn add_button(alert:Handle,text:Handle) -> Handle
-    @objc_class("NSTextField") fn field_type() -> Handle
-    @objc("textFieldWithString:") fn text_field(cls:Handle,value:Handle) -> Handle
-    @objc("setFrame:") fn field_frame(field:Handle,move rect:Rect)
-    @objc("stringValue") fn field_text(field:Handle) -> Handle
-    @objc("window") fn dialog(alert:Handle) -> Handle
-    @objc("setInitialFirstResponder:") fn initial(window:Handle,field:Handle)
-    @objc("openPanel") fn picker(cls: Handle) -> Handle
-    @objc("setCanChooseFiles:") fn files(panel: Handle, value: bool)
-    @objc("setCanChooseDirectories:") fn directories(panel: Handle, value: bool)
-    @objc("setAllowsMultipleSelection:") fn multi(panel: Handle, value: bool)
-    @objc("setCanCreateDirectories:") fn allow_create(panel: Handle, value: bool)
-    @objc("setDirectoryURL:") fn directory(panel: Handle, url: Handle)
-    @objc("setPrompt:") fn prompt(panel: Handle, text: Handle)
-    @objc("runModal") fn modal(panel: Handle) -> i64
-    @objc("URLs") fn urls(panel: Handle) -> Handle
+    @target(os: "macos") @objc_class("NSOpenPanel") fn picker_type() -> Handle
+    @target(os: "macos") @objc_class("NSAlert") fn alert_type() -> Handle
+    @target(os: "macos") @objc("new") fn alert(cls: Handle) -> Handle
+    @target(os: "macos") @objc("setMessageText:") fn message(alert:Handle,value:Handle)
+    @target(os: "macos") @objc("setAccessoryView:") fn accessory(alert:Handle,field:Handle)
+    @target(os: "macos") @objc("addButtonWithTitle:") fn add_button(alert:Handle,text:Handle) -> Handle
+    @target(os: "macos") @objc_class("NSTextField") fn field_type() -> Handle
+    @target(os: "macos") @objc("textFieldWithString:") fn text_field(cls:Handle,value:Handle) -> Handle
+    @target(os: "macos") @objc("setFrame:") fn field_frame(field:Handle,move rect:Rect)
+    @target(os: "macos") @objc("stringValue") fn field_text(field:Handle) -> Handle
+    @target(os: "macos") @objc("window") fn dialog(alert:Handle) -> Handle
+    @target(os: "macos") @objc("setInitialFirstResponder:") fn initial(window:Handle,field:Handle)
+    @target(os: "macos") @objc("openPanel") fn picker(cls: Handle) -> Handle
+    @target(os: "macos") @objc("setCanChooseFiles:") fn files(panel: Handle, value: bool)
+    @target(os: "macos") @objc("setCanChooseDirectories:") fn directories(panel: Handle, value: bool)
+    @target(os: "macos") @objc("setAllowsMultipleSelection:") fn multi(panel: Handle, value: bool)
+    @target(os: "macos") @objc("setCanCreateDirectories:") fn allow_create(panel: Handle, value: bool)
+    @target(os: "macos") @objc("setDirectoryURL:") fn directory(panel: Handle, url: Handle)
+    @target(os: "macos") @objc("setPrompt:") fn prompt(panel: Handle, text: Handle)
+    @target(os: "macos") @objc("runModal") fn modal(panel: Handle) -> i64
+    @target(os: "macos") @objc("URLs") fn urls(panel: Handle) -> Handle
+
+    @target(os: "linux") fn dialog_text(kind:u64,value:std.ffi.CStr,mut data:[u8]) -> i64 = "bosmo_dialog"
 }
 
 // Use each mutable AVFoundation object on one thread at a time.
 // Ownership of an independent decoder may transfer after its first pair.
-@target(os: "macos")
 pub shareable extern service Av {
-    @objc_class("AVAudioPlayer") fn player_type() -> Handle
-    @objc("alloc") fn allocated(cls: Handle) -> Handle
-    @objc("initWithContentsOfURL:error:") fn player(receiver: Handle,url: Handle,error: Option<Handle>) -> Option<Handle>
-    @objc("play") fn play(player: Handle) -> bool
-    @objc("pause") fn pause(player: Handle)
-    @objc("isPlaying") fn is_playing(player: Handle) -> bool
-    @objc("duration") fn duration(player: Handle) -> f64
-    @objc("currentTime") fn current(player: Handle) -> f64
-    @objc("setCurrentTime:") fn seek_time(player: Handle,value: f64)
-    @objc("setVolume:") fn volume(player: Handle,value: f32)
-    @objc("path") fn path(url: Handle) -> Option<Handle>
-    fn utf8(string: Handle, @ptr mut bytes: [u8], size: i64, encoding: u32) -> u8 = "CFStringGetCString"
-    fn font(name: Handle,size: f64,matrix: Option<Handle>) -> Option<Handle> = "CTFontCreateWithName"
-    fn styled(allocator: Option<Handle>,text: Handle,attributes: Handle) -> Option<Handle> = "CFAttributedStringCreate"
-    fn line(text: Handle) -> Option<Handle> = "CTLineCreateWithAttributedString"
-    fn measure(line: Handle,mut ascent: f64,mut descent: f64,mut leading: f64) -> f64 = "CTLineGetTypographicBounds"
-    fn draw_text(line: Handle,context: Handle) = "CTLineDraw"
-    fn gray() -> Option<Handle> = "CGColorSpaceCreateDeviceGray"
-    fn bitmap(data: Option<Handle>,w: u64,h: u64,bits: u64,stride: u64,space: Handle,flags: u32)
+    @target(os: "macos") @objc_class("AVAudioPlayer") fn player_type() -> Handle
+    @target(os: "macos") @objc("alloc") fn allocated(cls: Handle) -> Handle
+    @target(os: "macos") @objc("initWithContentsOfURL:error:") fn player(receiver: Handle,url: Handle,error: Option<Handle>) -> Option<Handle>
+    @target(os: "macos") @objc("play") fn play(player: Handle) -> bool
+    @target(os: "macos") @objc("pause") fn pause(player: Handle)
+    @target(os: "macos") @objc("isPlaying") fn is_playing(player: Handle) -> bool
+    @target(os: "macos") @objc("duration") fn duration(player: Handle) -> f64
+    @target(os: "macos") @objc("currentTime") fn current(player: Handle) -> f64
+    @target(os: "macos") @objc("setCurrentTime:") fn seek_time(player: Handle,value: f64)
+    @target(os: "macos") @objc("setVolume:") fn volume(player: Handle,value: f32)
+    @target(os: "macos") @objc("path") fn path(url: Handle) -> Option<Handle>
+    @target(os: "macos") fn utf8(string: Handle, @ptr mut bytes: [u8], size: i64, encoding: u32) -> u8 = "CFStringGetCString"
+    @target(os: "macos") fn font(name: Handle,size: f64,matrix: Option<Handle>) -> Option<Handle> = "CTFontCreateWithName"
+    @target(os: "macos") fn styled(allocator: Option<Handle>,text: Handle,attributes: Handle) -> Option<Handle> = "CFAttributedStringCreate"
+    @target(os: "macos") fn line(text: Handle) -> Option<Handle> = "CTLineCreateWithAttributedString"
+    @target(os: "macos") fn measure(line: Handle,mut ascent: f64,mut descent: f64,mut leading: f64) -> f64 = "CTLineGetTypographicBounds"
+    @target(os: "macos") fn draw_text(line: Handle,context: Handle) = "CTLineDraw"
+    @target(os: "macos") fn gray() -> Option<Handle> = "CGColorSpaceCreateDeviceGray"
+    @target(os: "macos") fn bitmap(data: Option<Handle>,w: u64,h: u64,bits: u64,stride: u64,space: Handle,flags: u32)
         -> Option<Handle> = "CGBitmapContextCreate"
-    fn fill_color(context: Handle,gray: f64,alpha: f64) = "CGContextSetGrayFillColor"
-    fn fill(context: Handle,move rect: Rect) = "CGContextFillRect"
-    fn baseline(context: Handle,x: f64,y: f64) = "CGContextSetTextPosition"
-    fn data(context: Handle) -> Option<Handle> = "CGBitmapContextGetData"
-    @objc_class("NSURL") fn url_type() -> Handle
-    @objc("fileURLWithPath:") fn url(cls: Handle, path: Handle) -> Handle
-    @objc_class("AVURLAsset") fn asset_type() -> Handle
-    @objc("URLAssetWithURL:options:") fn asset(cls: Handle, url: Handle, options: Option<Handle>) -> Option<Handle>
-    @objc("tracksWithMediaType:") fn tracks(asset: Handle, kind: Handle) -> Handle
-    @objc("count") fn count(list: Handle) -> u64
-    @objc("objectAtIndex:") fn at(list: Handle, index: u64) -> Handle
-    @objc_class("AVAssetReader") fn reader_type() -> Handle
-    @objc("assetReaderWithAsset:error:") fn reader(cls: Handle, asset: Handle, error: Option<Handle>) -> Option<Handle>
-    @objc("setTimeRange:") fn range(reader: Handle, move span: Interval)
-    @objc_class("AVAssetReaderTrackOutput") fn output_type() -> Handle
-    @objc("assetReaderTrackOutputWithTrack:outputSettings:")
+    @target(os: "macos") fn fill_color(context: Handle,gray: f64,alpha: f64) = "CGContextSetGrayFillColor"
+    @target(os: "macos") fn fill(context: Handle,move rect: Rect) = "CGContextFillRect"
+    @target(os: "macos") fn baseline(context: Handle,x: f64,y: f64) = "CGContextSetTextPosition"
+    @target(os: "macos") fn data(context: Handle) -> Option<Handle> = "CGBitmapContextGetData"
+    @target(os: "macos") @objc_class("NSURL") fn url_type() -> Handle
+    @target(os: "macos") @objc("fileURLWithPath:") fn url(cls: Handle, path: Handle) -> Handle
+    @target(os: "macos") @objc_class("AVURLAsset") fn asset_type() -> Handle
+    @target(os: "macos") @objc("URLAssetWithURL:options:") fn asset(cls: Handle, url: Handle, options: Option<Handle>) -> Option<Handle>
+    @target(os: "macos") @objc("tracksWithMediaType:") fn tracks(asset: Handle, kind: Handle) -> Handle
+    @target(os: "macos") @objc("count") fn count(list: Handle) -> u64
+    @target(os: "macos") @objc("objectAtIndex:") fn at(list: Handle, index: u64) -> Handle
+    @target(os: "macos") @objc_class("AVAssetReader") fn reader_type() -> Handle
+    @target(os: "macos") @objc("assetReaderWithAsset:error:") fn reader(cls: Handle, asset: Handle, error: Option<Handle>) -> Option<Handle>
+    @target(os: "macos") @objc("setTimeRange:") fn range(reader: Handle, move span: Interval)
+    @target(os: "macos") @objc_class("AVAssetReaderTrackOutput") fn output_type() -> Handle
+    @target(os: "macos") @objc("assetReaderTrackOutputWithTrack:outputSettings:")
     fn output(cls: Handle, track: Handle, settings: Handle) -> Option<Handle>
-    @objc("setAlwaysCopiesSampleData:") fn copies(output: Handle, copy: bool)
-    @objc("canAddOutput:") fn can_add(reader: Handle, output: Handle) -> bool
-    @objc("addOutput:") fn add(reader: Handle, output: Handle)
-    @objc("startReading") fn start(reader: Handle) -> bool
-    @objc("cancelReading") fn cancel(reader: Handle)
-    @objc("copyNextSampleBuffer") fn next(output: Handle) -> Option<Handle>
-    @objc_class("NSMutableDictionary") fn dict_type() -> Handle
-    @objc("dictionary") fn dict(cls: Handle) -> Handle
-    @objc("setObject:forKey:") fn set(dict: Handle, obj: Handle, key: Handle)
-    @objc_class("NSNumber") fn number_type() -> Handle
-    @objc("numberWithUnsignedInt:") fn number(cls: Handle, value: u32) -> Handle
-    fn release(value: Handle) = "CFRelease"
-    fn image(sample: Handle) -> Option<Handle> = "CMSampleBufferGetImageBuffer"
-    fn pts(sample: Handle) -> Stamp = "CMSampleBufferGetPresentationTimeStamp"
-    fn format(image: Handle) -> u32 = "CVPixelBufferGetPixelFormatType"
-    fn width(image: Handle) -> u64 = "CVPixelBufferGetWidth"
-    fn height(image: Handle) -> u64 = "CVPixelBufferGetHeight"
-    fn cache(alloc: Option<Handle>, attrs: Option<Handle>, device: Handle,
+    @target(os: "macos") @objc("setAlwaysCopiesSampleData:") fn copies(output: Handle, copy: bool)
+    @target(os: "macos") @objc("canAddOutput:") fn can_add(reader: Handle, output: Handle) -> bool
+    @target(os: "macos") @objc("addOutput:") fn add(reader: Handle, output: Handle)
+    @target(os: "macos") @objc("startReading") fn start(reader: Handle) -> bool
+    @target(os: "macos") @objc("cancelReading") fn cancel(reader: Handle)
+    @target(os: "macos") @objc("copyNextSampleBuffer") fn next(output: Handle) -> Option<Handle>
+    @target(os: "macos") @objc_class("NSMutableDictionary") fn dict_type() -> Handle
+    @target(os: "macos") @objc("dictionary") fn dict(cls: Handle) -> Handle
+    @target(os: "macos") @objc("setObject:forKey:") fn set(dict: Handle, obj: Handle, key: Handle)
+    @target(os: "macos") @objc_class("NSNumber") fn number_type() -> Handle
+    @target(os: "macos") @objc("numberWithUnsignedInt:") fn number(cls: Handle, value: u32) -> Handle
+    @target(os: "macos") fn release(value: Handle) = "CFRelease"
+    @target(os: "macos") fn image(sample: Handle) -> Option<Handle> = "CMSampleBufferGetImageBuffer"
+    @target(os: "macos") fn pts(sample: Handle) -> Stamp = "CMSampleBufferGetPresentationTimeStamp"
+    @target(os: "macos") fn format(image: Handle) -> u32 = "CVPixelBufferGetPixelFormatType"
+    @target(os: "macos") fn width(image: Handle) -> u64 = "CVPixelBufferGetWidth"
+    @target(os: "macos") fn height(image: Handle) -> u64 = "CVPixelBufferGetHeight"
+    @target(os: "macos") fn cache(alloc: Option<Handle>, attrs: Option<Handle>, device: Handle,
              extra: Option<Handle>, mut result: u64) -> i32 = "CVMetalTextureCacheCreate"
-    fn plane(alloc: Option<Handle>, cache: Handle, image: Handle, attrs: Option<Handle>, format: u64,
+    @target(os: "macos") fn plane(alloc: Option<Handle>, cache: Handle, image: Handle, attrs: Option<Handle>, format: u64,
         w: u64, h: u64, index: u64, mut result: u64) -> i32 = "CVMetalTextureCacheCreateTextureFromImage"
-    fn texture(plane: Handle) -> Option<Handle> = "CVMetalTextureGetTexture"
-    @objc("setTexture:atIndex:") fn bind(encoder: Handle, texture: Handle, index: u64)
+    @target(os: "macos") fn texture(plane: Handle) -> Option<Handle> = "CVMetalTextureGetTexture"
+    @target(os: "macos") @objc("setTexture:atIndex:") fn bind(encoder: Handle, texture: Handle, index: u64)
+
+    @target(os: "linux") fn open(path:std.ffi.CStr,side:u64,num:u64,den:u64,start:u64,count:u64,proxy:bool) -> Option<Handle> = "bosmo_open"
+    @target(os: "linux") fn track(reader:Handle,index:u64) -> Handle = "bosmo_track"
+    @target(os: "linux") fn read(stream:Handle) -> Option<Handle> = "bosmo_next"
+    @target(os: "linux") fn free(h:Handle) = "bosmo_release"
+    @target(os: "linux") fn audio(path:std.ffi.CStr) -> Option<Handle> = "bosmo_audio"
+    @target(os: "linux") fn playing(h:Handle) -> bool = "bosmo_playing"
+    @target(os: "linux") fn resume(h:Handle) -> bool = "bosmo_resume"
+    @target(os: "linux") fn stop(h:Handle) = "bosmo_pause"
+    @target(os: "linux") fn length(h:Handle) -> f64 = "bosmo_duration"
+    @target(os: "linux") fn position(h:Handle) -> f64 = "bosmo_position"
+    @target(os: "linux") fn seek(h:Handle,s:f64) = "bosmo_seek"
+    @target(os: "linux") fn gain(h:Handle,g:f32) = "bosmo_volume"
 }
 
 priv const X420: u32 = 2016686640
@@ -132,8 +145,19 @@ priv const NV12: u32=0x34323076
 
 priv fn video_reader(path: str, video: Video, start: u64, count: u64, proxy: bool)
     -> Reader needs { Av, Metal } fails { Issue } {
-    let pool = Metal.push()
-    defer Metal.pop(pool)
+    let pool = begin_pool()
+    defer end_pool(pool)
+    if std.os.target() is .Linux {
+        let rate=video.rate
+        let handle=provide { std.mem.Arena } {
+            let p=std.ffi.CStr.from_str(path) catch { _ => fail .Reader }
+            Av.open(p,video.width,rate.num.to_u64(),rate.den.to_u64(),start,count,proxy)
+        }
+        let .Some(reader)=handle else { fail .Reader }
+        // Both track cursors borrow their reader. The reader owns its decode cache.
+        return Reader {reader,left:Av.track(reader,0),right:Av.track(reader,if proxy {0} else {1}),
+            cache:reader,side:video.width,rate}
+    }
     let url = provide { std.mem.Arena } {
         let p = std.ffi.CStr.from_str(path) catch { _ => fail .Reader }
         Av.url(Av.url_type(), Metal.text(Metal.string(), p))
@@ -157,12 +181,12 @@ priv fn video_reader(path: str, video: Video, start: u64, count: u64, proxy: boo
     Av.set(config, Av.dict(Av.dict_type()), Metal.text(Metal.string(), c"IOSurfaceProperties"))
     let left = output(reader, Av.at(tracks, 0), config)?
     let right = if proxy { left } else { output(reader, Av.at(tracks, 1), config)? }
-    let .Some(device) = Metal.device() else { fail .Surface }
-    defer Metal.release(device)
+    let .Some(device) = render_device() else { fail .Surface }
+    defer release_resource(device)
     let raw: u64 = 0
     if Av.cache(.None, .None, device, .None, mut raw) != 0 || raw == 0 { fail .Surface }
     let cache = Handle { raw }
-    errdefer Av.release(cache)
+    errdefer release_sample(cache)
     if !Av.start(reader) { fail .Sample }
     // A transition can retire the older reader first. Own the reader
     // and both outputs independently of the thread's pool stack.
@@ -172,11 +196,12 @@ priv fn video_reader(path: str, video: Video, start: u64, count: u64, proxy: boo
 
 pub fn Reader.close(move r: Reader) needs { Av, Metal } {
     let Reader { reader,left,right,cache, .. } = move r
+    if std.os.target() is .Linux { return Av.free(reader) }
     Av.cancel(reader)
-    Av.release(cache)
-    Metal.release(left)
-    Metal.release(right)
-    Metal.release(reader)
+    release_sample(cache)
+    release_resource(left)
+    release_resource(right)
+    release_resource(reader)
 }
 
 pub fn plane(cache: Handle, image: Handle, w: u64, h: u64, i: u64) -> Handle needs { Av } fails { Issue } {
@@ -208,27 +233,30 @@ priv fn timed_image(sample: Handle,rate: Rate,index: u64) -> Handle needs { Av }
 
 pub fn Reader.draw(r: Reader, mut g: Gpu, targets: [Handle], index: u64, mut pixels: [u8], args: [f32], w: u64, h: u64)
     needs { Av, Metal } fails { Issue } {
-    let pool = Metal.push()
-    defer Metal.pop(pool)
-    let .Some(a) = Av.next(r.left) else { fail .Sample }
-    defer Av.release(a)
-    let .Some(b) = Av.next(r.right) else { fail .Sample }
-    defer Av.release(b)
+    let pool = begin_pool()
+    defer end_pool(pool)
+    let .Some(a) = read_sample(r.left) else { fail .Sample }
+    defer release_sample(a)
+    let .Some(b) = read_sample(r.right) else { fail .Sample }
+    defer release_sample(b)
     r.paint(mut g,a,b,targets,index,mut pixels,args,w,h)?
 }
 
 pub fn Reader.paint(r: Reader, mut g: Gpu, a: Handle,b: Handle,targets: [Handle],index: u64,
     mut pixels: [u8],args: [f32],w: u64,h: u64,flow_only:bool=false) needs { Av, Metal } fails { Issue } {
+    if std.os.target() is .Linux {
+        return paint_linux(mut g,a,b,targets,index,mut pixels,args,w,h,flow_only)?
+    }
     let l = checked(a, r.side, r.rate, index)?
     let right = checked(b, r.side, r.rate, index)?
     let y0 = plane(r.cache, l, r.side, r.side, 0)?
-    defer Av.release(y0)
+    defer release_sample(y0)
     let uv0 = plane(r.cache, l, r.side, r.side, 1)?
-    defer Av.release(uv0)
+    defer release_sample(uv0)
     let y1 = plane(r.cache, right, r.side, r.side, 0)?
-    defer Av.release(y1)
+    defer release_sample(y1)
     let uv1 = plane(r.cache, right, r.side, r.side, 1)?
-    defer Av.release(uv1)
+    defer release_sample(uv1)
     let planes: Vec<Handle> = [y0,uv0,y1,uv1]
     if flow_only { return first_flow(g,planes,args)? }
     for target in targets { planes.push(target) }

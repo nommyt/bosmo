@@ -23,7 +23,7 @@ priv linear struct Stream {
 priv struct Pair { a: Handle,b: Handle }
 
 priv fn drop_pair(p: Option<Pair>) needs { Av } {
-    if p is .Some(pair) { Av.release(pair.a); Av.release(pair.b) }
+    if p is .Some(pair) { release_sample(pair.a); release_sample(pair.b) }
 }
 
 priv fn retire(move slot: Option<Stream>) needs { Av,Metal } {
@@ -153,8 +153,8 @@ priv fn advance(mut s: Stream, frame: u64) -> Pair needs { Av } fails { Issue } 
     while s.next<=frame {
         drop_pair(s.held)
         s.held = .None
-        let .Some(a) = Av.next(reader.left) else { fail .Sample }
-        let .Some(b) = Av.next(reader.right) else { Av.release(a); fail .Sample }
+        let .Some(a) = read_sample(reader.left) else { fail .Sample }
+        let .Some(b) = read_sample(reader.right) else { release_sample(a); fail .Sample }
         s.held = .Some(Pair { a,b })
         s.next += 1
     }
@@ -190,12 +190,18 @@ priv fn project_sample(mut slot: Option<Stream>,t: Timeline,pos: Address,canvas:
             if tweak is .Some(a) { tune(mut e,a) }
             settings(mut e,t.output)
             let program=grade_program(e,s.table)
-            if program.is_empty()!=s.gpu.grading.is_none() {
+            if program.is_empty()==s.gpu.compiled {
                 let fresh=open_stream(t,pos.index,pos.frame,pos.last,canvas)?
                 retire(.Some(std.mem.replace(mut s,move fresh)))
             } else {
-                if s.gpu.grading is .Some(g) && !same_program(s.program,program) {
-                    update_grade(s.gpu.queue,g.pipe,s.gpu.table,g.source,program)?
+                if s.gpu.compiled && !same_program(s.program,program) {
+                    if std.os.target() is .Linux {
+                        if !Metal.regrade(s.gpu.queue,program) { fail .Codec }
+                    } else {
+                        let .Some(m)=s.gpu.mac else { fail .Codec }
+                        let .Some(g)=m.grading else { fail .Codec }
+                        update_grade(s.gpu.queue,g.pipe,m.table,g.source,program)?
+                    }
                     s.program=move program
                 }
                 s.edit=e

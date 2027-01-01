@@ -2,7 +2,7 @@
 
 ## Playback across edits
 
-Press Space to play through a cut. Adjacent source ranges with the same recording, optical flow setting, LUT and shader variant keep both lens streams and flow history. A different profile or exposure can reuse the compiled shader and refresh only the color transform at the cut. Changing LUT files or switching between direct and compiled grading needs a new setup. Jumping within the same recording can reuse calibration and grading while a worker seeks the next decoder. A new setup or overlap also gets a separate Metal pipeline and the first seam calculation. The foreground still applies current camera moves, color, captions, effects and transitions.
+Press Space to play through a cut. Adjacent source ranges with the same recording, optical flow setting, LUT and shader variant keep both lens streams and flow history. A different profile or exposure can reuse the compiled shader and refresh only the color transform at the cut. Changing LUT files or switching between direct and compiled grading needs a new setup. Jumping within the same recording can reuse calibration and grading while a worker seeks the next decoder. A new setup or overlap also gets a separate rendering pipeline and the first seam calculation. The foreground still applies current camera moves, color, captions, effects and transitions.
 
 The worker starts up to 80 output frames ahead and prepares one incoming shot at a time. Starting playback close to a cut, very short shots, or very slow storage may still cause a wait. After a large seek, pause, project switch or edit, stale jobs cannot replace current media. A failed preparation falls back to opening at the cut, so playback can report the original media error. Disabling the worker with `BOSMO_PREROLL=0` is useful when [checking a seam or timing regression](BOSMO-BENCHMARKS.md#checking-cuts-in-bosmo-024).
 
@@ -10,7 +10,7 @@ See [reference matching](BOSMO-ALIGNMENT.md) for the `match-seam` command, revis
 
 See [subject tracking](BOSMO-TRACKING.md) for box selection, guided reacquisition and trimming a follow. Use `timeline DIR track-range` for a repair specified by output-frame boxes and `timeline DIR guide-range` for a source-frame path.
 
-Keep a sequence in an ordinary local directory. The editor stores the current document at `.bosmo/timeline.json` inside it. Source recordings and LUTs stay in place. Run the [macOS build](BOSMO.md) first. The examples assume the current directory contains `Lift.rosmo` and `Ride.rosmo`.
+Keep a sequence in an ordinary local directory. The editor stores the current document at `.bosmo/timeline.json` inside it. Source recordings and LUTs stay in place. Build for [Linux](BOSMO.md#build-on-linux) or [macOS](BOSMO.md#build-on-macos) first. The examples assume the current directory contains `Lift.rosmo` and `Ride.rosmo`.
 
 ## Make a sequence
 
@@ -88,7 +88,7 @@ Ordinary joins include dissolve, wipe, wipe_right, wipe_down, dip, dip_white, sl
 
 Run `timeline DIR scopes OUTPUT_FRAME [X Y WIDTH HEIGHT]` for a [post-composite histogram and clipping report](BOSMO.md#evaluate-the-snow-and-the-board). The measured frame includes both sides of an active transition. The shot index for saving a view selects one camera even in an overlap.
 
-The [sequence renderer](bosmo/sequence_render.blood) streams to one writer. At most two [streams](bosmo/stream.blood) overlap. A contiguous blade with a matching look and flow setting reuses the decoder and optical-flow history. A jump reopens decoding and clears the history. Compatible streams reuse their calibration, GPU programs and color tables. A slow shot holds the current lens pair until the source frame advances. Transitions use a private half-float intermediate on Metal. Core Text rasterizes the active cue once and Metal composites its mask after the transition and grade. No intermediate movie is made for each shot.
+The [sequence renderer](bosmo/sequence_render.blood) streams to one writer. At most two [streams](bosmo/stream.blood) overlap. A contiguous blade with a matching look and flow setting reuses the decoder and optical-flow history. A jump reopens decoding and clears the history. Compatible streams reuse their calibration, GPU programs and color tables. A slow shot holds the current lens pair until the source frame advances. Transitions use a half-float intermediate. Core Text on macOS or Pango and Cairo on Linux rasterize the active cue once. The renderer composites its mask after the transition and grade. No intermediate movie is made for each shot.
 
 Use the [seam report](BOSMO.md#review-a-lens-seam) before adding review markers. The shot index is zero-based and `worst_frame` uses source time. To mark it, use a `mark` operation with the shot index. An output marker instead uses the time from `map`, accounting for retiming and overlaps.
 

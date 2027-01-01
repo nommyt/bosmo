@@ -13,12 +13,18 @@ priv fn show_frame(mut a: Option<Stream>,mut b: Option<Stream>,t: Timeline,spans
 priv fn encode_tick(mut a: Option<Stream>,mut b: Option<Stream>,t: Timeline,spans: [Span],
     i: u64,f: u64,start: u64,end: u64,canvas: Canvas,sink: MovieSink,cache: Handle)
     needs { Av,Writer,Metal,std.sys.Fs } fails { Issue,std.sys.IoError } {
+    if std.os.target() is .Linux {
+        let empty:Vec<u8>=[]
+        show_frame(mut a,mut b,t,spans,i,f,end,canvas,[sink.input],mut empty.view_of_mut())?
+        if !Writer.append(sink.writer,f-start) { fail .Output }
+        return
+    }
     let pixel=output_pixel(sink.adapter,canvas.w,canvas.h)?
-    defer Av.release(pixel)
+    defer release_sample(pixel)
     let y = plane(cache,pixel,canvas.w,canvas.h,0)?
-    defer Av.release(y)
+    defer release_sample(y)
     let uv = plane(cache,pixel,canvas.w,canvas.h,1)?
-    defer Av.release(uv)
+    defer release_sample(uv)
     let bytes: Vec<u8> = []
     show_frame(mut a,mut b,t,spans,i,f,end,canvas,[y,uv],mut bytes.view_of_mut())?
     if !Writer.send(sink.adapter,pixel,stamp(f-start,t.rate)) { fail .Output }
@@ -71,23 +77,25 @@ priv fn render_ordered(t: Timeline,spans: [Span],first: u64,count: u64,mode: Mod
     let preview = !(mode is .Export)
     let e = Edit { start:0,end:n,format:t.output.format,size:t.output.size }
     let (w,h) = e.dimensions(preview)
-    let pool = Metal.push()
-    defer Metal.pop(pool)
-    let .Some(device) = Metal.device() else { fail .Codec }
-    defer Metal.release(device)
+    let pool = begin_pool()
+    defer end_pool(pool)
+    let .Some(device) = render_device() else { fail .Codec }
+    defer release_resource(device)
     let overlapping = for span in spans {
         if span.overlap>0 && first<span.end && end>span.end-span.overlap { break true }
     } else { false }
-    let .Some(layer) = Metal.buffer(device,if overlapping { w*h*8 } else { 16 },32) else { fail .Surface }
-    defer Metal.release(layer)
+    let .Some(layer) = render_buffer(device,if overlapping { w*h*8 } else { 16 },32) else { fail .Surface }
+    defer release_resource(layer)
     let canvas = Canvas { w,h,preview,layer }
     defer release_title(canvas.title)
-    let raw: u64 = 0
-    if Av.cache(.None,.None,device,.None,mut raw)!=0 || raw==0 { fail .Surface }
-    let cache = Handle { raw }
-    defer Av.release(cache)
+    let cache = if std.os.target() is .Linux { device } else {
+        let raw: u64 = 0
+        if Av.cache(.None,.None,device,.None,mut raw)!=0 || raw==0 { fail .Surface }
+        Handle { raw }
+    }
+    defer { if std.os.target() is .MacOs { release_sample(cache) } }
     let writer: Option<MovieSink> = if preview { .None } else { .Some(start_writer(file,w,h,t.rate)?) }
-    errdefer { if writer is .Some(sink) { abort_writer(sink) } }
+    defer { if writer is .Some(sink) { close_writer(sink) } }
     let pixels = Vec.filled<u8>(if preview {w*h*4} else {0},0)
     let a: Option<Stream> = .None
     defer retire(move a)
@@ -106,8 +114,8 @@ priv fn render_ordered(t: Timeline,spans: [Span],first: u64,count: u64,mode: Mod
             if i%2==0 { handoff(mut a,mut b,t,i,requests) } else { handoff(mut b,mut a,t,i,requests) }
             i+=1
         }
-        let local = Metal.push()
-        defer Metal.pop(local)
+        let local = begin_pool()
+        defer end_pool(local)
         prepare_next(mut ahead,requests,responses,t,spans,i,f,end,canvas,"",true,mut a,mut b)
         if !t.hide_captions && t.output.format!=3 && !t.captions.is_empty() {
             update_title(mut canvas,t.captions,f,device)?

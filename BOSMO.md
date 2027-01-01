@@ -15,7 +15,7 @@ In Bosmo 0.2.8, use the menu beside Export to choose portrait, landscape, square
 - **Move a clip.** Right-drag across neighboring clips. The mint line shows the destination. Release to insert, or drag outside the timeline to cancel.
 - **Export one section.** Split at both ends. Click the section above or below the row of diamonds and choose **Keep only clip**, then **Export**. This edits the saved timeline, including timed captions and music. Undo once to restore the other clips. Original recordings remain untouched.
 
-In Bosmo 0.2.7, [duck music under camera sound or narration](BOSMO-TIMELINE.md#music-ducking). The mix continues playing while a gain adjustment is prepared. Enable automatic updates using the [installation guide](README.md#macos-updates).
+In Bosmo 0.2.7, [duck music under camera sound or narration](BOSMO-TIMELINE.md#music-ducking). The mix continues playing while a gain adjustment is prepared. Enable automatic updates for [Linux](README.md#linux-installation-and-updates) or [macOS](README.md#macos-updates).
 
 In Bosmo 0.2.6, use **B** for a live before-color preview. Sliders, profiles and compatible cuts keep the active decoder and stitch. Motion matching reads more of the turns, and the optical flow pass rechecks the current pair of lenses at a finer scale. [Measurements and limits](BOSMO-BENCHMARKS.md#stitching-heading-and-color-cuts-in-bosmo-026)
 
@@ -24,6 +24,44 @@ In Bosmo 0.2.5, [match a reference movie](BOSMO-ALIGNMENT.md) in Smooth or Ride,
 Bosmo 0.2.4 prepares upcoming cuts, dissolves and other transitions in a background worker. The same code runs during desktop playback and timeline export. [Measure frame deadlines and compare renders](BOSMO-BENCHMARKS.md#checking-cuts-in-bosmo-024).
 
 For moving subjects, see [two-box tracking, range repair and the target overlay](BOSMO-TRACKING.md#follow-between-two-boxes). The [0056 tests](BOSMO-BENCHMARKS.md#range-tracking-in-bosmo-023) separate camera error from visibility.
+
+## Build on Linux
+
+Follow [Omarchy and Linux](README.md#omarchy-and-linux) for the package list. The [builder](packaging/bosmo-linux.py) targets x86-64 Linux, uses the Blood 0.0.24 package lock and checks the SHA-256 of the wgpu-native v29.0.1.1 download. It stages the UI headers in a temporary workspace and bundles the matching shared library. Use this builder for Studio even if a plain Blood build works for CLI commands.
+
+Outside Arch, use a recent glibc system with Python 3.12 or later, Git, curl, Clang with C23 `#embed`, and the development headers for EGL, OpenGL, FFmpeg (avformat, avcodec, avutil, swscale), libmpv, Pango, Cairo, FreeType, Fontconfig, HarfBuzz, Wayland, XKB and XCB. Install FFmpeg and FFprobe with HEVC Main10, libx265 and AAC support. Zenity supplies the file and text dialogs. The editor uses Vulkan independently of video processing. Prebuilt archives use Arch shared libraries. If your distribution uses different library versions, build from source and rebuild after incompatible library upgrades.
+
+```sh
+packaging/bosmo-linux.py --dev
+blood check --all-errors
+blood lint
+BOSMO_BACKEND=cpu blood test --engine native
+BOSMO_BACKEND=cpu python3 -IB packaging/test_linux.py target/bosmo --desktop
+python3 -IB packaging/test_linux_updates.py
+packaging/bosmo-linux.py
+```
+
+The smoke test generates a short dual-lens fixture, renders a still, tests seams and scopes, exports a captioned dissolve with audio, decodes it and renders the editor offscreen. Omit `--desktop` on systems without Vulkan. For real footage, set `BOSMO_TEST_TIMELINE` to an absolute path to a project with a single normally exposed OSV. Limit simultaneous test processes on cards with limited memory, for example with `BLOOD_JOBS=2`.
+
+| BOSMO_BACKEND | Video processing |
+| --- | --- |
+| `auto` (default) | Try NVIDIA, other EGL hardware, then software. Retry unsupported NVIDIA decoding or encoder initialization with software codecs. |
+| `nvidia` | Require NVIDIA OpenGL, CUDA/NVDEC for playback and HEVC NVENC for delivery. The driver and FFmpeg must support the recording and output format. |
+| `gpu` | Prefer another hardware adapter such as an AMD iGPU. Use FFmpeg CPU codecs on non-NVIDIA devices. |
+| `cpu` | Mesa llvmpipe compute, FFmpeg software decode and libx265. |
+
+The [Linux renderer](linux/render.c) needs EGL device enumeration and OpenGL 4.3 compute shaders. `--backend` compiles the shaders and prints the preferred codecs. Confirm codec use with `BOSMO_VERBOSE=1` on a real export. The [video backend](linux/media.c) transfers the decoded lens planes through host memory to OpenGL and reads rendered P010 back for encoding. The report's `direct` flag identifies the built-in writer. These transfers still use memory bandwidth. NVIDIA acceleration does not require the CUDA development toolkit.
+
+```sh
+target/bosmo inspect "$OSV"
+target/bosmo init "$OSV" preview.bosmo
+BOSMO_BACKEND=nvidia BOSMO_VERBOSE=1 target/bosmo playback preview.bosmo 0 120
+target/bosmo timeline "$PROJECT" check-audio
+BOSMO_VERBOSE=1 target/bosmo timeline "$PROJECT" export "$PROJECT/Review.mp4"
+target/bosmo timeline "$PROJECT" verify "$PROJECT/Review.mp4" --decode
+```
+
+Set `OSV` to the recording and `PROJECT` to a saved timeline directory. The audio check uses a muted transport and requires a working sound device and at least one second of audible material. See [Linux installation and updates](README.md#linux-installation-and-updates) for the optional launcher, timer and rollback.
 
 ## Build on macOS
 
@@ -202,7 +240,7 @@ Use `angle` for a normal snowboard run. The new recording supplies its own senso
 
 Use **Before color** or **B** to compare with the ungraded source during playback. **Show grade**, B or Escape restores color. Moving a color slider also restores it. This is a monitor control. The timeline, export and agent scope report keep the saved grade. For a headless check, run `bosmo studio DIR 120 --rgb --before-color --headless-render before.png --frames 1`.
 
-Use **Color** in the editor or launch directly with `bosmo studio DIR 120 --color`. The inspector applies to the incoming shot during an overlap. A slider drag stays with the shot where it began. Playback continues and the edit is recorded once on release. Escape cancels the draft. The preview can rebuild the 65³ color table in place on Metal. Moving between a direct transform and a compiled profile switches pipelines.
+Use **Color** in the editor or launch directly with `bosmo studio DIR 120 --color`. The inspector applies to the incoming shot during an overlap. A slider drag stays with the shot where it began. Playback continues and the edit is recorded once on release. Escape cancels the draft. The preview can rebuild the 65³ color table in place on Metal and OpenGL. Moving between a direct transform and a compiled profile switches pipelines.
 
 **Look or LUT** opens a Rosmo preset or a local three-dimensional Cube file. **Save look** writes `Look-SS-rN.rosmolook` to the project folder, with the shot number and timeline revision in its name. **Reset grade** preserves the current input transfer and LUT. **Clear** removes the LUT. Scroll to the six-band mixer to adjust hue, saturation or luminance for red, yellow, green, cyan, blue and magenta.
 
@@ -278,14 +316,14 @@ The [timeline guide](BOSMO-TIMELINE.md) includes an agent batch, key commands, c
 
 `target/bosmo agent import shot.rosmo shot.bosmo` reads a subset of version 1 Rosmo projects. It supports source trim, camera keys, global easing and outgoing connection overrides, fixed or optical flow stitching, gyro levels, automatic bank, Action lens, profiles, grade, tone, LUT and original audio. Use the standard HEVC quality setting. Project files refer to local media. Check the converted snapshot with `show` before rendering.
 
-The port expects matching square, constant-rate lens streams and DJMD metadata in a nonfragmented OSV. It targets the tested 10-bit recordings. The Linux backend, full project library, general-purpose extensions, masks and persistent job queue still need porting. The importer rejects known unsupported effects and adjustments. It is a one-way conversion, with no guarantee of round-tripping future Rosmo fields.
+The port expects matching square, constant-rate lens streams and DJMD metadata in a nonfragmented OSV. It targets the tested 10-bit recordings. The full project library, general-purpose extensions, masks and persistent job queue still need porting. The importer rejects known unsupported effects and adjustments. It is a one-way conversion, with no guarantee of round-tripping future Rosmo fields.
 
 ## Implementation
 
 * [Container](bosmo/container.blood) and [DJMD](bosmo/djmd.blood) parse sample tables and metadata with bounded reads. Both native sensor timestamps are checked against the source frame clock.
 * [Stabilization](bosmo/stabilize.blood) unwraps heading with a pole guard. Smooth compares gravity in camera coordinates with a short history centered 900 ms earlier. To detect the apex of a carve it also checks how far gravity departs from the midpoint of the observations one second before and after. Each contribution fades when the recording lacks support. The combined effect on heading is bounded at 1.5°. Gravity still follows each recorded pose. [Camera baking](bosmo/bake.blood) turns that motion into source-time keys.
-* [Native decode](bosmo/native.blood) binds both 10-bit camera surfaces via CVMetalTextureCache. The [Metal pipeline](bosmo/metal.blood) reuses its command queue, scratch storage, LUT and pipelines. [Projection](bosmo/projection.blood) and [color](bosmo/color.blood) run together. [Delivery](bosmo/delivery.blood) writes luma and chroma directly into encoder pixel buffers. The desktop uses a Metal texture when available. CPU playback benchmarks and stills read back pixels. Direct export avoids that full-frame copy.
-* [Optical flow](bosmo/flow.blood) tests 37 disparities at each of 1,024 directions. It routes the cut, resamples the sensors in 8 × 4 patches, then repeats the solve at 2,048 directions with a smaller footprint. At fine resolution a second iteration samples the corrected sensors in a narrower patch. Both fine fits account for brightness differences while solving both motion axes. Gyro transport carries the fine correction between adjacent frames. Fast changes release it. Flat snow does not accumulate a second motion estimate. All nine passes share a Metal command buffer and require at least 32 lanes per SIMD group. An isolated still starts with fresh history and can differ from continuous playback at the seam.
+* On macOS, [native decode](bosmo/native.blood) binds both 10-bit camera surfaces via CVMetalTextureCache. The [Metal pipeline](bosmo/metal.blood) reuses its command queue, scratch storage, LUT and pipelines. [Projection](bosmo/projection.blood) and [color](bosmo/color.blood) run together. [Delivery](bosmo/delivery.blood) writes luma and chroma directly into encoder pixel buffers. The desktop uses a Metal texture when available. CPU playback benchmarks and stills read back pixels. Direct export avoids that full-frame copy.
+* [Optical flow](bosmo/flow.blood) tests 37 disparities at each of 1,024 directions. It routes the cut, resamples the sensors in 8 × 4 patches, then repeats the solve at 2,048 directions with a smaller footprint. At fine resolution a second iteration samples the corrected sensors in a narrower patch. Both fine fits account for brightness differences while solving both motion axes. Gyro transport carries the fine correction between adjacent frames. Fast changes release it. Flat snow does not accumulate a second motion estimate. On macOS all nine passes share a Metal command buffer and require at least 32 lanes per SIMD group. An isolated still starts with fresh history and can differ from continuous playback at the seam.
 * [Publishing](bosmo/media.blood) stages renders alongside the destination. A successful render is published with a no-clobber hard link. Use a local file system supporting hard links.
 
 ## Bloodshot review

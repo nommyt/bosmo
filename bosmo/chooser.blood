@@ -9,6 +9,12 @@ priv fn choose_files(files: bool,base: str,model:bool) -> Vec<str> needs { Metal
 }
 
 priv fn select_files(files:bool,base:str,model:bool,look:bool,view:bool,asset:AssetAction = .Default) -> Vec<str> needs { Metal,Av,Panels } fails { Issue } {
+    if std.os.target() is .Linux {
+        let multiple=files && !model && !look && !view && asset is .Default
+        let paths=linux_dialog(if !files {0} else if multiple {2} else {1},base)?
+        if paths.is_empty() { return [] }
+        return paths.split("\x1f")
+    }
     let pool=Metal.push()
     defer Metal.pop(pool)
     let panel=Panels.picker(Panels.picker_type())

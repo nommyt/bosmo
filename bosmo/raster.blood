@@ -16,7 +16,7 @@ priv struct TitlePatch {
 }
 
 priv fn release_title(t: Option<TitlePatch>) needs { Metal } {
-    if t is .Some(patch) { Metal.release(patch.mask) }
+    if t is .Some(patch) { release_resource(patch.mask) }
 }
 
 priv fn update_title(mut canvas: Canvas,rows: [Caption],f: u64,device: Handle)
@@ -37,14 +37,14 @@ priv fn shape_line(text: str,attributes: Handle) -> Handle needs { Av,Metal } fa
         Metal.text(Metal.string(),value)
     }
     let .Some(styled)=Av.styled(.None,s,attributes) else { fail .Project }
-    defer Av.release(styled)
+    defer release_sample(styled)
     let .Some(line)=Av.line(styled) else { fail .Project }
     line
 }
 
 priv fn line_width(text: str,attributes: Handle) -> f64 needs { Av,Metal } fails { Issue } {
     let line=shape_line(text,attributes)?
-    defer Av.release(line)
+    defer release_sample(line)
     let a: f64=0.0
     let b: f64=0.0
     let c: f64=0.0
@@ -75,14 +75,26 @@ priv fn raster(cue: Caption,index: u64,w: u64,h: u64,device: Handle) -> TitlePat
     needs { Av,Metal } fails { Issue } {
     let style=cue.style
     let size=std.num.min(w,h).to_f64()*style.size.to_f64()/100.0
+    if std.os.target() is .Linux {
+        let pw:u64=0
+        let ph:u64=0
+        let image=provide {std.mem.Arena} {
+            let text=std.ffi.CStr.from_str(cue.text) catch { _ => fail .Project }
+            let font=if style.look=="mono" { c"Monospace Bold" } else if style.look=="title" { c"Sans Condensed Heavy" } else { c"Sans Bold" }
+            Metal.raster(text,font,size,w,h,mut pw,mut ph)
+        }
+        let .Some(bitmap)=image else { fail .Surface }
+        defer release_resource(bitmap)
+        return title_patch(index,style.look,style.y,w,h,device,pw,ph,size,buffer_data(bitmap))?
+    }
     let name=if style.look=="mono" { Metal.text(Metal.string(),c"Menlo-Bold") }
         else if style.look=="title" { Metal.text(Metal.string(),c"HelveticaNeue-CondensedBlack") }
         else { Metal.text(Metal.string(),c"HelveticaNeue-Bold") }
     while size>=3.0 {
-        let token=Metal.push()
-        defer Metal.pop(token)
+        let token=begin_pool()
+        defer end_pool(token)
         let .Some(font)=Av.font(name,size,.None) else { fail .Project }
-        defer Av.release(font)
+        defer release_sample(font)
         let attrs=Av.dict(Av.dict_type())
         Av.set(attrs,font,Metal.text(Metal.string(),c"NSFont"))
         let rows=wrapped(cue.text,attrs,w.to_f64()*0.84)?
@@ -92,15 +104,15 @@ priv fn raster(cue: Caption,index: u64,w: u64,h: u64,device: Handle) -> TitlePat
         let ph=(std.f64.ceil((rows.len().to_f64()*1.26+0.48)*size).to_u64()+1)/2*2
         if pw>w || ph>h*4/5 { size*=0.85;continue }
         let .Some(space)=Av.gray() else { fail .Surface }
-        defer Av.release(space)
+        defer release_sample(space)
         let .Some(ctx)=Av.bitmap(.None,pw,ph,8,pw,space,0) else { fail .Surface }
-        defer Av.release(ctx)
+        defer release_sample(ctx)
         Av.fill_color(ctx,1.0,1.0)
         Av.fill(ctx,Rect { w:pw.to_f64(),h:ph.to_f64() })
         Av.fill_color(ctx,0.0,1.0)
         for j in 0..rows.len() {
             let line=shape_line(rows[j],attrs)?
-            defer Av.release(line)
+            defer release_sample(line)
             let asc: f64=0.0
             let desc: f64=0.0
             let lead: f64=0.0
@@ -110,17 +122,22 @@ priv fn raster(cue: Caption,index: u64,w: u64,h: u64,device: Handle) -> TitlePat
             Av.draw_text(line,ctx)
         }
         let .Some(data)=Av.data(ctx) else { fail .Surface }
-        let alpha=Vec.filled<u8>(pw*ph,0)
-        let _=Metal.download(mut alpha.view_of_mut(),data,pw*ph)
-        let plate=style.look=="box" || style.look=="mono"
-        let bytes=title_mask(alpha,pw,ph,size,plate)?
-        let .Some(buffer)=Metal.buffer(device,bytes.len(),0) else { fail .Surface }
-        let _=Metal.upload(Metal.data(buffer),bytes,bytes.len())
-        let center=h*style.y/100
-        let y=std.num.min(h-ph,center-std.num.min(center,ph/2))
-        return TitlePatch { cue:index,x:(w-pw)/4*2,y:y/2*2,w:pw,h:ph,mask:buffer,yellow:style.look=="yellow" }
+        return title_patch(index,style.look,style.y,w,h,device,pw,ph,size,data)?
     }
     fail .Project
+}
+
+priv fn title_patch(index:u64,look:str,position:u64,w:u64,h:u64,device:Handle,pw:u64,ph:u64,size:f64,data:Handle)
+    -> TitlePatch needs { Metal } fails { Issue } {
+    let alpha=Vec.filled<u8>(pw*ph,0)
+    let _=Metal.download(mut alpha.view_of_mut(),data,pw*ph)
+    let plate=look=="box" || look=="mono"
+    let bytes=title_mask(alpha,pw,ph,size,plate)?
+    let .Some(buffer)=render_buffer(device,bytes.len(),0) else { fail .Surface }
+    let _=Metal.upload(buffer_data(buffer),bytes,bytes.len())
+    let center=h*position/100
+    let y=std.num.min(h-ph,center-std.num.min(center,ph/2))
+    return TitlePatch { cue:index,x:(w-pw)/4*2,y:y/2*2,w:pw,h:ph,mask:buffer,yellow:look=="yellow" }
 }
 
 // Two coverage channels per pixel. The unused fraction darkens the plate

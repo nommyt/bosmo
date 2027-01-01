@@ -12,14 +12,18 @@ The bounded look-ahead and sample ownership design takes inspiration from [Blood
 
 The GPU histogram and agent reports follow the opaque-pixel sampling and
 integer luma conventions of [Bloodshot's scopes](https://github.com/anomalyco/bloodshot/blob/2b66ec822b5e9902c07ac9be1f8d2cc93c07d098/src/project/render/scopes.blood).
-Bosmo computes the bins on the Metal monitor surface.
+Bosmo computes the bins on the Metal monitor surface on macOS and in host memory on Linux.
 
 The [local Objective-C callback package](vendor/objc) contains a subset
 of [Blood's block support](https://github.com/anomalyco/blood/blob/v0.0.24/pkg/objc/block.blood),
 with the [MIT license](vendor/objc/LICENSE). Blood's math, proto and [native UI](https://github.com/anomalyco/blood/tree/v0.0.24/pkg/ui) packages
 resolve through package.lock. AVFoundation, CoreMedia, CoreVideo, Foundation,
-Core Text, Core Graphics and Metal are provided by macOS. FFmpeg and FFprobe run separately. No camera LUT,
+Core Text, Core Graphics and Metal are provided by macOS. Both platforms invoke FFmpeg and FFprobe. No camera LUT,
 recordings or DJI Studio files are distributed.
+
+The Linux archive includes [wgpu-native v29.0.1.1](https://github.com/gfx-rs/wgpu-native/releases/tag/v29.0.1.1)
+under its [MIT license](licenses/wgpu-native-MIT.txt). The Linux backend dynamically links the system
+FFmpeg libraries, libmpv, Pango, Cairo, EGL and OpenGL. It invokes Zenity for dialogs.
 
 The Blood container, DJMD and projection code port Rosmo's interpretation
 of the DJI field layout, camera axes and lens model credited below. The port

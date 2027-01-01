@@ -9,6 +9,7 @@ priv fn export_name(root:str,revision:u64) -> str needs { std.sys.Fs } fails { s
 }
 
 priv fn title_dialog(value:str) -> str needs { Metal,Av,Panels } fails { Issue } {
+    if std.os.target() is .Linux { return linux_dialog(3,value)?.trim() }
     let pool=Metal.push()
     defer Metal.pop(pool)
     let alert=Panels.alert(Panels.alert_type())

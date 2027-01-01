@@ -11,11 +11,16 @@ priv fn weights(raw: [u8]) -> [u8] from { raw } fails { Issue } {
     blob
 }
 
-priv linear struct Matcher {
+@derive(Copy)
+priv struct MetalMatcher {
     queue: Handle
     pipeline: Handle
-    model: Handle
     result: Handle
+}
+
+priv linear struct Matcher {
+    model:Handle
+    mac:Option<MetalMatcher> = .None
 }
 
 priv fn matcher(file: str) -> Matcher needs { std.sys.Fs, Metal } fails { Issue,std.sys.IoError } {
@@ -26,34 +31,41 @@ priv fn matcher(file: str) -> Matcher needs { std.sys.Fs, Metal } fails { Issue,
     let raw=std.bytes.Bytes.with_capacity(n)
     read_at(fd,0,n,mut raw)?
     let blob=weights(raw.view_of())?
-    let pool=Metal.push()
-    defer Metal.pop(pool)
-    let .Some(device)=Metal.device() else { fail .Codec }
-    defer Metal.release(device)
+    let pool=begin_pool()
+    defer end_pool(pool)
+    let .Some(device)=render_device() else { fail .Codec }
+    defer release_resource(device)
+    if std.os.target() is .Linux {
+        let .Some(model)=Metal.allocate(40928) else { fail .Codec }
+        let _=Metal.upload(Metal.bytes(model),blob,40928)
+        return Matcher {model}
+    }
     let code=match_kernel()
     let text=provide { std.mem.Arena } {
         let source=std.ffi.CStr.from_str(code) catch { _ => fail .Codec }
         Metal.text(Metal.string(),source)
     }
     let .Some(lib)=Metal.compile(device,text,.None,.None) else { fail .Codec }
-    defer Metal.release(lib)
+    defer release_resource(lib)
     let pipeline=build_kernel(lib,device,c"embed")?
-    errdefer Metal.release(pipeline)
+    errdefer release_resource(pipeline)
     let .Some(queue)=Metal.queue(device) else { fail .Codec }
-    errdefer Metal.release(queue)
-    let .Some(model)=Metal.buffer(device,40928,0) else { fail .Codec }
-    errdefer Metal.release(model)
-    let _=Metal.upload(Metal.data(model),blob,40928)
-    let .Some(result)=Metal.buffer(device,RANGE_PATCHES*RANGE_WIDTH*4,0) else { fail .Codec }
-    Matcher { queue,pipeline,model,result }
+    errdefer release_resource(queue)
+    let .Some(model)=render_buffer(device,40928,0) else { fail .Codec }
+    errdefer release_resource(model)
+    let _=Metal.upload(buffer_data(model),blob,40928)
+    let .Some(result)=render_buffer(device,RANGE_PATCHES*RANGE_WIDTH*4,0) else { fail .Codec }
+    Matcher {model, mac:.Some(MetalMatcher {queue,pipeline,result})}
 }
 
 priv fn close_matcher(move m: Matcher) needs { Metal } {
-    let Matcher { queue,pipeline,model,result }=move m
-    Metal.release(queue)
-    Metal.release(pipeline)
-    Metal.release(model)
-    Metal.release(result)
+    let Matcher {model,mac}=move m
+    release_resource(model)
+    if mac is .Some(v) {
+        release_resource(v.queue)
+        release_resource(v.pipeline)
+        release_resource(v.result)
+    }
 }
 
 priv fn proxy_file(master: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -65,11 +77,12 @@ priv fn proxy_file(master: str) -> str needs { std.sys.Fs } fails { std.sys.IoEr
 }
 
 priv fn evaluate(m: Matcher,planes: [Handle],p: [f32]) -> Vec<f32> needs { Av,Metal } fails { Issue } {
-    let .Some(cmd)=Metal.command(m.queue) else { fail .Codec }
+    let .Some(v)=m.mac else { fail .Codec }
+    let .Some(cmd)=Metal.command(v.queue) else { fail .Codec }
     let .Some(enc)=Metal.compute(cmd) else { fail .Codec }
-    Metal.bind(enc,m.pipeline)
+    Metal.bind(enc,v.pipeline)
     Metal.attach(enc,m.model,0,0)
-    Metal.attach(enc,m.result,0,1)
+    Metal.attach(enc,v.result,0,1)
     Metal.constants(enc,p,p.len()*4,2)
     for i in 0..4 {
         let .Some(tex)=Av.texture(planes[i]) else { Metal.end(enc); fail .Surface }
@@ -84,7 +97,7 @@ priv fn evaluate(m: Matcher,planes: [Handle],p: [f32]) -> Vec<f32> needs { Av,Me
     Metal.wait(cmd)
     if Metal.status(cmd)!=4 { fail .Codec }
     let features=Vec.filled<f32>(size,0.0)
-    let _=Metal.read_features(mut features.view_of_mut(),Metal.data(m.result),size*4)
+    let _=Metal.read_features(mut features.view_of_mut(),buffer_data(v.result),size*4)
     features
 }
 
@@ -93,10 +106,10 @@ priv fn evaluate(m: Matcher,planes: [Handle],p: [f32]) -> Vec<f32> needs { Av,Me
 priv fn infer(m: Matcher, r: Reader, proxy: bool, c: Clip, f: u64, guide: Guide, spacing: f32,
     search_step:f32=0.0)
     -> Vec<f32> needs { Av,Metal } fails { Issue } {
-    let token=Metal.push()
-    defer Metal.pop(token)
-    let .Some(a)=Av.next(r.left) else { fail .Sample }
-    defer Av.release(a)
+    let token=begin_pool()
+    defer end_pool(token)
+    let .Some(a)=read_sample(r.left) else { fail .Sample }
+    defer release_sample(a)
     let p=Vec.with_capacity<f32>(68)
     p.push(guide.height*RAD*guide.aspect/16.0)
     p.push(guide.height*RAD/16.0)
@@ -112,29 +125,37 @@ priv fn infer(m: Matcher, r: Reader, proxy: bool, c: Clip, f: u64, guide: Guide,
     p.push(guide.aspect)
     p.push(0.0)
     p.push(0.0)
+    if std.os.target() is .Linux {
+        let features=Vec.filled<f32>(if search_step>0.0 { RANGE_PATCHES*RANGE_WIDTH } else { 25*24 },0.0)
+        let right:Option<Handle> = if proxy { .Some(a) } else { read_sample(r.right) }
+        let .Some(b)=right else { fail .Sample }
+        defer { if !proxy { release_sample(b) } }
+        if !Metal.embed(m.model,a,b,f,p,mut features.view_of_mut()) { fail .Sample }
+        return features
+    }
     if proxy {
         let image=timed_image(a,r.rate,f)?
         let w=Av.width(image)
         let h=Av.height(image)
         if Av.format(image)!=NV12 || w!=2*h || h<64 { fail .Sample }
         let y=pixel_plane(r.cache,image,w,h,0,true)?
-        defer Av.release(y)
+        defer release_sample(y)
         let uv=pixel_plane(r.cache,image,w,h,1,true)?
-        defer Av.release(uv)
+        defer release_sample(uv)
         return evaluate(m,[y,uv,y,uv],p)?
     }
-    let .Some(b)=Av.next(r.right) else { fail .Sample }
-    defer Av.release(b)
+    let .Some(b)=read_sample(r.right) else { fail .Sample }
+    defer release_sample(b)
     let left=checked(a,r.side,r.rate,f)?
     let right=checked(b,r.side,r.rate,f)?
     let y0=plane(r.cache,left,r.side,r.side,0)?
-    defer Av.release(y0)
+    defer release_sample(y0)
     let uv0=plane(r.cache,left,r.side,r.side,1)?
-    defer Av.release(uv0)
+    defer release_sample(uv0)
     let y1=plane(r.cache,right,r.side,r.side,0)?
-    defer Av.release(y1)
+    defer release_sample(y1)
     let uv1=plane(r.cache,right,r.side,r.side,1)?
-    defer Av.release(uv1)
+    defer release_sample(uv1)
     evaluate(m,[y0,uv0,y1,uv1],p)?
 }
 

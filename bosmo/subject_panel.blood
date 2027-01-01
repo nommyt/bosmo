@@ -13,7 +13,7 @@ priv fn select_model(root:str) -> str needs { std.sys.Env,std.sys.Fs,std.sys.Pro
     fails { std.sys.IoError,Issue } {
     let bin=std.path.parent(std.sys.Process.self_path()?) ?? ""
     let user=std.sys.Env.var("HOME") ?? ""
-    let pack=if user.is_empty() { "" } else { "$user/Library/Application Support/Bosmo/Snow.rosmoext" }
+    let pack=if user.is_empty() { "" } else if std.os.target() is .Linux { "${data_dir() ?? user}/Snow.rosmoext" } else { "$user/Library/Application Support/Bosmo/Snow.rosmoext" }
     for path in [std.sys.Env.var("BOSMO_TRACKER") ?? "","$root/Snow.rosmoext",
         pack,"$bin/../Resources/Snow.rosmoext","$bin/Snow.rosmoext"] {
         if !path.is_empty() && std.sys.Fs.exists(path)? && std.sys.Fs.stat(path)?.kind is .File { return path.clone() }
@@ -154,10 +154,10 @@ priv fn camera_pointer(s:Studio,mut v:ui.View<Control>) {
     }
 }
 
-priv fn tracking_view(s:Studio,mut v:ui.View<Control>,size:ui.Size,slot:ui.ExternalSlot) {
+priv fn tracking_view(s:Studio,mut v:ui.View<Control>,size:ui.Size,movie:ui.ImageId) {
     let (_,frame)=cursor(s)
     v.stack("selecting",ui.Box { w:.Fixed {pt:size.w},h:.Fixed {pt:size.h} }) { v =>
-        v.image("subject-frame",size,ui.ImageId.external(slot))
+        v.image("subject-frame",size,movie)
         v.canvas("region",size) { mut c,_ =>
             if s.selection is .Some(b) {
                 let x=b.left*size.w

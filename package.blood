@@ -11,6 +11,7 @@ Package {
     ]
     ffi: Ffi {
         symbols: [
+            "bosmo_*",
             "MTLTextureDescriptor", "texture2DDescriptorWithPixelFormat:width:height:mipmapped:",
             "setUsage:", "setStorageMode:", "newTextureWithDescriptor:offset:bytesPerRow:",
             "minimumLinearTextureAlignmentForPixelFormat:",
@@ -47,6 +48,11 @@ Package {
             "dispatchThreads:threadsPerThreadgroup:", "endEncoding", "commit", "waitUntilCompleted", "status",
             "objc_autoreleasePoolPush", "objc_autoreleasePoolPop", "objc_release", "objc_retain", "memcpy", "memmove"
         ]
+        linux: Link {
+            c_sources: ["linux/render.c", "linux/media.c", "linux/desktop.c"]
+            c_flags: ["-std=c23", "-I/usr/include/pango-1.0", "-I/usr/include/cairo", "-I/usr/include/harfbuzz", "-I/usr/include/glib-2.0", "-I/usr/lib/glib-2.0/include", "-I/usr/lib/x86_64-linux-gnu/glib-2.0/include"]
+            libs: ["EGL", "GL", "avcodec", "avformat", "avutil", "swscale", "mpv", "pangocairo-1.0", "pango-1.0", "gobject-2.0", "cairo"]
+        }
         macos: Link { frameworks: ["Foundation", "Metal", "AVFoundation", "CoreVideo", "CoreMedia", "CoreText", "CoreGraphics"] }
     }
 }

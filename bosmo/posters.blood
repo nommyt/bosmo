@@ -10,6 +10,21 @@ priv fn cover_slot(id: u64) -> ui.ExternalSlot {
     ui.ExternalSlot {raw:2u32+(id%PAGE).to_u32()}
 }
 
+priv fn cover_image(s:Studio,id:u64) -> ui.ImageId {
+    if std.os.target() is .Linux { return s.thumbnails[id%PAGE] }
+    ui.ImageId.external(cover_slot(id))
+}
+
+priv fn upload_cover(mut s:Studio,mut sh:ui.Window,id:u64,data:[u8]) -> bool needs { ui.WindowHost } {
+    if std.os.target() is .Linux {
+        let image=sh.replace_image(s.thumbnails[id%PAGE],data,THUMB_W,THUMB_H)
+        if image.is_none() { return false }
+        s.thumbnails[id%PAGE]=image
+        return true
+    }
+    sh.upload_external(cover_slot(id),data,THUMB_W,THUMB_H,.Rgba8)
+}
+
 priv fn has_cover(s: Studio,id: u64) -> bool {
     s.covers&(1u32<<(id%PAGE).to_u32()) != 0
 }
@@ -88,7 +103,7 @@ priv fn cover_step(mut l: Loader,mut s: Studio,mut sh: ui.Window,wait: u64) -> b
     else if complete {
         if (c.close_exit() ?? std.sys.Exit.Code(1))==std.sys.Exit.Code(0) &&
             l.data.len()==THUMB_W*THUMB_H*4 &&
-            sh.upload_external(cover_slot(l.media),l.data.view_of(),THUMB_W,THUMB_H,.Rgba8) {
+            upload_cover(mut s,mut sh,l.media,l.data.view_of()) {
             s.covers=s.covers|(1u32<<(l.media%PAGE).to_u32())
         }
     } else { stop_cover(std.mem.replace(mut l.child,.Some(move c))) }

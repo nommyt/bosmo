@@ -8,47 +8,61 @@ pub struct Handle { priv raw: u64 }
 @repr(C)
 pub struct Size { x: u64, y: u64, z: u64 = 1 }
 
-@target(os: "macos")
 pub shareable extern service Metal {
-    fn device() -> Option<Handle> = "MTLCreateSystemDefaultDevice"
-    @objc_class("MTLTextureDescriptor") fn texture_desc() -> Handle
-    @objc("texture2DDescriptorWithPixelFormat:width:height:mipmapped:")
+    @target(os: "macos") fn device() -> Option<Handle> = "MTLCreateSystemDefaultDevice"
+    @target(os: "macos") @objc_class("MTLTextureDescriptor") fn texture_desc() -> Handle
+    @target(os: "macos") @objc("texture2DDescriptorWithPixelFormat:width:height:mipmapped:")
     fn image(cls:Handle,format:u64,w:u64,h:u64,mips:bool) -> Option<Handle>
-    @objc("setUsage:") fn usage(desc:Handle,flags:u64)
-    @objc("setStorageMode:") fn storage(desc:Handle,mode:u64)
-    @objc("minimumLinearTextureAlignmentForPixelFormat:") fn linear_alignment(device:Handle,format:u64) -> u64
-    @objc("newTextureWithDescriptor:offset:bytesPerRow:")
+    @target(os: "macos") @objc("setUsage:") fn usage(desc:Handle,flags:u64)
+    @target(os: "macos") @objc("setStorageMode:") fn storage(desc:Handle,mode:u64)
+    @target(os: "macos") @objc("minimumLinearTextureAlignmentForPixelFormat:") fn linear_alignment(device:Handle,format:u64) -> u64
+    @target(os: "macos") @objc("newTextureWithDescriptor:offset:bytesPerRow:")
     fn linear_texture(buffer:Handle,desc:Handle,offset:u64,pitch:u64) -> Option<Handle>
-    fn push() -> Handle = "objc_autoreleasePoolPush"
-    fn pop(token: Handle) = "objc_autoreleasePoolPop"
-    fn release(obj: Handle) = "objc_release"
-    fn retain(obj: Handle) -> Handle = "objc_retain"
+    @target(os: "macos") fn push() -> Handle = "objc_autoreleasePoolPush"
+    @target(os: "macos") fn pop(token: Handle) = "objc_autoreleasePoolPop"
+    @target(os: "macos") fn release(obj: Handle) = "objc_release"
+    @target(os: "macos") fn retain(obj: Handle) -> Handle = "objc_retain"
     fn upload(dst: Handle, @ptr src: [u8], n: u64) -> Handle = "memcpy"
-    fn upload_tiles(dst: Handle, @ptr src: [f32], n: u64) -> Handle = "memmove"
+    @target(os: "macos") fn upload_tiles(dst: Handle, @ptr src: [f32], n: u64) -> Handle = "memmove"
     fn download(@ptr mut dst: [u8], src: Handle, n: u64) -> Handle = "memmove"
-    fn read_features(@ptr mut dst: [f32], src: Handle, n: u64) -> Handle = "memmove"
-    @objc_class("NSString") fn string() -> Handle
-    @objc("stringWithUTF8String:") fn text(cls: Handle, value: std.ffi.CStr) -> Handle
-    @objc("newCommandQueue") fn queue(device: Handle) -> Option<Handle>
-    @objc("newLibraryWithSource:options:error:")
+    @target(os: "macos") fn read_features(@ptr mut dst: [f32], src: Handle, n: u64) -> Handle = "memmove"
+    @target(os: "macos") @objc_class("NSString") fn string() -> Handle
+    @target(os: "macos") @objc("stringWithUTF8String:") fn text(cls: Handle, value: std.ffi.CStr) -> Handle
+    @target(os: "macos") @objc("newCommandQueue") fn queue(device: Handle) -> Option<Handle>
+    @target(os: "macos") @objc("newLibraryWithSource:options:error:")
     fn compile(device: Handle, code: Handle, options: Option<Handle>, error: Option<Handle>) -> Option<Handle>
-    @objc("newFunctionWithName:") fn kernel(lib: Handle, name: Handle) -> Option<Handle>
-    @objc("threadExecutionWidth") fn simd_width(pipe:Handle) -> u64
-    @objc("newComputePipelineStateWithFunction:error:")
+    @target(os: "macos") @objc("newFunctionWithName:") fn kernel(lib: Handle, name: Handle) -> Option<Handle>
+    @target(os: "macos") @objc("threadExecutionWidth") fn simd_width(pipe:Handle) -> u64
+    @target(os: "macos") @objc("newComputePipelineStateWithFunction:error:")
     fn pipeline(device: Handle, kernel: Handle, error: Option<Handle>) -> Option<Handle>
-    @objc("newBufferWithLength:options:") fn buffer(device: Handle, bytes: u64, mode: u64) -> Option<Handle>
-    @objc("newBufferWithBytes:length:options:") fn lut(device: Handle, @ptr values: [f32], size: u64, mode: u64) -> Option<Handle>
-    @objc("contents") fn data(buffer: Handle) -> Handle
-    @objc("commandBuffer") fn command(queue: Handle) -> Option<Handle>
-    @objc("computeCommandEncoder") fn compute(command: Handle) -> Option<Handle>
-    @objc("setComputePipelineState:") fn bind(encoder: Handle, pipe: Handle)
-    @objc("setBuffer:offset:atIndex:") fn attach(encoder: Handle, buffer: Handle, offset: u64, index: u64)
-    @objc("setBytes:length:atIndex:") fn constants(encoder: Handle, @ptr data: [f32], bytes: u64, index: u64)
-    @objc("dispatchThreads:threadsPerThreadgroup:") fn dispatch(encoder: Handle, move grid: Size, move group: Size)
-    @objc("endEncoding") fn end(encoder: Handle)
-    @objc("commit") fn commit(command: Handle)
-    @objc("waitUntilCompleted") fn wait(command: Handle)
-    @objc("status") fn status(command: Handle) -> u64
+    @target(os: "macos") @objc("newBufferWithLength:options:") fn buffer(device: Handle, bytes: u64, mode: u64) -> Option<Handle>
+    @target(os: "macos") @objc("newBufferWithBytes:length:options:") fn lut(device: Handle, @ptr values: [f32], size: u64, mode: u64) -> Option<Handle>
+    @target(os: "macos") @objc("contents") fn data(buffer: Handle) -> Handle
+    @target(os: "macos") @objc("commandBuffer") fn command(queue: Handle) -> Option<Handle>
+    @target(os: "macos") @objc("computeCommandEncoder") fn compute(command: Handle) -> Option<Handle>
+    @target(os: "macos") @objc("setComputePipelineState:") fn bind(encoder: Handle, pipe: Handle)
+    @target(os: "macos") @objc("setBuffer:offset:atIndex:") fn attach(encoder: Handle, buffer: Handle, offset: u64, index: u64)
+    @target(os: "macos") @objc("setBytes:length:atIndex:") fn constants(encoder: Handle, @ptr data: [f32], bytes: u64, index: u64)
+    @target(os: "macos") @objc("dispatchThreads:threadsPerThreadgroup:") fn dispatch(encoder: Handle, move grid: Size, move group: Size)
+    @target(os: "macos") @objc("endEncoding") fn end(encoder: Handle)
+    @target(os: "macos") @objc("commit") fn commit(command: Handle)
+    @target(os: "macos") @objc("waitUntilCompleted") fn wait(command: Handle)
+    @target(os: "macos") @objc("status") fn status(command: Handle) -> u64
+
+    @target(os: "linux") fn backend() -> bool = "bosmo_backend"
+    @target(os: "linux") fn gl_device() -> Option<Handle> = "bosmo_device"
+    @target(os: "linux") fn free(h:Handle) = "bosmo_release"
+    @target(os: "linux") fn allocate(n:u64) -> Option<Handle> = "bosmo_buffer"
+    @target(os: "linux") fn bytes(h:Handle) -> Handle = "bosmo_bytes"
+    @target(os: "linux") fn renderer(values:[f32],program:[f32],flow:bool) -> Option<Handle> = "bosmo_renderer"
+    @target(os: "linux") fn regrade(h:Handle,program:[f32]) -> bool = "bosmo_regrade"
+    @target(os: "linux") fn draw(h:Handle,left:Handle,right:Handle,frame:u64,args:[f32],flags:u32,
+        layer:Option<Handle>,mask:Option<Handle>,title:[f32],display:Option<Handle>,mut pixels:[u8],
+        w:u64,height:u64) -> bool = "bosmo_draw"
+    @target(os: "linux") fn histogram(image:Handle,bins:Handle,x:u64,y:u64,w:u64,h:u64,pitch:u64) -> bool = "bosmo_histogram"
+    @target(os: "linux") fn raster(text:std.ffi.CStr,font:std.ffi.CStr,size:f64,w:u64,h:u64,mut pw:u64,mut ph:u64) -> Option<Handle> = "bosmo_raster"
+    @target(os: "linux") fn register(image:Handle,frame:[u8],tiles:[f32],mut result:[f32],w:u64,h:u64,scale:u64) -> bool = "bosmo_register"
+    @target(os: "linux") fn embed(model:Handle,a:Handle,b:Handle,f:u64,p:[f32],mut result:[f32]) -> bool = "bosmo_embed"
 }
 
 @derive(Copy)
@@ -56,13 +70,8 @@ priv struct GradeResources { source:Handle,pipe:Handle }
 
 pub linear struct Gpu {
     queue: Handle
-    pipeline: Handle
-    src: Handle
-    dst: Handle
-    table: Handle
-    grading: Option<GradeResources>
-    steps: Vec<Handle>
-    scratch: Option<Handle>
+    mac: Option<MetalBuffers> = .None
+    compiled:bool
     history: bool = false
     reuse: bool = false
     layer: Option<Handle> = .None
@@ -71,6 +80,16 @@ pub linear struct Gpu {
     title: Option<TitlePatch> = .None
     input_size: u64
     output_size: u64
+}
+
+priv struct MetalBuffers {
+    pipeline: Handle
+    src: Handle
+    dst: Handle
+    table: Handle
+    grading: Option<GradeResources>
+    steps: Vec<Handle>
+    scratch: Option<Handle>
 }
 
 priv fn build_kernel(lib: Handle, device: Handle, name: std.ffi.CStr) -> Handle needs { Metal } fails { Issue } {
@@ -119,6 +138,10 @@ pub fn gpu(code: str, input: u64, output: u64, values: [f32], flow: bool, progra
 // source LUT and grading pipeline alive for delivery as well as preview.
 priv fn make_gpu(code:str,input:u64,output:u64,values:[f32],flow:bool,program:[f32],
     regrade:bool) -> Gpu needs {Metal,Av} fails {Issue} {
+    if std.os.target() is .Linux {
+        let .Some(queue)=Metal.renderer(values,program,flow) else { fail .Codec }
+        return Gpu {queue,compiled:!program.is_empty(),input_size:input,output_size:output}
+    }
     let pool = Metal.push()
     defer Metal.pop(pool)
     let .Some(device) = Metal.device() else { fail .Codec }
@@ -153,11 +176,16 @@ priv fn make_gpu(code:str,input:u64,output:u64,values:[f32],flow:bool,program:[f
     errdefer Metal.release(dst)
     let (table,grading) = grade_table(device,lib,queue,values,program)?
     if !regrade && grading.take() is .Some(g) { Metal.release(g.source);Metal.release(g.pipe) }
-    Gpu { queue, pipeline, src, dst, table, grading, steps, scratch, input_size: input, output_size: output }
+    let buffers=MetalBuffers {pipeline,src,dst,table,grading,steps,scratch}
+    Gpu { queue, mac:.Some(buffers),compiled:!program.is_empty(), input_size: input, output_size: output }
 }
 
 pub fn Gpu.close(move g: Gpu) needs { Metal } {
-    let Gpu { queue, pipeline, src, dst, table, grading, steps, scratch, .. } = move g
+    let Gpu { queue, mac, .. } = move g
+    if std.os.target() is .Linux { return Metal.free(queue) }
+    defer Metal.release(queue)
+    let .Some(m)=mac else { return }
+    let MetalBuffers {pipeline,src,dst,table,grading,steps,scratch}=move m
     if grading is .Some(resources) { Metal.release(resources.source);Metal.release(resources.pipe) }
     release_steps(steps)
     if scratch is .Some(handle) { Metal.release(handle) }
@@ -165,29 +193,31 @@ pub fn Gpu.close(move g: Gpu) needs { Metal } {
     Metal.release(dst)
     Metal.release(table)
     Metal.release(pipeline)
-    Metal.release(queue)
 }
 
 pub fn Gpu.draw(mut g: Gpu, input: [u8], mut out: [u8], args: [f32], w: u64, h: u64)
     needs { Metal, Av } fails { Issue } {
+    if std.os.target() is .Linux { fail .Reader }
+    let .Some(m)=g.mac else { fail .Codec }
     if input.len() != g.input_size || out.len() != g.output_size || args.len() > 1024 { fail .Frame }
     let pool = Metal.push()
     defer Metal.pop(pool)
-    let _ = Metal.upload(Metal.data(g.src), input, input.len())
+    let _ = Metal.upload(Metal.data(m.src), input, input.len())
     g.dispatch([], mut out, args, w, h)?
 }
 
 // The overlap solver depends on the lens pair, calibration and gyro
 // transport. It never reads the viewer, transition or output target.
 priv fn encode_flow(g:Gpu,cmd:Handle,planes:[Handle],args:[f32]) needs {Metal,Av} fails {Issue} {
-    if !g.reuse && g.scratch is .Some(scratch) {
+    let .Some(m)=g.mac else { fail .Codec }
+    if !g.reuse && m.scratch is .Some(scratch) {
         let history: Vec<f32> = [if g.history { 1.0 } else { 0.0 }]
         // Run the patch solver twice, first at the routing resolution and
         // then at twice the angular resolution with a smaller footprint.
-        for k in 0..g.steps.len()+1 {
+        for k in 0..m.steps.len()+1 {
             let .Some(pass) = Metal.compute(cmd) else { fail .Codec }
-            Metal.bind(pass,g.steps[if k<=6 { k } else { k-1 }])
-            Metal.attach(pass,g.src,0,0)
+            Metal.bind(pass,m.steps[if k<=6 { k } else { k-1 }])
+            Metal.attach(pass,m.src,0,0)
             Metal.attach(pass,scratch,0,4)
             Metal.constants(pass,args,args.len()*4,2)
             if k == 3 { Metal.constants(pass,history,4,5) }
@@ -210,7 +240,8 @@ priv fn encode_flow(g:Gpu,cmd:Handle,planes:[Handle],args:[f32]) needs {Metal,Av
 }
 
 priv fn first_flow(g:Gpu,planes:[Handle],args:[f32]) needs {Metal,Av} fails {Issue} {
-    if args.len()>1024 || g.scratch.is_none() || g.history || g.reuse { fail .Surface }
+    let .Some(m)=g.mac else { fail .Codec }
+    if args.len()>1024 || m.scratch.is_none() || g.history || g.reuse { fail .Surface }
     let .Some(cmd)=Metal.command(g.queue) else {fail .Codec}
     encode_flow(g,cmd,planes,args)?
     Metal.commit(cmd)
@@ -220,6 +251,8 @@ priv fn first_flow(g:Gpu,planes:[Handle],args:[f32]) needs {Metal,Av} fails {Iss
 
 pub fn Gpu.dispatch(mut g: Gpu, planes: [Handle], mut out: [u8], args: [f32], w: u64, h: u64)
     needs { Metal, Av } fails { Issue } {
+    if std.os.target() is .Linux { fail .Surface }
+    let .Some(m)=g.mac else { fail .Codec }
     let gpu_only=g.display.is_some() || (g.meter is .Some(v) && v.only)
     if gpu_only && g.output_size!=w*h*4 { fail .Surface }
     if (!gpu_only && out.len()!=g.output_size) || args.len()>1024 { fail .Frame }
@@ -228,10 +261,10 @@ pub fn Gpu.dispatch(mut g: Gpu, planes: [Handle], mut out: [u8], args: [f32], w:
     // Each command buffer finishes before the source surfaces are released.
     encode_flow(g,cmd,planes,args)?
     let .Some(enc) = Metal.compute(cmd) else { fail .Codec }
-    Metal.bind(enc, g.pipeline)
-    Metal.attach(enc, g.src, 0, 0)
-    Metal.attach(enc, g.display ?? g.dst, 0, 1)
-    Metal.attach(enc, g.table, 0, 3)
+    Metal.bind(enc, m.pipeline)
+    Metal.attach(enc, m.src, 0, 0)
+    Metal.attach(enc, g.display ?? m.dst, 0, 1)
+    Metal.attach(enc, m.table, 0, 3)
     if g.layer is .Some(layer) {
         Metal.attach(enc,layer,0,6)
         if g.title is .Some(t) {
@@ -239,11 +272,11 @@ pub fn Gpu.dispatch(mut g: Gpu, planes: [Handle], mut out: [u8], args: [f32], w:
             Metal.constants(enc,[t.x.to_f32(),t.y.to_f32(),t.w.to_f32(),t.h.to_f32(),
                 if t.yellow { 1.0 } else { 0.0 },0.0,0.0,0.0],32,8)
         } else {
-            Metal.attach(enc,g.src,0,7)
+            Metal.attach(enc,m.src,0,7)
             Metal.constants(enc,[0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],32,8)
         }
     }
-    if g.scratch is .Some(buffer) { Metal.attach(enc,buffer,0,4) }
+    if m.scratch is .Some(buffer) { Metal.attach(enc,buffer,0,4) }
     for i in 0..planes.len() {
         let .Some(texture) = Av.texture(planes[i]) else { Metal.end(enc); fail .Surface }
         Av.bind(enc, texture, i)
@@ -255,7 +288,7 @@ pub fn Gpu.dispatch(mut g: Gpu, planes: [Handle], mut out: [u8], args: [f32], w:
     let download=g.display.is_none() && !out.is_empty() && final_layer
     if final_layer && g.meter is .Some(v) {
         if g.output_size!=w*h*4 { fail .Surface }
-        encode_histogram(cmd,g.display ?? g.dst,v,w,h)?
+        encode_histogram(cmd,g.display ?? m.dst,v,w,h)?
         if v.only { download=false }
     }
     Metal.commit(cmd)
@@ -264,7 +297,7 @@ pub fn Gpu.dispatch(mut g: Gpu, planes: [Handle], mut out: [u8], args: [f32], w:
     g.history = true
     // The outgoing half of a transition writes only the shared half4 buffer.
     if download {
-        let _ = Metal.download(mut out, Metal.data(g.dst), out.len())
+        let _ = Metal.download(mut out, Metal.data(m.dst), out.len())
     }
 }
 

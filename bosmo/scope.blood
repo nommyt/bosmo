@@ -55,29 +55,39 @@ priv fn histogram_source() -> str {
 }
 
 priv fn meter(device:Handle,w:u64,h:u64) -> Meter needs { Metal } fails { Issue } {
-    let pool=Metal.push()
-    defer Metal.pop(pool)
+    let pool=begin_pool()
+    defer end_pool(pool)
+    if std.os.target() is .Linux {
+        let .Some(pipe)=Metal.allocate(w*h*4) else { fail .Surface }
+        errdefer Metal.free(pipe)
+        let .Some(bins)=Metal.allocate(BUCKETS*4) else { fail .Surface }
+        return Meter {pipe,bins,w,h}
+    }
     let code=histogram_source()
     let text=provide { std.mem.Arena } {
         let c=std.ffi.CStr.from_str(code) catch { _ => fail .Codec }
         Metal.text(Metal.string(),c)
     }
     let .Some(lib)=Metal.compile(device,text,.None,.None) else { fail .Codec }
-    defer Metal.release(lib)
+    defer release_resource(lib)
     let pipe=build_kernel(lib,device,c"histogram")?
-    errdefer Metal.release(pipe)
-    let .Some(bins)=Metal.buffer(device,BUCKETS*4,0) else { fail .Surface }
+    errdefer release_resource(pipe)
+    let .Some(bins)=render_buffer(device,BUCKETS*4,0) else { fail .Surface }
     Meter {pipe,bins,w,h}
 }
 
 priv fn release_meter(move m:Option<Meter>) needs { Metal } {
-    if m is .Some(v) { Metal.release(v.pipe);Metal.release(v.bins) }
+    if m is .Some(v) { release_resource(v.pipe);release_resource(v.bins) }
 }
 
 priv fn encode_histogram(cmd:Handle,rgba:Handle,v:Meter,pitch:u64,h:u64) needs { Metal } fails { Issue } {
     if v.x>=pitch || v.y>=h || v.w==0 || v.h==0 || v.w>pitch-v.x || v.h>h-v.y { fail .Frame }
+    if std.os.target() is .Linux {
+        if !Metal.histogram(rgba,v.bins,v.x,v.y,v.w,v.h,pitch) { fail .Frame }
+        return
+    }
     let zero=Vec.filled<u8>(BUCKETS*4,0)
-    let _=Metal.upload(Metal.data(v.bins),zero.view_of(),BUCKETS*4)
+    let _=Metal.upload(buffer_data(v.bins),zero.view_of(),BUCKETS*4)
     let .Some(enc)=Metal.compute(cmd) else { fail .Codec }
     Metal.bind(enc,v.pipe)
     Metal.attach(enc,rgba,0,0)
@@ -158,7 +168,7 @@ priv fn analyze_bins(bins:Vec<u64>,roi:Vec<u64>) -> Photometry fails { Issue } {
 
 priv fn read_meter(v:Meter) -> Photometry needs { Metal } fails { Issue } {
     let raw=Vec.filled<u8>(BUCKETS*4,0)
-    let _=Metal.download(mut raw.view_of_mut(),Metal.data(v.bins),BUCKETS*4)
+    let _=Metal.download(mut raw.view_of_mut(),buffer_data(v.bins),BUCKETS*4)
     let bins=Vec.with_capacity<u64>(BUCKETS)
     for i in 0..BUCKETS { bins.push(std.bytes.load_u32_le(raw.view_of(),i*4).to_u64()) }
     analyze_bins(bins,[v.x,v.y,v.w,v.h])?
@@ -169,8 +179,8 @@ priv fn scope_command(t:Timeline,spans:[Span],frame:u64,args:Vec<str>,offset:u64
     needs { std.sys.Fs,std.sys.Stdio,Metal,Av } fails { std.sys.IoError,Issue } {
     let n=total(spans)
     if frame>=n || (args.len()!=offset && args.len()!=offset+4) { fail .Usage }
-    let pool=Metal.push()
-    defer Metal.pop(pool)
+    let pool=begin_pool()
+    defer end_pool(pool)
     let m=monitor(t)?
     defer close_monitor(move m)
     let w=m.canvas.w
