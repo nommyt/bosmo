@@ -1,7 +1,7 @@
 namespace bosmo
 
 // At most one segment per two screen points, even on long recordings.
-priv fn draw_duck_curve(mut c:ui.canvas.Ctx,s:Studio,width:f32,a:f32,b:f32) {
+priv fn draw_duck_curve(mut c:RulerArt,s:Studio,width:f32,a:f32,b:f32) {
     let .Some(d)=s.timeline.output.ducking else { return }
     let n=s.reduction.len()
     let steps=std.num.min(n,std.num.min(960,(width*0.5).to_u64()))
@@ -17,7 +17,7 @@ priv fn draw_duck_curve(mut c:ui.canvas.Ctx,s:Studio,width:f32,a:f32,b:f32) {
         let sample=std.num.min(n-1,(frame*n.to_f64()/total_frames.to_f64()).to_u64())
         let db=s.reduction[sample].to_f32()/10.0
         let y=78.5+7.0*db/d.depth_db.to_f32()
-        if to>a { stroke(mut c,std.num.max(a,from),last,std.num.min(b,to),y,1.5,0x144037) }
+        if to>a { ruler_line(mut c,std.num.max(a,from),last,std.num.min(b,to),y,1.5,0x144037) }
         last=y
     }
 }

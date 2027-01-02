@@ -305,7 +305,7 @@ pub fn main() -> u8 {
             }
         }
         if args.len()==1 && args[0]=="--version" {
-            std.sys.Stdio.eprintln("Bosmo 0.2.11")
+            std.sys.Stdio.eprintln("Bosmo 0.2.12")
             return 0
         }
         if args.is_empty() || args[0] == "--help" {

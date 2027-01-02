@@ -280,11 +280,8 @@ priv fn studio_body(s: Studio,mut v: ui.View<Control>) {
 
 
 priv fn tracks(s: Studio,mut v: ui.View<Control>) {
-    let n=total(s.spans)
-    let (current,_)=cursor(s)
     let width=v.vp().w-64.0
     let view=visible(s)
-    let end=view.start+view.count
     let scale=width/view.count.to_f32()
     let subtle=face(mut v,12.0,0x9fa9b8,ui.FACE_MEDIUM)
     let t=s.timeline
@@ -340,148 +337,13 @@ priv fn tracks(s: Studio,mut v: ui.View<Control>) {
             }
         }
         v.stack("ruler-layers",ui.Box {w:.Fixed {pt:width},h:.Fixed {pt:90.0}}) {v =>
-        film_row(s,mut v,width,30.0,34.0)
-        v.canvas("ruler",ui.Size {w:width,h:90.0}) { mut c,_ =>
-            c.set_clip(ui.Rect {x:0.0,y:0.0,w:width,h:90.0})
-            if view.count<n {
-                let a=width*view.start.to_f32()/n.to_f32()
-                let b=width*end.to_f32()/n.to_f32()
-                stroke(mut c,0.0,9.0,width,9.0,2.0,0x303743)
-                stroke(mut c,a,9.0,std.num.max(a+2.0,b),9.0,3.0,0x88bfd7)
-            }
-            for i in 0..81 {
-                let x=i.to_f32()*width/80.0
-                stroke(mut c,x,0.0,x,if i%10==0 { 9.0 } else { 4.0 },1.0,0x525c6c)
-            }
-            for cue in t.captions {
-                if cue.start>=end { break }
-                if cue.end<=view.start { continue }
-                let x=ruler_x(view,std.num.max(view.start,cue.start),scale)
-                let b=ruler_x(view,std.num.min(end,cue.end),scale)
-                stroke(mut c,x+1.0,19.0,b-1.0,19.0,10.0,if t.hide_captions {0x494152} else {0xb9a8e2})
-            }
-            for i in 0..s.spans.len() {
-                let span=s.spans[i]
-                if span.start>=end { break }
-                if span.end<=view.start { continue }
-                let a=ruler_x(view,span.start,scale)
-                let b=ruler_x(view,span.end-span.overlap,scale)
-                let bg=if current==i { 0x42779b } else { 0x2c475b }
-                if s.tiles.is_empty() || b-a<22.0 { stroke(mut c,a+1.5,47.0,b-1.5,47.0,36.0,bg) }
-                let silent=!t.output.audio || !t.clips[i].has_audio || !t.clips[i].project.edit.audio || t.clips[i].volume==0.0
-                stroke(mut c,a+1.5,70.0,b-1.5,70.0,7.0,if silent { 0x34383e } else { 0x366b65 })
-                if current==i { stroke(mut c,a+1.5,29.0,b-1.5,29.0,2.0,0xaddbf9) }
-                if t.output.format!=3 {
-                    let e=t.clips[i].project.edit
-                    for fx in e.effects {
-                        if fx.end<=e.start || fx.start>=e.end { continue }
-                        let x=ruler_x(view,span.start+local_frame(t.clips[i],std.num.max(e.start,fx.start),t.rate),scale)
-                        let stop=local_frame(t.clips[i],std.num.min(e.end,fx.end)-1,t.rate)+1
-                        stroke(mut c,x,34.0,ruler_x(view,span.start+stop,scale),34.0,3.0,0xf7bb76)
-                    }
-                }
-                if span.overlap>0 {
-                    let half=span.overlap.to_f32()*scale*0.5
-                    stroke(mut c,b-half,37.0,b+half,57.0,1.5,0xaccbe3)
-                    stroke(mut c,b-half,57.0,b+half,37.0,1.5,0xaccbe3)
-                }
-                for k in t.clips[i].project.edit.keys {
-                    if k.frame<t.clips[i].project.edit.start || k.frame>=t.clips[i].project.edit.end { continue }
-                    let frame=span.start+local_frame(t.clips[i],k.frame,t.rate)
-                    if frame<view.start || frame>=end { continue }
-                    let x=ruler_x(view,frame,scale)
-                    // Lines share the same draw batch as the blue clip strip.
-                    // Filled triangles are painted underneath that batch.
-                    for side in [-1.0f32,1.0f32] {
-                        stroke(mut c,x-7.0,47.0,x,47.0+side*8.0,5.0,0x17202a)
-                        stroke(mut c,x,47.0+side*8.0,x+7.0,47.0,5.0,0x17202a)
-                        stroke(mut c,x-7.0,47.0,x,47.0+side*8.0,2.5,0xeef6ff)
-                        stroke(mut c,x,47.0+side*8.0,x+7.0,47.0,2.5,0xeef6ff)
-                    }
+            film_row(s,mut v,width,30.0,34.0)
+            let art=ruler_art(s,width)
+            for page in 0..ruler_pages(art) {
+                v.canvas("ruler$page",ui.Size {w:width,h:90.0}) { mut c,_ =>
+                    paint_ruler_page(art,mut c,page)
                 }
             }
-            let rate=t.rate.value()
-            let selected=std.num.min(s.lane,t.music.len())
-            for turn in 0..t.music.len() {
-                let j=(selected+turn+1)%t.music.len()
-                let m=t.music[j]
-                let a=(m.start*rate-view.start.to_f64()).to_f32()*scale
-                let b=if m.duration>0.0 {((m.start+m.duration)*rate-view.start.to_f64()).to_f32()*scale}
-                    else {ruler_x(view,n,scale)}
-                if a>=width || b<=0.0 { continue }
-                let color=if m.muted || !t.output.audio || m.volume==0.0 { 0x414956 } else if j==selected { 0x54c9af } else { 0x338476 }
-                stroke(mut c,a,82.0,b,82.0,10.0,color)
-                if j==selected && bed(m) && !m.muted && m.volume>0.0 && s.pane==4 && s.section==1 && !s.reduction.is_empty() {
-                    draw_duck_curve(mut c,s,width,a,b)
-                }
-                if m.fade_in>0.0 { stroke(mut c,a,86.0,std.num.min(b,a+(m.fade_in*rate).to_f32()*scale),78.0,1.0,0xc0efe7) }
-                if m.fade_out>0.0 {
-                    let start=b-(m.fade_out*rate).to_f32()*scale
-                    if start<b { stroke(mut c,start,78.0,b,86.0,1.0,0xc0efe7) }
-                }
-            }
-            if s.ghost is .Some(g) {
-                let x=ruler_x(view,g.at,scale)
-                let y:f32=match g.kind { .Key=>47.0,.Sound=>82.0,.Title=>19.0 }
-                stroke(mut c,x,y,std.num.min(width,x+std.num.max(3.0,g.length.to_f32()*scale)),y,8.0,0xffc35f)
-            }
-            for span in s.sections {
-                if span.end<=view.start || span.start>=end { continue }
-                let x=ruler_x(view,span.start,scale)
-                let right=std.num.max(x+1.0,ruler_x(view,span.end,scale))
-                stroke(mut c,x,61.0,right,61.0,4.0,if span.gap { 0xfab970 } else { 0x68e2c5 })
-            }
-            for pin in s.pins {
-                if pin.output<view.start || pin.output>=end { continue }
-                let x=ruler_x(view,pin.output,scale)
-                let color=match pin.marker.color { "mint"=>0x62efc7,"blue"=>0x78c4ff,"rose"=>0xff8b9b,"violet"=>0xc699f1,_=>0xffb34a }
-                c.tri_solid(ui.canvas.Pt.new(x-4.0,2.0),ui.canvas.Pt.new(x+4.0,2.0),ui.canvas.Pt.new(x,10.0),ink(color),0u32)
-            }
-            let x=ruler_x(view,s.frame,scale)
-            if s.picked is .Some(p) && p.source.is_none() {
-                let span=s.spans[p.index]
-                let a=ruler_x(view,span.start,scale)+1.0
-                let b=std.num.max(a+1.0,ruler_x(view,span.end-span.overlap,scale)-1.0)
-                stroke(mut c,a,29.0,b,29.0,2.5,0xffc46a)
-                stroke(mut c,a,65.0,b,65.0,2.5,0xffc46a)
-                stroke(mut c,a,29.0,a,65.0,2.5,0xffc46a)
-                stroke(mut c,b,29.0,b,65.0,2.5,0xffc46a)
-            }
-            for j in 0..s.spans.len() {
-                let span=s.spans[j]
-                let a=ruler_x(view,span.start,scale)
-                let b=ruler_x(view,span.end-span.overlap,scale)
-                if b-a<6.0 || a>=width || b<=0.0 {continue}
-                let active=s.picked is .Some(pick) && pick.index==j && pick.source.is_none()
-                handle(mut c,a+1.0,1.0,b-a,active)
-                handle(mut c,b-1.0,-1.0,b-a,active)
-            }
-            if s.edge is .Some(edge) {
-                let x=std.num.clamp((edge.at-view.start.to_f32())*scale,1.0,width-1.0)
-                stroke(mut c,x,6.0,x,84.0,3.0,0xffb34a)
-                handle(mut c,x,if edge.left {1.0} else {-1.0},40.0,true)
-            }
-            if s.drop_at is .Some(at) {
-                let at_frame=if at<s.spans.len() { s.spans[at].start } else { n }
-                let dx=std.num.clamp(ruler_x(view,at_frame,scale),2.0,width-2.0)
-                stroke(mut c,dx,0.0,dx,89.0,4.0,0x6bfed0)
-            }
-            stroke(mut c,x,1.0,x,87.0,2.0,0xffb34a)
-            stroke(mut c,x-4.0,2.0,x+4.0,2.0,4.0,0xffb34a)
-            if s.picked is .Some(p) && p.source.is_some() {
-                let k=ruler_x(view,p.frame,scale)
-                // Paint the selected diamond last so even dense keys stay readable.
-                for side in [-1.0f32,1.0f32] {
-                    stroke(mut c,k-8.0,47.0,k,47.0+side*9.0,3.5,0x191c21)
-                    stroke(mut c,k+8.0,47.0,k,47.0+side*9.0,3.5,0x191c21)
-                }
-                for j in 0..15 {
-                    let dx=j.to_f32()-7.0
-                    let h=8.0-std.f32.abs(dx)
-                    stroke(mut c,k+dx,47.0-h,k+dx,47.0+h,1.2,0xffbd57)
-                }
-            }
-        }
         }
         v.on_input { move e =>
             match e.kind {

@@ -64,15 +64,3 @@ priv fn trim_draft(s:Studio,original:Edge,dx:f32,scale:f32) -> Edge {
     }
     Edge {index:i,left:original.left,source:src,at:original.at+(tick(shot,src,rate)-before).to_f32()}
 }
-
-priv fn handle(mut c:ui.canvas.Ctx,x:f32,d:f32,wide:f32,active:bool) {
-    let width=std.num.min(9.0,wide*0.32)
-    let color=if active {0xffb34a} else {0xd1e5ef}
-    stroke(mut c,x,29.0,x,65.0,2.0,color)
-    stroke(mut c,x,30.0,x+d*width,30.0,2.0,color)
-    stroke(mut c,x,64.0,x+d*width,64.0,2.0,color)
-    if wide>=28.0 {
-        stroke(mut c,x+d*3.5,39.0,x+d*3.5,55.0,6.0,0x14212d)
-        stroke(mut c,x+d*3.5,41.0,x+d*3.5,53.0,2.0,color)
-    }
-}

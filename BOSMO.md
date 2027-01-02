@@ -2,7 +2,9 @@
 
 Bosmo is an in-progress, local Blood port of Rosmo 0.27, based on `f88bc1f`. Use it to turn DJI Osmo 360 recordings into stabilized, graded HEVC movies or [edit a multi-shot sequence](BOSMO-TIMELINE.md) with speed ramps, music, captions, markers and transitions. The Blood package builds independently of Cargo. The original Rust implementation lives separately. You can use both editors on separate project files.
 
-## Cutting a Reel in Bosmo 0.2.11
+## Cutting a Reel in Bosmo 0.2.12
+
+Version 0.2.12 keeps the playhead, trim handles, music and keyframes visible on busy timelines by drawing the timeline in smaller batches.
 
 1. In **Media**, click a recording to preview it for the end of the timeline. To insert at a particular cut, drag the recording there. Both open **Source** without changing the edit.
 2. Scrub the source filmstrip, step with the arrow keys and mark the first and last frames with **I** and **O**. Both frames are included. Click either timecode to revisit that boundary. **Space** plays or pauses the range. **Reset** selects the full recording. **Back** or Escape discards the selection. **Add range** inserts the selection as one undoable edit. Camera moves in Source are for inspection only.
