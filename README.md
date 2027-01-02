@@ -2,20 +2,20 @@
 
 A local DJI Osmo 360 editor written in [Blood](https://github.com/anomalyco/blood). Reframe two fisheye streams, stabilize from the camera gyro, edit a multi-shot timeline and export 10-bit HEVC. The desktop app and headless CLI share the same timeline and render engine.
 
-**0.2.10** · [Omarchy and Linux](#omarchy-and-linux) · [Apple silicon](#build-on-macos) · [Builds](https://github.com/nommyt/bosmo/releases) · [Editor guide](BOSMO.md) · [Timeline API](BOSMO-TIMELINE.md) · [Benchmarks](BOSMO-BENCHMARKS.md)
+**0.2.11** · [Omarchy and Linux](#omarchy-and-linux) · [Apple silicon](#build-on-macos) · [Builds](https://github.com/nommyt/bosmo/releases) · [Editor guide](BOSMO.md) · [Timeline API](BOSMO-TIMELINE.md) · [Benchmarks](BOSMO-BENCHMARKS.md)
 
 ## Start editing
 
-Install FFmpeg with FFprobe. Open Bosmo, choose a folder of OSV recordings and click a recording in Media to start a timeline. Use separate folders for independent timelines. Bosmo stores edits in `.bosmo` under the project and writes exports alongside it.
+Install FFmpeg with FFprobe. Open Bosmo, choose a folder of OSV recordings and click a recording in **Media**. In **Source**, press **I** at the first frame you want and **O** at the last. Choose **Add range** to insert just those frames. Use separate folders for independent timelines. Bosmo stores edits in `.bosmo` under the project and writes exports alongside it.
 
 - **Pick up where you left off.** Bosmo reopens the last project paused at your playhead, with the same timeline zoom and tools. Each project remembers its own position. Run `bosmo studio --projects` to start at the project browser.
-- **Frame the shot.** Right-drag to look around during playback. Scroll to zoom. Left-click or press Space to play or pause. Use a saved angle or camera path on the next clip.
-- **Cut a short clip.** Split at both ends, click the blue section between the cuts, then choose **Keep only clip** and **Export**. Command-Z restores the timeline. Right-click a clip for more actions or right-drag to change its order.
-- **Review a keyframe.** Click a diamond to seek to its camera view. Scroll to zoom around the pointer, Shift-scroll to pan and use **Fit** to zoom out. Use the adjacent key arrows to separate crowded points. Delete or Backspace removes the highlighted item. Escape clears selection.
+- **Frame the shot.** Right-drag to look around and scroll to zoom. **Auto-key** starts off. Choose **Save view as key** to keep a new angle or Escape to discard it. Left-click or press Space to play or pause. Use a saved angle or camera path on the next clip.
+- **Cut a short clip.** Hover over the filmstrip to find the moment. Drag the brackets at either end of a clip to trim it. **Snap** attracts edits to nearby cuts, markers and the playhead. **Undo** restores the previous trim. Right-click a clip for more actions or right-drag to change its order.
+- **Review a keyframe.** Click a diamond to seek to its camera view. Scroll to zoom while keeping the playhead in view. Shift-scroll to pan and use **Fit** to zoom out. Use the adjacent key arrows to separate crowded points. Delete or Backspace removes the highlighted item. Escape clears selection.
 - **Review the stitch.** Compare fixed and optical flow stitching, Horizon, Lock, Smooth and Ride. [Match a reference export](BOSMO-ALIGNMENT.md) and press M to inspect the correction.
 - **Edit.** Trim, split, reorder, crossfade, retime, mix audio and add titles. Duck music under original sound or a voice track. Load a CUBE, adjust a profile and press B to compare with the ungraded image.
 - **Track.** [Box a subject and repair a gap](BOSMO-TRACKING.md) using a compatible local embedding pack. Review estimates through occlusions. Model weights, camera LUTs and test recordings are separate.
-- **Deliver.** Export a landscape, portrait, square or panoramic video. Continue editing while the render runs.
+- **Deliver.** Choose **9:16** to see the Reels safe area, lower third and a surrounding 360° view. **Export** groups framing, resolution, frame rate, quality and audio, with one-click presets for a 1080p Reel or a 4K landscape movie. Continue editing while the render runs.
 
 ## Omarchy and Linux
 

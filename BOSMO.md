@@ -2,16 +2,30 @@
 
 Bosmo is an in-progress, local Blood port of Rosmo 0.27, based on `f88bc1f`. Use it to turn DJI Osmo 360 recordings into stabilized, graded HEVC movies or [edit a multi-shot sequence](BOSMO-TIMELINE.md) with speed ramps, music, captions, markers and transitions. The Blood package builds independently of Cargo. The original Rust implementation lives separately. You can use both editors on separate project files.
 
+## Cutting a Reel in Bosmo 0.2.11
+
+1. In **Media**, click a recording to preview it for the end of the timeline. To insert at a particular cut, drag the recording there. Both open **Source** without changing the edit.
+2. Scrub the source filmstrip, step with the arrow keys and mark the first and last frames with **I** and **O**. Both frames are included. Click either timecode to revisit that boundary. **Space** plays or pauses the range. **Reset** selects the full recording. **Back** or Escape discards the selection. **Add range** inserts the selection as one undoable edit. Camera moves in Source are for inspection only.
+3. Hover over the timeline to preview another moment without moving the playhead. Filmstrips and hover images use a fixed view of the second lens, preferring the paired LRF proxy when available. Use the main viewer to judge the actual stitch, camera, color and titles.
+4. Drag a clip’s left or right bracket to trim or extend it. The amber line and source time follow the drag. Release to save one change and shift subsequent shots. **Snap** attracts brackets and keyframes to nearby cuts, markers and the playhead. Turn it off for finer adjustments. Scroll to zoom while keeping the playhead visible. Shift-scroll pans freely. **Fit** restores the full timeline.
+5. Right-drag in the main viewer to look around. **Auto-key** starts off. **Save view as key** commits the draft camera angle. Escape or a seek discards it. Enable **Auto-key** in Camera to record changes on release.
+6. Choose **9:16**. **Guides** shows a gold rectangle based on [Meta’s Reels safe zone](https://business-auth.facebook.com/business/ads-guide/update/video/instagram-reels/traffic?locale=en_GB) and a dashed line at the start of the lower third. Leave 6% on either side, 14% at the top and 35% at the bottom for controls. Actual overlays vary. **360°** shows the surrounding scene with an approximate outline of your crop. Both overlays stay out of exports.
+7. In **Export**, select **Reel 1080p** for 1080 × 1920 at 30 fps and Standard quality, or **4K landscape** for 3840 × 2160 at the timeline rate and High quality. Adjust any setting, including audio, then choose **Export MP4**. Changing the export frame rate leaves the edit clock alone.
+
+For a direct launch, use `bosmo studio DIR --source INDEX` with a zero-based Media index, `bosmo studio DIR --delivery` for the export panel or `bosmo studio DIR FRAME --skim OTHER_FRAME` to preview a second timeline position.
+
+## Project navigation
+
 Bosmo 0.2.10 remembers the last open project, output frame, timeline zoom, panel, editing section, media page and audio lane. Normal quit saves the final position. During playback the app also saves about once a second for recovery. Restarting or installing a new build opens the project paused. Projects created before this feature start at frame zero on first use. An unavailable project returns you to Projects. If the timeline changed elsewhere, the playhead stays within the new duration and the timeline fits the window.
 
 Use `bosmo studio --projects` to skip reopening. Passing a folder alone recalls that project’s position. Passing a frame explicitly overrides it. Headless renders and agent exports leave your position alone. Session data lives locally in `~/.local/share/bosmo/session.json` or your BOSMO_DATA_DIR override, separate from edits and undo history.
 
-In Bosmo 0.2.9, scroll over the timeline to zoom around the pointer. Scroll sideways or hold Shift while scrolling to move along the edit. **+** and **−** zoom around the playhead and **Fit** shows the whole timeline. The thin blue bar shows how much of the timeline is visible. Zooming leaves the saved edit and export range unchanged.
+Scroll over the timeline to zoom near the pointer while keeping the playhead in view. Scroll sideways or hold Shift while scrolling to move along the edit. **+** and **−** zoom around the playhead and **Fit** shows the whole timeline. The thin blue bar shows how much of the timeline is visible. Zooming leaves the saved edit and export range unchanged.
 
-In Bosmo 0.2.8, use the menu beside Export to choose portrait, landscape, square or 360°. Lens, seam, smoothing, color input and histogram region have their own menus.
+Use the menu beside Export to choose portrait, landscape, square or 360°. Lens, seam, smoothing, color input and histogram region have their own menus.
 
 - **Review a keyframe.** Click its diamond. While paused, the preview shows that exact source frame and angle even inside a dissolve or speed ramp. During playback, the playhead keeps moving. The amber selection stays on the key you picked. Use **‹ Key** and **Key ›** to reach closely spaced keys. Drag a diamond to retime it.
-- **Remove an item.** Click a diamond or the blue clip body, then press Delete or Backspace. You can also right-click the item or use the timeline toolbar. Escape closes a menu or clears the selection. Command-Z undoes a change.
+- **Remove an item.** Click a diamond or the clip body, then press Delete or Backspace. You can also right-click the item or use the timeline toolbar. Escape closes a menu or clears the selection. Command-Z undoes a change.
 - **Move a clip.** Right-drag across neighboring clips. The mint line shows the destination. Release to insert, or drag outside the timeline to cancel.
 - **Export one section.** Split at both ends. Click the section above or below the row of diamonds and choose **Keep only clip**, then **Export**. This edits the saved timeline, including timed captions and music. Undo once to restore the other clips. Original recordings remain untouched.
 
@@ -99,15 +113,15 @@ target/bosmo studio "Lift to run" 120
 target/bosmo studio "Lift to run" 120 --headless-render Inspector.png
 ```
 
-* Select a recording to start a timeline. From Media, click to append another recording or drag it onto a cut. A mint line shows the insertion point. Duplicate and Remove operate on the current shot. Removing a shot leaves the recording intact.
-* Left-click the preview or press Space to play or pause. The arrow keys step a frame. Drag empty timeline space to scrub. Lavender indicates captions, blue shows shots, green indicates camera audio and the lower teal strip shows music. Drag a diamond to move a camera key within the shot. Drag a caption or music strip to move it. The move saves on release.
-* Drag with the right button to look around, scroll to zoom, or adjust the camera sliders. The preview follows the gesture during playback. Release to write a key at the current source frame. Wheel changes settle after 200 ms. Escape cancels a gesture. A right click opens actions under the viewer.
+* Select a recording in Media or drag it onto a cut. A mint line shows the insertion point. Confirm the In and Out frames in Source with **Add range**. Duplicate and Remove operate on the current shot. Removing a shot leaves the recording intact.
+* Left-click the preview or press Space to play or pause. The arrow keys step a frame. Drag empty timeline space to scrub. Lavender indicates captions, filmstrips show shots, green indicates camera audio and the lower teal strip shows music. Drag a diamond to move a camera key within the shot. Drag a caption or music strip to move it. The move saves on release.
+* Drag with the right button to look around, scroll to zoom, or adjust the camera sliders. The preview follows the gesture during playback. With **Auto-key** on, release to write a key at the current source frame. Wheel changes settle after 200 ms. With it off, use **Set keyframe** to save the angle. Escape cancels a gesture. A right click opens actions under the viewer.
 * Use Set in and Set out to keep the current frame on the selected side. During an overlap the incoming shot receives edits. Split uses the current source frame. Move left and Move right reposition the active shot.
 * Open **Edit → Cut** for output dimensions, constant speed, six ramps, motion blur, transitions and relinking a recording. Apply a transition while parked on the outgoing shot before the overlap. Scroll inside the panel for more choices. **1×** resets a ramp. Camera contains the trim, duplicate and remove controls.
 * **Edit → Sound** controls camera gain, the mix, music placement, trims, splits and fades. Select a track with the arrows before dragging it across another. **Start here** changes placement. **Trim start** skips the corresponding part of the recording.
 * **Edit → Titles** adds text at the playhead for up to two seconds or edits the current caption. Import non-overlapping SRT cues or adjust the style and position of one or all titles. Titles require a reframed output.
 * **Edit → FX** applies a one-second camera effect around the playhead, bounded by the trim and neighboring effects. The gold line shows the source range. Change its strength and curve, trim it to the playhead or replace it in place. Use `--cut`, `--sound`, `--titles` or `--fx` to open the corresponding panel directly.
-* Edits save immediately. The desktop editor and CLI share revision checks and undo history. Export sends the current snapshot to a separate process and writes `Bosmo-REVISION.mp4` in the project directory. Repeated exports add a number. Keep editing or click the percentage to cancel. The destination appears after the picture and audio are complete.
+* Edits save immediately. The desktop editor and CLI share revision checks and undo history. **Export MP4** sends the current snapshot to a separate process and writes `Bosmo-REVISION.mp4` in the project directory. Repeated exports add a number. Keep editing or click the percentage to cancel. The destination appears after the picture and audio are complete.
 
 The editor prepares the same stereo mix used for export in a background process. For timelines over two minutes it waits until playback begins. If playback starts before the mix is ready, sound joins at the playhead. Mute in the transport affects preview only. Camera adjustments and markers reuse the prepared mix.
 

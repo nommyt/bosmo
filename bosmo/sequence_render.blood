@@ -94,7 +94,7 @@ priv fn render_ordered(t: Timeline,spans: [Span],first: u64,count: u64,mode: Mod
         Handle { raw }
     }
     defer { if std.os.target() is .MacOs { release_sample(cache) } }
-    let writer: Option<MovieSink> = if preview { .None } else { .Some(start_writer(file,w,h,t.rate)?) }
+    let writer: Option<MovieSink> = if preview { .None } else { .Some(start_writer(file,w,h,t.rate,t.output.quality ?? 1)?) }
     defer { if writer is .Some(sink) { close_writer(sink) } }
     let pixels = Vec.filled<u8>(if preview {w*h*4} else {0},0)
     let a: Option<Stream> = .None

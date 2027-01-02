@@ -364,8 +364,11 @@ bool bosmo_draw(Renderer *r, Sample *left, Sample *right, uint64_t frame, const 
     size_t bytes = measure ? w * 16 : w * h * (p[3] ? 4 : 3);
     if ((size && size != bytes) || (display_buffer && display_buffer->size != bytes))
         return leave(false);
-    bind_buffer(r->buffers[OUTPUT], 1, r->size == bytes ? 0 : bytes, NULL);
-    r->size = bytes;
+    // The portrait monitor alternates a full preview and a smaller panorama.
+    // Reuse the larger allocation for both dispatches.
+    bind_buffer(r->buffers[OUTPUT], 1, r->size >= bytes ? 0 : bytes, NULL);
+    if (r->size < bytes)
+        r->size = bytes;
     if (measure) {
         if (!r->flow || !program(&review, "", geometry, seams, ""))
             return leave(false);

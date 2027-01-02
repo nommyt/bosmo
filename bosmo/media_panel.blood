@@ -56,7 +56,7 @@ priv fn file_item(s: Studio,mut v: ui.View<Control>,id: u64) {
             v.text("name",brief(name,14),face(mut v,13.0,0xf3f4f6,ui.FACE_SEMIBOLD))
             v.text("detail",caption,face(mut v,11.0,0xa5aebe,ui.FACE_MEDIUM))
         }
-        if ready { v.text("plus","+",face(mut v,20.0,0xffb34a,ui.FACE_MEDIUM)) }
+        if ready { v.text("plus","›",face(mut v,20.0,0xffb34a,ui.FACE_MEDIUM)) }
     }
     if ready {
         let count=s.spans.len()
@@ -103,7 +103,7 @@ priv fn folder_panel(s: Studio,mut v: ui.View<Control>) {
                 tool(mut v,"link","+  Link videos…",146.0,true,.Link)
                 tool(mut v,"scan","Rescan",90.0,false,.Rescan)
             }
-            v.text("help","Click to append or drag to a cut",hint)
+            v.text("help","Preview or drag to an insert point",hint)
             if s.folder.videos.len()>PAGE {
                 v.row("pages",ui.Box { align:.Center,gap:12.0 }) { v =>
                     tool(mut v,"previous","‹",40.0,false,.Page { id:page-std.num.min(page,1) })
@@ -130,7 +130,7 @@ priv fn contact_sheet(s: Studio,mut v: ui.View<Control>) {
     let hint=face(mut v,12.0,0xb2bcca,ui.FACE_MEDIUM)
     v.row("media-bar",ui.Box { gap:12.0,align:.Center,h:.Fixed {pt:40.0} }) { v =>
         v.text("heading","Recordings",face(mut v,21.0,0xf4f6f9,ui.FACE_USER))
-        v.text("prompt","Select a clip to start the timeline",hint)
+        v.text("prompt","Preview a recording and choose In and Out",hint)
         v.space()
         if start>0 { tool(mut v,"prev","‹",38.0,false,.Page { id:s.page-1 }) }
         v.text("range","${start+1} – $end   of   $n",hint)
@@ -163,7 +163,7 @@ priv fn contact_sheet(s: Studio,mut v: ui.View<Control>) {
                             v.text("name",name,face(mut v,13.0,0xf1f4f8,ui.FACE_SEMIBOLD))
                             v.text("stamp",status,face(mut v,11.0,0x9ca9b8,ui.FACE_MONO))
                         }
-                        if ready { v.text("action","＋",face(mut v,17.0,0xffb34a,ui.FACE_MEDIUM)) }
+                        if ready { v.text("action","View",face(mut v,17.0,0xffb34a,ui.FACE_MEDIUM)) }
                     }
                 }
                 if ready { v.on_click(.Insert {media:id,at:0}) }

@@ -1,0 +1,152 @@
+namespace bosmo
+
+// The Source viewer owns a temporary single-shot timeline. It never writes
+// the project, its position, or a history entry until Add range is pressed.
+@derive(Copy)
+priv struct SourceRange { media:u64,at:u64,start:u64=0,end:u64 }
+
+priv fn source_view(s:Studio,media:u64,at:u64) -> Studio needs {std.sys.Fs}
+    fails {Issue,std.sys.IoError,std.json.Bad} {
+    if media>=s.folder.videos.len() || at>s.spans.len() { fail .Frame }
+    let file=s.folder.videos[media]
+    if !file.available || !file.osv { fail .Unsupported }
+    let data="{\"source\":${std.json.encode(file.path)}}"
+    let shot=new_shot(s.folder.root,std.json.Cursor.new(data),s.timeline.lens_trims)?
+    let frames=shot.project.frames
+    let rate=shot.rate
+    let t=Timeline {rate,clips:[move shot],output:Output {format:s.timeline.output.format}}
+    let spans=t.plan()?
+    Studio {name:file.name.clone(),folder:s.folder.clone(),timeline:move t,spans,pins:[],frame:0,
+        source:.Some(SourceRange {media,at,end:frames}),movie:s.movie,muted:s.muted,remix:false,
+        exporting:s.exporting,stopping:s.stopping,progress:s.progress}
+}
+
+priv fn source_input(mut s:Studio,msg:Control) -> bool {
+    let .Some(r)=s.source else { return false }
+    let n=total(s.spans)
+    match msg {
+        .SourceDone {..} => s.pending=.Some(msg)
+        .Cancel => s.pending=.Some(.SourceDone {add:false})
+        .SourceReset => { r.start=0;r.end=n }
+        .SourceMark {left} => {
+            if left {
+                r.start=s.frame
+                if r.end<=s.frame { r.end=n }
+            } else {
+                r.end=s.frame+1
+                if r.start>=r.end { r.start=0 }
+            }
+        }
+        .Toggle => {
+            if !s.playing && (s.frame+1>=r.end || s.frame<r.start) { seek(mut s,r.start) }
+            s.playing=!s.playing
+            s.jump=true
+        }
+        .Seek {frame} => { s.playing=false;seek(mut s,frame) }
+        .Step {..} => { s.playing=false;return false }
+        .Grab {..} | .Pan {..} | .Zoom {..} | .Mute | .Exit | .Magnify {..} | .FitTimeline => return false
+        _ => ()
+    }
+    s.source=.Some(r)
+    true
+}
+
+priv fn source_panel(s:Studio,mut v:ui.View<Control>,r:SourceRange) {
+    let n=total(s.spans)
+    let rate=s.timeline.rate
+    let vp=v.vp()
+    let width=vp.w-64.0
+    let height=vp.h-260.0
+    let e=Edit {start:0,end:1,format:s.timeline.output.format}
+    let (w,h)=e.dimensions(true)
+    let fit=std.num.min(width/w.to_f32(),height/h.to_f32())
+    let size=ui.Size {w:w.to_f32()*fit,h:h.to_f32()*fit}
+    let view=visible(s)
+    let scale=width/view.count.to_f32()
+    let muted=face(mut v,12.0,0xafbac9,ui.FACE_MEDIUM)
+    let clock=face(mut v,13.0,0xffc474,ui.FACE_TABULAR_MONO)
+    let movie=if std.os.target() is .Linux {s.movie} else {ui.ImageId.external(ui.ExternalSlot {raw:1u32})}
+    v.col("source",ui.Box {w:.Fill,h:.Fill,pad:ui.Insets.xy(32.0,16.0),gap:12.0,style:panel(mut v,0x101216,0.0)}) {v =>
+        v.key(.Escape,ui.Mods {},.SourceDone {add:false})
+        v.key(.Space,ui.Mods {},.Toggle)
+        v.key(.Left,ui.Mods {},.Step {forward:false})
+        v.key(.Right,ui.Mods {},.Step {forward:true})
+        v.key(.Char {ch:105u32},ui.Mods {},.SourceMark {left:true})
+        v.key(.Char {ch:111u32},ui.Mods {},.SourceMark {left:false})
+        v.row("bar",ui.Box {gap:14.0,align:.Center}) {v =>
+            if std.os.target() is .MacOs { v.spacer("traffic",.Fixed {pt:60.0},.Fixed {pt:1.0}) }
+            tool(mut v,"back","Back",66.0,false,.SourceDone {add:false})
+            v.text("source","Source",face(mut v,18.0,0xffb34a,ui.FACE_USER))
+            v.text("name",brief(s.name,34),muted)
+            v.space()
+            v.text("dest","Insert at shot ${r.at+1}",muted)
+            tool(mut v,"add","Add range",110.0,true,.SourceDone {add:true})
+        }
+        v.col("preview",ui.Box {h:.Fill,align:.Center,justify:.Center,style:panel(mut v,0x08090b,7.0)}) {v =>
+            if s.offline { v.text("offline","Preview unavailable",muted) }
+            else {
+                v.image("picture",size,movie)
+                v.on_click(.Toggle)
+                camera_pointer(s,mut v)
+            }
+        }
+        v.row("transport",ui.Box {align:.Center,gap:9.0}) {v =>
+            v.text("position",code_time(s.frame,rate),clock)
+            v.text("total","/  ${code_time(n,rate)}",muted)
+            if s.has_audio { tool(mut v,"mute",if s.muted {"Unmute"} else {"Mute"},66.0,false,.Mute) }
+            v.space()
+            tool(mut v,"previous","‹",36.0,false,.Step {forward:false})
+            tool(mut v,"play",if s.playing {"Pause"} else {"Play range"},96.0,true,.Toggle)
+            tool(mut v,"next","›",36.0,false,.Step {forward:true})
+            v.space()
+            tool(mut v,"minus","−",34.0,false,.Magnify {step:1.0})
+            tool(mut v,"plus","+",34.0,false,.Magnify {step:-1.0})
+            tool(mut v,"fit","Fit",48.0,false,.FitTimeline)
+        }
+        v.stack("source-track",ui.Box {w:.Fixed {pt:width},h:.Fixed {pt:72.0}}) {v =>
+            film_row(s,mut v,width,16.0,40.0)
+            v.canvas("selection",ui.Size {w:width,h:72.0}) {mut c,_ =>
+                c.set_clip(ui.Rect {x:0.0,y:0.0,w:width,h:72.0})
+                let a=ruler_x(view,r.start,scale)
+                let b=ruler_x(view,r.end,scale)
+                if s.tiles.is_empty() { stroke(mut c,0.0,36.0,width,36.0,42.0,0x283442) }
+                for side in [false,true] {
+                    let x=if side {std.num.max(0.0,b)} else {0.0}
+                    let z=if side {width} else {std.num.min(a,width)}
+                    if z>x { c.line(ui.canvas.Pt.new(x,36.0),ui.canvas.Pt.new(z,36.0),
+                        ui.canvas.StrokeStyle {width:40.0,ink:ui.Color.srgb(10,13,18,0.66)}) }
+                }
+                for j in 0..41 {
+                    let x=j.to_f32()*width/40.0
+                    stroke(mut c,x,1.0,x,if j%5==0 {10.0} else {5.0},1.0,0x758296)
+                }
+                stroke(mut c,a,14.0,b,14.0,3.0,0xffb34a)
+                stroke(mut c,a,58.0,b,58.0,3.0,0xffb34a)
+                for x in [a+2.0,b-2.0] {stroke(mut c,x,12.0,x,60.0,5.0,0xffb34a)}
+                let x=ruler_x(view,s.frame,scale)
+                stroke(mut c,x,1.0,x,69.0,2.0,0xffffff)
+                stroke(mut c,x-5.0,3.0,x+5.0,3.0,5.0,0xffffff)
+            }
+        }
+        v.on_input { move e =>
+            match e.kind {
+                .Move => .Send(.Skim {frame:.Some(ruler_frame(view,e.x/e.rect.w))})
+                .Leave => .Send(.Skim {frame:.None})
+                .Wheel {dx,dy,precise} => if e.mods.shift || std.f32.abs(dx)>std.f32.abs(dy) {
+                    .Send(.Magnify {pan:(if e.mods.shift {dy} else {dx})/e.rect.w})
+                } else { .Send(.Magnify {anchor:e.x/e.rect.w,step:dy*(if precise {0.008} else {0.02})}) }
+                _ => .Pass
+            }
+        }
+        v.on_drag { e => .Some(.Seek {frame:ruler_frame(view,e.ratio_x())}) }
+        v.row("bounds",ui.Box {align:.Center,gap:12.0}) {v =>
+            tool(mut v,"in","Set In   I",88.0,false,.SourceMark {left:true})
+            tool(mut v,"jump-in",code_time(r.start,rate),106.0,false,.Seek {frame:r.start})
+            tool(mut v,"out","Set Out   O",96.0,false,.SourceMark {left:false})
+            tool(mut v,"jump-out",code_time(r.end-1,rate),106.0,false,.Seek {frame:r.end-1})
+            tool(mut v,"reset","Reset",64.0,false,.SourceReset)
+            v.space()
+            v.text("duration","Selected   ${code_time(r.end-r.start,rate)}   ·   ${r.end-r.start} frames",clock)
+        }
+    }
+}

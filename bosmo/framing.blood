@@ -1,0 +1,70 @@
+namespace bosmo
+
+priv const CONTEXT_W:u64=960
+priv const CONTEXT_H:u64=480
+
+priv fn show_context(s:Studio) -> bool {
+    s.timeline.output.format==1 && s.surround && !s.selecting && s.source.is_none() && !s.inspection.detail
+}
+
+// Overlay only. Leave the outer 6%, top 14% and bottom 35% free for
+// Instagram Reels controls. The dashed line marks the lower third.
+priv fn reel_guides(mut c:ui.canvas.Ctx,size:ui.Size) {
+    let a=size.w*0.06
+    let b=size.w-a
+    let y=size.h*0.14
+    let z=size.h*0.65
+    let dim=ui.Color.srgb(8,12,18,0.26)
+    for side in [false,true] {
+        let x=if side {b} else {a}
+        let h=if side {size.h-z} else {y}
+        let top=if side {size.h-h*0.5} else {h*0.5}
+        c.line(ui.canvas.Pt.new(0.0,top),ui.canvas.Pt.new(size.w,top),ui.canvas.StrokeStyle {width:h,ink:dim})
+        let edge=if side {size.w-a*0.5} else {a*0.5}
+        c.line(ui.canvas.Pt.new(edge,y),ui.canvas.Pt.new(edge,z),ui.canvas.StrokeStyle {width:a,ink:dim})
+        stroke(mut c,x,y,x,z,1.3,0xffcf85)
+        let row=if side {z} else {y}
+        stroke(mut c,a,row,b,row,1.3,0xffcf85)
+    }
+    let third=size.h*2.0/3.0
+    for i in 0..18 {
+        let x=i.to_f32()*size.w/18.0
+        stroke(mut c,x,third,x+size.w/32.0,third,1.5,0xffffff)
+    }
+}
+
+priv fn outline_point(lens:LensView,size:ui.Size,u:f32,v:f32) -> ui.canvas.Pt {
+    let ray=view_ray(lens,1,16.0/9.0,u,v)
+    let x=0.5+std.f32.atan2(ray.x,ray.y)/(360.0*RAD)
+    let y=0.5-std.f32.asin(std.num.clamp(ray.z,-1.0,1.0))/(180.0*RAD)
+    ui.canvas.Pt.new(size.w*x,size.h*y)
+}
+
+priv fn panorama_view(s:Studio,mut v:ui.View<Control>,width:f32) {
+    let size=ui.Size {w:width,h:width*0.5}
+    let hint=face(mut v,11.0,0xb7c2ce,ui.FACE_SEMIBOLD)
+    let (i,_)=cursor(s)
+    let e=s.timeline.clips[i].project.edit
+    let lens=LensView {camera:output_camera(e,1,current_view(s)),curvature:e.curvature,action:0.0}
+    v.col("context",ui.Box {w:.Fixed {pt:width},gap:9.0}) {v =>
+        v.text("title","360°   ·   Surrounding scene",hint)
+        v.stack("sphere",ui.Box {w:.Fixed {pt:size.w},h:.Fixed {pt:size.h}}) {v =>
+            v.image("surround",size,s.panorama)
+            v.canvas("crop",size) {mut c,_ =>
+                for edge in [0.0f32,1.0f32] {
+                    for j in 0..16 {
+                        let a=j.to_f32()/16.0
+                        let b=(j+1).to_f32()/16.0
+                        let line=ui.canvas.StrokeStyle {width:1.6,ink:ink(0xffbe5a)}
+                        c.line(outline_point(lens,size,a,edge),outline_point(lens,size,b,edge),line)
+                        c.line(outline_point(lens,size,edge,a),outline_point(lens,size,edge,b),line)
+                    }
+                }
+            }
+        }
+        if s.guides {
+            v.text("safe","Gold   ·   Reels safe area",hint)
+            v.text("third","Dashed   ·   Lower third",hint)
+        }
+    }
+}

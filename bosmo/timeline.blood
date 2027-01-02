@@ -157,6 +157,7 @@ priv fn timeline(args: Vec<str>) needs { std.tasks.Tasks, std.sys.Fs,std.sys.Std
         if args.len()!=4 { fail .Usage }
         save_sequence(root,cmd,args[3])?
     } else { open_sequence("$root/.bosmo/timeline.json")? }
+    if cmd=="verify" || cmd=="export" { delivery_clock(mut t)? }
     let spans = t.plan()?
     let n = total(spans)
     if cmd=="verify" && (args.len()==4 || (args.len()==5 && args[4]=="--decode")) {

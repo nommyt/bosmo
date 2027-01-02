@@ -60,9 +60,12 @@ priv fn knots(data: std.json.Cursor) -> Vec<Knot> fails { std.json.Bad,Issue } {
 }
 
 priv fn output_settings(op: std.json.Cursor, old: Output) -> Output fails { std.json.Bad,Issue } {
-    fields(op,"format size audio quality hevc hardware")?
-    if !op.bool_or("hevc",true)? || !op.bool_or("hardware",true)? || op.u64_or("quality",1)? != 1 { fail .Unsupported }
-    Output { format:op.u64_or("format",old.format)?,size:op.u64_or("size",old.size)?,audio:op.bool_or("audio",old.audio)?,ducking:old.ducking }
+    fields(op,"format size audio quality fps hevc hardware")?
+    let quality=op.u64_or("quality",old.quality ?? 1)?
+    let fps=op.u64_or("fps",old.fps ?? 0)?
+    if !op.bool_or("hevc",true)? || !op.bool_or("hardware",true)? || quality>2 || !valid_fps(fps) { fail .Unsupported }
+    Output { format:op.u64_or("format",old.format)?,size:op.u64_or("size",old.size)?,audio:op.bool_or("audio",old.audio)?,
+        fps:if fps==0 {.None} else {.Some(fps)},quality:if quality==1 {.None} else {.Some(quality)},ducking:old.ducking }
 }
 
 priv fn music_data(root: str,op: std.json.Cursor) -> Song

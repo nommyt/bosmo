@@ -19,11 +19,21 @@ priv fn meter_frame(mut m:Monitor,mut s:Studio,mut sh:ui.Window,mut ahead:Ahead,
     }
     let color=s.pane==3 && s.inspection.mode==UNGRADED
     m.canvas.inspection=if (s.pane==0 || color) && !s.selecting { s.inspection } else { Inspection {} }
+    if show_context(s) {
+        if m.canvas.panorama.is_none() {
+            m.canvas.panorama=render_buffer(m.device,CONTEXT_W*CONTEXT_H*4,0)
+        }
+    } else if m.canvas.panorama.take() is .Some(h) {release_resource(h)}
     paint_monitor(mut m,s.timeline,s.spans,s.frame,mut sh,mut ahead,requests,responses,s.folder.root,playing)?
     if std.os.target() is .Linux {
         let image=sh.replace_image(s.movie,m.pixels.view_of(),m.canvas.w,m.canvas.h)
         if image.is_none() { fail .Surface }
         s.movie=image
+    }
+    if m.canvas.panorama is .Some(buffer) {
+        let data=Vec.filled<u8>(CONTEXT_W*CONTEXT_H*4,0)
+        let _=Metal.download(mut data.view_of_mut(),buffer_data(buffer),CONTEXT_W*CONTEXT_H*4)
+        s.panorama=sh.replace_image(s.panorama,data.view_of(),CONTEXT_W,CONTEXT_H)
     }
     s.target=monitor_target(m,s)
     if m.canvas.meter is .Some(v) { s.meter=.Some(read_meter(v)?) }

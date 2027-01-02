@@ -44,7 +44,7 @@ priv fn reveal_frame(mut s:Studio) {
 }
 
 priv fn zoom_ruler(mut s:Studio,anchor:f32,step:f32,pan:f32) {
-    if s.pointer.is_some() || s.ghost.is_some() || s.drop_at.is_some() { return }
+    if s.pointer.is_some() || s.edge.is_some() || s.ghost.is_some() || s.drop_at.is_some() { return }
     let n=total(s.spans)
     let view=visible(s)
     if n==0 { return }
@@ -58,6 +58,14 @@ priv fn zoom_ruler(mut s:Studio,anchor:f32,step:f32,pan:f32) {
     } else { std.num.clamp(anchor.to_f64(),0.0,1.0) }
     let shift=(view.count.to_f64()-count.to_f64())*ratio+pan.to_f64()*view.count.to_f64()
     let origin=std.num.clamp(view.start.to_f64()+shift+s.ruler.pan_error,0.0,(n-count).to_f64())
+    // Pointer zoom may move the anchor, but never hide a visible playhead.
+    // Intentional horizontal panning remains unrestricted.
+    if step!=0.0 && pan==0.0 {
+        let margin=std.num.min(count/12,12)
+        let lo=s.frame-std.num.min(s.frame,count-1-margin)
+        let hi=s.frame-std.num.min(s.frame,margin)
+        origin=std.num.min((n-count).to_f64(),std.num.clamp(origin,lo.to_f64(),hi.to_f64()))
+    }
     let start=std.f64.round(origin).to_u64()
     s.ruler=Ruler {start,count,pan_error:origin-start.to_f64(),scale_error:exact-count.to_f64()}
 }

@@ -48,7 +48,7 @@ priv fn stop_loader(move l: Loader) needs { std.sys.Process } {
     stop_cover(move child)
 }
 
-priv fn start_cover(item: Medium) -> std.sys.IoChild needs { std.sys.Fs,std.sys.Process }
+priv fn start_cover(item: Medium,seek:str="0") -> std.sys.IoChild needs { std.sys.Fs,std.sys.Process }
     fails { std.sys.IoError } {
     let cmd=media_tool("ffmpeg")
     let file=item.path.clone()
@@ -64,10 +64,10 @@ priv fn start_cover(item: Medium) -> std.sys.IoChild needs { std.sys.Fs,std.sys.
         // DJI's paired LRF puts the second lens on the right. Master
         // recordings store that same lens in a separate video stream.
         let crop=if file==item.path { "" } else { "crop=iw/2:ih:iw/2:0," }
-        filter="${crop}v360=input=fisheye:output=flat:pitch=38:h_fov=120:v_fov=82:ih_fov=190:iv_fov=190:w=384:h=216"
+        filter="${crop}v360=input=fisheye:output=flat:pitch=0:h_fov=120:v_fov=82:ih_fov=190:iv_fov=190:w=384:h=216"
     }
     let stream=if item.osv && file==item.path { "0:v:1" } else { "0:v:0" }
-    cmd.args=["-v","error","-nostdin","-filter_threads","1","-threads","1","-i",file,
+    cmd.args=["-v","error","-nostdin","-filter_threads","1","-threads","1","-ss",seek.clone(),"-i",file,
         "-map",stream,"-an","-frames:v","1","-vf",filter,"-threads:v","1","-pix_fmt","rgba","-f","rawvideo","pipe:1"]
     let opts=std.sys.SpawnOptions.piped()
     opts.stdin=.Null
@@ -88,6 +88,13 @@ priv fn cover_step(mut l: Loader,mut s: Studio,mut sh: ui.Window,wait: u64) -> b
         l.data.clear()
         stop_cover(std.mem.replace(mut l.child,.Some(move child)))
     }
+    if collect_frame(mut l,wait) && upload_cover(mut s,mut sh,l.media,l.data.view_of()) {
+        s.covers=s.covers|(1u32<<(l.media%PAGE).to_u32())
+    }
+    s.next_cover<end || l.child.is_some()
+}
+
+priv fn collect_frame(mut l:Loader,wait:u64) -> bool needs {std.sys.Process} {
     let .Some(c)=l.child.take() else { return false }
     let complete=false
     let bad=std.perf.now_ns()-l.started>5000000000
@@ -99,13 +106,11 @@ priv fn cover_step(mut l: Loader,mut s: Studio,mut sh: ui.Window,wait: u64) -> b
         complete=n==0
         bad=l.data.len()>THUMB_W*THUMB_H*4
     }
-    if bad { c.abort() }
-    else if complete {
-        if (c.close_exit() ?? std.sys.Exit.Code(1))==std.sys.Exit.Code(0) &&
-            l.data.len()==THUMB_W*THUMB_H*4 &&
-            upload_cover(mut s,mut sh,l.media,l.data.view_of()) {
-            s.covers=s.covers|(1u32<<(l.media%PAGE).to_u32())
-        }
-    } else { stop_cover(std.mem.replace(mut l.child,.Some(move c))) }
-    s.next_cover<end || l.child.is_some()
+    if bad { c.abort();return false }
+    if complete {
+        return (c.close_exit() ?? std.sys.Exit.Code(1))==std.sys.Exit.Code(0) &&
+            l.data.len()==THUMB_W*THUMB_H*4
+    }
+    stop_cover(std.mem.replace(mut l.child,.Some(move c)))
+    false
 }

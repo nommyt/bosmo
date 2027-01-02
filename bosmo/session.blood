@@ -1,6 +1,6 @@
 namespace bosmo
 
-// Editor navigation belongs to this Mac. Never write it into a project,
+// Editor navigation belongs to this device. Never write it into a project,
 // its undo history, or an export snapshot.
 @derive(Copy, Eq, std.Json)
 priv struct Place {
@@ -79,7 +79,7 @@ priv fn restore_place(mut s:Studio,place:Place) {
     let n=total(s.spans)
     s.playing=false
     s.frame=if n==0 {0} else {std.num.min(place.frame,n-1)}
-    s.pane=if n==0 {1} else if place.pane<=4 {place.pane} else {0}
+    s.pane=if n==0 {1} else if place.pane<=5 {place.pane} else {0}
     s.section=if place.section<=3 {place.section} else {0}
     s.lane=if place.lane<s.timeline.music.len() {place.lane} else {0}
     s.page=if !s.folder.videos.is_empty() && place.page<=(s.folder.videos.len()-1)/PAGE {place.page} else {0}

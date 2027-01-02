@@ -44,6 +44,7 @@ priv struct Canvas {
     camera: Option<Camera> = .None
     solo: Option<Pick> = .None
     display: Option<Handle> = .None
+    panorama:Option<Handle> = .None
     meter: Option<Meter> = .None
     tweak: Option<Adjustment> = .None
     inspection: Inspection = Inspection {}
@@ -242,6 +243,24 @@ priv fn project_sample(mut slot: Option<Stream>,t: Timeline,pos: Address,canvas:
     reader.paint(mut s.gpu,pair.a,pair.b,planes,pos.frame,mut pixels,args,canvas.w,canvas.h)?
     s.gpu.display=.None
     s.gpu.meter=.None
+    // The held pair and its flow solution are still live. Render a small
+    // equirectangular view centered on this camera without another decode.
+    if canvas.panorama is .Some(buffer) && pos.layer.side!=1 {
+        args[0]=CONTEXT_W.to_f32()
+        args[1]=CONTEXT_H.to_f32()
+        args[4]=3.0
+        args[104]=0.0
+        args[107]=0.0
+        let original=s.gpu.output_size
+        s.gpu.output_size=CONTEXT_W*CONTEXT_H*4
+        s.gpu.reuse=true
+        s.gpu.title=.None
+        s.gpu.display=.Some(buffer)
+        let empty:Vec<u8>=[]
+        reader.paint(mut s.gpu,pair.a,pair.b,[],pos.frame,mut empty.view_of_mut(),args,CONTEXT_W,CONTEXT_H)?
+        s.gpu.display=.None
+        s.gpu.output_size=original
+    }
     retire(std.mem.replace(mut slot,.Some(move s)))
 }
 

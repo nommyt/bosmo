@@ -269,7 +269,7 @@ static void close_writer(void *ptr) {
     free(w);
 }
 
-static bool encoder(Writer *w, int width, int height, AVRational rate, bool nvenc) {
+static bool encoder(Writer *w, int width, int height, AVRational rate, bool nvenc, uint64_t quality) {
     const AVCodec *codec = avcodec_find_encoder_by_name(nvenc ? "hevc_nvenc" : "libx265");
     avcodec_free_context(&w->codec);
     if (!codec || !(w->codec = avcodec_alloc_context3(codec)))
@@ -290,9 +290,10 @@ static bool encoder(Writer *w, int width, int height, AVRational rate, bool nven
     av_opt_set(c->priv_data, "profile", "main10", 0);
     av_opt_set(c->priv_data, "preset", nvenc ? "p5" : "fast", 0);
     if (nvenc) {
-        c->bit_rate = av_clip64(width * height * av_q2d(rate) * 0.33, 6000000, 240000000);
+        double bits = quality == 0 ? 0.16 : quality == 2 ? 0.50 : 0.33;
+        c->bit_rate = av_clip64(width * height * av_q2d(rate) * bits, 6000000, 240000000);
     } else {
-        av_opt_set(c->priv_data, "crf", "17", 0);
+        av_opt_set(c->priv_data, "crf", quality == 0 ? "23" : quality == 2 ? "14" : "17", 0);
         av_opt_set(c->priv_data, "x265-params", "log-level=error", 0);
     }
     if (avcodec_open2(c, codec, NULL) < 0)
@@ -302,7 +303,8 @@ static bool encoder(Writer *w, int width, int height, AVRational rate, bool nven
     return true;
 }
 
-Writer *bosmo_writer(const char *path, uint64_t width, uint64_t height, uint64_t num, uint64_t den) {
+Writer *bosmo_writer(const char *path, uint64_t width, uint64_t height, uint64_t num, uint64_t den,
+                     uint64_t quality) {
     pthread_once(&logs, init_logging);
     if (!num || !den || num > INT_MAX || den > INT_MAX || !width || !height || width > 8192 ||
         height > 8192 || ((width | height) & 1))
@@ -313,8 +315,8 @@ Writer *bosmo_writer(const char *path, uint64_t width, uint64_t height, uint64_t
     w->base.destroy = close_writer;
     AVRational rate = {num, den};
     bool nvenc = bosmo_nvidia();
-    if (!encoder(w, width, height, rate, nvenc) &&
-        !(nvenc && bosmo_auto() && encoder(w, width, height, rate, false)))
+    if (!encoder(w, width, height, rate, nvenc, quality) &&
+        !(nvenc && bosmo_auto() && encoder(w, width, height, rate, false, quality)))
         goto fail;
     if (avformat_alloc_output_context2(&w->file, NULL, "mp4", path) < 0)
         goto fail;

@@ -39,6 +39,10 @@ pub struct Output {
     pub size: u64 = 2
     pub audio: bool = true
     @std.Json(omit_empty: true)
+    pub fps:Option<u64> = .None
+    @std.Json(omit_empty: true)
+    pub quality:Option<u64> = .None
+    @std.Json(omit_empty: true)
     pub ducking: Option<Ducking> = .None
 }
 
@@ -88,6 +92,7 @@ pub fn join_id(kind: str) -> u64 fails { Issue } {
 }
 
 pub fn Timeline.plan(t: Timeline) -> Vec<Span> fails { Issue } {
+    if !valid_fps(t.output.fps ?? 0) || (t.output.quality ?? 1)>2 { fail .Unsupported }
     if t.output.ducking is .Some(d) { validate_duck(d)? }
     validate_trims(t.lens_trims)?
     validate_captions(t.captions)?

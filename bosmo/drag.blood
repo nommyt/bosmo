@@ -25,6 +25,9 @@ priv fn ruler_drag(s:Studio,scale:f32,x:f32,y:f32,dx:f32,ratio:f32,finish:bool) 
     let view=visible(s)
     let at=view.start+std.num.min(view.count-1,std.f32.floor(std.num.max(0.0,x/scale)).to_u64())
     let delta=if std.f32.abs(dx)<3.0 { 0.0 } else { dx/scale }
+    if edge_hit(s,scale,x,y) is .Some(edge) && (y<36.0 || y>58.0 || key_hit(s,scale,x,y).is_none()) {
+        return .EdgeDrag {edge:trim_draft(s,edge,dx,scale),finish}
+    }
     if y>=12.0 && y<=26.0 && t.output.format!=3 {
         if cue_at(t.captions,at) is .Some(j) {
             let cue=t.captions[j]
@@ -53,7 +56,8 @@ priv fn ruler_drag(s:Studio,scale:f32,x:f32,y:f32,dx:f32,ratio:f32,finish:bool) 
     }
     if key_hit(s,scale,x,y) is .Some(p) && p.source is .Some(key) {
         let span=s.spans[p.index]
-        let frame=slide_frame(p.frame,delta,span.start,span.end-1)
+        let adjusted=if delta==0.0 {0.0} else {magnet(s,p.frame.to_f32()+delta,scale,p.frame)-p.frame.to_f32()}
+        let frame=slide_frame(p.frame,adjusted,span.start,span.end-1)
         return .Slide {part:Part {kind:.Key,index:p.index,key,origin:p.frame,at:frame},finish}
     }
     if y>=28.0 && y<75.0 {

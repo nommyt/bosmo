@@ -27,9 +27,10 @@ test "edit gestures select the incoming shot during a transition and update one 
     }
 }
 
-test "left toggles, right drag previews one key without pausing, wheel zoom and escape cancel" {
+test "auto-key records one key on release, wheel zoom and escape cancel" {
     provide { ui.WindowHost } {
         let s=demo_studio()?
+        s.auto_key=true
         let w=ui.Scene.open<Control>(512,1344.0,848.0)
         w.prefer(.Instant)
         let sh=ui.Window.headless(.Dark)
@@ -93,7 +94,7 @@ test "select from the recording grid and drag a second source onto a cut" {
         w.input_with(mut s,.Down {x:142.0,y:188.0},studio_draw,studio_on)
         w.input_with(mut s,.Up {x:142.0,y:188.0},studio_draw,studio_on)
         assert s.pending.take() is .Some(.Insert {media:0,at:0})
-        let add=operation(s,.Insert {media:0,at:0})?
+        let add=operation(s,.AddRange {media:0,at:0,start:12,end:60})?
         assert std.json.Cursor.new(add).field("source")?.as_str()?=="/movie/Board.OSV"
     }
 }

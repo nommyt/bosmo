@@ -61,7 +61,7 @@ A successful undo or redo advances the revision. `diff` reports the region to re
 
 ## Time and operations
 
-Indices and frames start at zero. All ranges exclude the end. Trims, speed knots, keys, effects and shot markers use absolute source frames. Output captions, timeline markers, audio split points and transitions use timeline frames. Song offsets and fades use seconds. The first shot supplies the output clock. `map` emits both active shots in chronological order through each transition. `camera FRAME [INDEX]` reports the source frame, base and rendered cameras, and transition phase. It defaults to the incoming shot in an overlap.
+Indices and frames start at zero. All ranges exclude the end. Trims, speed knots, keys, effects and shot markers use absolute source frames. Output captions, timeline markers, audio split points and transitions use timeline frames. Song offsets and fades use seconds. The first shot supplies the editing clock. `map` emits both active shots in chronological order through each transition. `camera FRAME [INDEX]` reports the source frame, base and rendered cameras, and transition phase. It defaults to the incoming shot in an overlap.
 
 | Operation | Fields and behavior |
 | --- | --- |
@@ -80,7 +80,11 @@ Indices and frames start at zero. All ranges exclude the end. Trims, speed knots
 | `import_srt`, `caption_style`, `caption_visibility` | Import `path` with optional `replace` and `style`. A style sets `look` to box, outline, yellow, title or mono, `size` to 3–12% of the shorter edge and `y` to 5–95% of the height. Set `visible` to toggle burn-in. Panorama preserves cues for SRT output only. |
 | `volume`, `music`, `add_audio` | Set camera volume with `index` and `volume` in percent. `music` replaces the first layer. `add_audio` appends. Give `path` with optional `start`, `offset`, `duration`, `volume`, `fade_in`, `fade_out` or `muted`. |
 | `audio`, `split_audio`, `remove_audio`, `clear_music` | Edit a `lane` with a nested `settings` object, split it at `frame` outside the fades or remove it. Clearing music removes the first lane. |
-| `output` | Choose `format` 0 landscape, 1 portrait, 2 square or 3 panorama, `size` 0 to 3 and `audio` on or off. Current encoder settings require HEVC, hardware and quality 1. |
+| `output` | Choose `format` 0 landscape, 1 portrait, 2 square or 3 panorama, `size` 0 to 3 and `audio` on or off. Set `fps` to 0 (timeline), 24, 25, 30, 50 or 60. HEVC `quality` is 0 Compact, 1 Standard (default) or 2 High. |
+
+For a portrait Reel, apply `{"op":"output","format":1,"size":1,"fps":30,"quality":1}`. Unspecified settings retain their values. Older timelines default to their own frame rate and Standard quality. Resolution indices 0, 1, 3 and 2 select 720, 1080, 1440 and 2160 respectively for the short edge of a 16:9 or 9:16 frame.
+
+`export`, `render-stdin` and `verify` convert a snapshot to the selected delivery clock. Transition lengths and caption boundaries round to output frames. Source trims, speed knots and keys stay in source frames, and music stays in seconds. Very short cuts or cues that collapse at a lower frame rate can fail validation. Use the timeline rate or lengthen the affected range. Editing, preview and mapping keep the original timeline clock.
 
 Ordinary joins include dissolve, wipe, wipe_right, wipe_down, dip, dip_white, slide_left, slide_right, iris, split and diagonal. Camera joins include whip_left, whip_right, spin_left, spin_right, zoom_in, zoom_out, planet and tunnel. Camera joins require a reframed output.
 

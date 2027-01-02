@@ -1,0 +1,88 @@
+namespace bosmo
+
+priv fn valid_fps(fps:u64) -> bool {
+    fps==0 || fps==24 || fps==25 || fps==30 || fps==50 || fps==60
+}
+
+// Convert the export snapshot only. Source edits, speed knots and keys
+// remain in camera frames. Music uses seconds. Joins and titles use ticks
+// of the destination clock. Reject unrepresentable cuts before encoding.
+priv fn delivery_clock(mut t:Timeline) fails {Issue} {
+    let fps=t.output.fps ?? 0
+    if fps==0 { return }
+    let _=t.plan()?
+    let factor=fps.to_f64()/t.rate.value()
+    t.rate=Rate {num:fps.to_u32(),den:1}
+    t.output.fps=.None
+    for i in 0..t.clips.len() {
+        let overlap=t.clips[i].join.frames
+        if overlap>0 {
+            t.clips[i].join.frames=std.num.max(1,std.f64.round(overlap.to_f64()*factor).to_u64())
+        }
+    }
+    for i in 0..t.captions.len() {
+        let cue=t.captions[i].clone()
+        t.captions[i].start=std.f64.round(cue.start.to_f64()*factor).to_u64()
+        t.captions[i].end=std.f64.round(cue.end.to_f64()*factor).to_u64()
+    }
+    let _=t.plan()?
+}
+
+priv fn delivery_panel(s:Studio,mut v:ui.View<Control>) {
+    let out=s.timeline.output
+    let e=Edit {start:0,end:1,size:out.size,format:out.format}
+    let (w,h)=e.dimensions(false)
+    let hint=face(mut v,11.0,0xa6b1c1,ui.FACE_SEMIBOLD)
+    let quality=out.quality ?? 1
+    let ids:Vec<u64>=[0,1,3,2]
+    let ratios:Vec<str>=["16:9","9:16","1:1","360°"]
+    let labels:Vec<str>=["Compact","Standard","High"]
+    let fps:Vec<u64>=[0,24,25,30,50,60]
+    let selected=out.fps ?? 0
+    let clock=if selected==0 { short_fps(s.timeline.rate) } else { "$selected" }
+    v.scroll("delivery",ui.Box {w:.Fixed {pt:280.0},h:.Fill,pad:ui.Insets.all(18.0),
+        gap:10.0,style:panel(mut v,0x1a1d22,8.0)}) {v =>
+        v.row("heading",ui.Box {align:.Center,justify:.SpaceBetween}) {v =>
+            v.text("export","Export",face(mut v,18.0,0xf4f6f8,ui.FACE_USER))
+            tool(mut v,"back","Done",60.0,false,.Pane {id:0})
+        }
+        v.text("details","$w × $h   ·   $clock fps   ·   HEVC",face(mut v,12.0,0xffc16b,ui.FACE_SEMIBOLD))
+        v.row("quick",ui.Box {gap:6.0}) {v =>
+            tool(mut v,"reel","Reel 1080p",114.0,false,.Preset {format:1,size:1,fps:30,quality:1})
+            tool(mut v,"master","4K landscape",122.0,false,.Preset {format:0,size:2,fps:0,quality:2})
+        }
+        v.text("format","FRAME",hint)
+        v.row("ratios",ui.Box {gap:6.0}) {v =>
+            for i in 0..4 { tool(mut v,"f$i",ratios[i],55.0,out.format==i,.Ratio {id:i}) }
+        }
+        v.text("resolution","RESOLUTION   ·   SHORT EDGE",hint)
+        v.row("sizes",ui.Box {gap:6.0}) {v =>
+            for id in ids {
+                let d=Edit {start:0,end:1,size:id,format:out.format}
+                let (a,b)=d.dimensions(false)
+                tool(mut v,"s$id","${std.num.min(a,b)}",55.0,id==out.size,.Resolution {id})
+            }
+        }
+        v.text("rate","FRAME RATE   ·   FPS",hint)
+        for row in 0..2 {
+            v.row("fps$row",ui.Box {gap:6.0}) {v =>
+                for j in 0..3 {
+                    let value=fps[row*3+j]
+                    tool(mut v,"fps$value",if value==0 {"Timeline"} else {"$value"},76.0,selected==value,.Fps {value})
+                }
+            }
+        }
+        v.text("quality","HEVC QUALITY   ·   10-BIT",hint)
+        v.row("levels",ui.Box {gap:6.0}) {v =>
+            for i in 0..3 {tool(mut v,"q$i",labels[i],76.0,quality==i,.Quality {id:i})}
+        }
+        tool(mut v,"audio",if out.audio {"Audio on"} else {"Audio off"},236.0,false,.MixOutput)
+        if s.exporting.is_none() {tool(mut v,"start","Export MP4",236.0,true,.Export)}
+        else {v.text("progress","Exporting   ${s.progress}%",hint)}
+    }
+}
+
+priv fn short_fps(rate:Rate) -> str {
+    let f=std.f64.round(rate.value()*100.0).to_u64()
+    if f%100==0 {"${f/100}"} else {"${f/100}.${pad(f%100,2)}"}
+}

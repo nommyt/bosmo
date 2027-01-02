@@ -23,6 +23,9 @@ priv enum Control {
     Blur { id:u64 }
     Fx { action:FxAction }
     Resolution { id:u64 }
+    Fps {value:u64}
+    Quality {id:u64}
+    Preset {format:u64,size:u64,fps:u64,quality:u64}
     MixOutput
     Duck { config:Ducking }
     Gain { value:f64 }
@@ -34,6 +37,16 @@ priv enum Control {
     Link
     Rescan
     Insert { media: u64,at: u64 }
+    AddRange {media:u64,at:u64,start:u64,end:u64}
+    SourceMark {left:bool}
+    SourceDone {add:bool}
+    SourceReset
+    Guides
+    Surround
+    AutoKey
+    Snap
+    Skim {frame:Option<u64>}
+    EdgeDrag {edge:Edge,finish:bool}
     Hover { at: Option<u64> }
     Remove
     Duplicate
@@ -113,6 +126,18 @@ priv struct Studio {
     section:u64=0
     lane:u64=0
     offline:bool=false
+    source:Option<SourceRange> = .None
+    panorama:ui.ImageId=ui.ImageId.none()
+    guides:bool=true
+    surround:bool=true
+    auto_key:bool=false
+    snapping:bool=true
+    tiles:Vec<Tile>=[]
+    skim:Option<u64> = .None
+    skim_image:ui.ImageId=ui.ImageId.none()
+    skim_ready:Option<u64> = .None
+    skim_since:u64=0
+    edge:Option<Edge> = .None
     ghost:Option<Part> = .None
     picked:Option<Pick> = .None
     ruler:Ruler=Ruler {}
@@ -179,6 +204,7 @@ priv fn cursor(s: Studio) -> (u64,u64) {
 
 priv fn reset_gesture(mut s: Studio) {
     clear_pick(mut s)
+    s.edge=.None
     s.ghost=.None
     s.selection=.None
     s.selecting=false
@@ -205,6 +231,24 @@ priv fn current_view(s: Studio) -> Camera {
 
 priv fn studio_on(mut s: Studio,move msg: Control,move commands: ui.Cmds<Control>) -> ui.Cmds<Control> {
     let n=total(s.spans)
+    if msg is .Skim {frame} {
+        if frame!=s.skim && s.popup.is_none() && s.pointer.is_none() && s.edge.is_none() && s.ghost.is_none() {
+            s.skim=frame
+            s.skim_since=std.perf.now_ns()
+        }
+        return commands
+    }
+    s.skim=.None
+    if s.source.is_some() && source_input(mut s,msg) { return commands }
+    if msg is .Guides { s.guides=!s.guides;return commands }
+    if msg is .Surround { s.surround=!s.surround;s.repaint=true;return commands }
+    if msg is .AutoKey {
+        s.auto_key=!s.auto_key
+        s.zoom_deadline=0
+        if !s.auto_key && s.pending is .Some(.Key) { s.pending=.None }
+        return commands
+    }
+    if msg is .Snap { s.snapping=!s.snapping;return commands }
     if msg is .Popup { menu } {
         s.popup=.Some(menu)
         s.menu=false
@@ -261,6 +305,15 @@ priv fn studio_on(mut s: Studio,move msg: Control,move commands: ui.Cmds<Control
         s.repaint=true
     }
     match msg {
+        .EdgeDrag {edge,finish} => {
+            s.playing=false
+            s.edge=if finish { .None } else { .Some(edge) }
+            if finish {
+                let e=s.timeline.clips[edge.index].project.edit
+                if edge.source!=(if edge.left {e.start} else {e.end}) { s.pending=.Some(msg) }
+                else { pick_clip(mut s,s.spans[edge.index].start) }
+            }
+        }
         .Point {x,y} => press_track(mut s,x,y)
         .Motion {x,y,width,left,top,finish} => move_track(mut s,x,y,width,left,top,finish)
         .KeyStep {forward} => step_key(mut s,forward)
@@ -331,12 +384,12 @@ priv fn studio_on(mut s: Studio,move msg: Control,move commands: ui.Cmds<Control
                     if finish { s.grip=.None }
                     return commands
                 }
-                if dx*dx+dy*dy>0.000009 || s.preview.is_some() {
+                if dx*dx+dy*dy>0.000009 {
                     view.yaw=angle(view.yaw-dx*view.fov)
                     view.pitch=std.num.clamp(view.pitch+dy*view.fov,-90.0,90.0)
                     s.preview=.Some(view)
                     s.repaint=true
-                    if finish && !s.selecting && s.range_start.is_none() { s.pending=.Some(.Key) }
+                    if finish && s.auto_key && !s.selecting && s.range_start.is_none() { s.pending=.Some(.Key) }
                 } else if finish && !s.selecting {
                     s.inspection.x=std.num.clamp(x,1.0/6.0,5.0/6.0)
                     s.inspection.y=std.num.clamp(y*aspect,1.0/6.0,5.0/6.0)
@@ -351,7 +404,7 @@ priv fn studio_on(mut s: Studio,move msg: Control,move commands: ui.Cmds<Control
             view.fov=std.num.clamp(view.fov+amount,5.0,175.0)
             s.preview=.Some(view)
             s.repaint=true
-            if !s.selecting && s.range_start.is_none() { s.zoom_deadline=std.perf.now_ns()+200000000 }
+            if s.auto_key && !s.selecting && s.range_start.is_none() { s.zoom_deadline=std.perf.now_ns()+200000000 }
         }
         .Toggle => {
             if s.selecting { reset_gesture(mut s) }
@@ -398,7 +451,7 @@ priv fn studio_on(mut s: Studio,move msg: Control,move commands: ui.Cmds<Control
             if axis==3 { view.fov=value }
             s.preview=.Some(view)
             s.repaint=true
-            if finish && !s.selecting && s.range_start.is_none() { s.pending=.Some(.Key) }
+            if finish && s.auto_key && !s.selecting && s.range_start.is_none() { s.pending=.Some(.Key) }
         }
         _ => s.pending=.Some(msg)
     }
@@ -406,11 +459,12 @@ priv fn studio_on(mut s: Studio,move msg: Control,move commands: ui.Cmds<Control
 }
 
 priv fn operation(s: Studio,c: Control) -> str fails { Issue } {
-    if c is .Insert {media,at} {
+    if c is .AddRange {media,at,start,end} {
         if media>=s.folder.videos.len() || at>s.spans.len() { fail .Frame }
         let file=s.folder.videos[media]
         if !file.available || !file.osv { fail .Unsupported }
-        return "{\"op\":\"add\",\"index\":$at,\"source\":${std.json.encode(file.path)}}"
+        if start>=end { fail .Frame }
+        return "{\"op\":\"add\",\"start\":$start,\"end\":$end,\"index\":$at,\"source\":${std.json.encode(file.path)}}"
     }
     if s.spans.is_empty() { fail .Frame }
     if c is .CommitLens || c is .Lens { return lens_edit(s,c)? }
@@ -422,6 +476,10 @@ priv fn operation(s: Studio,c: Control) -> str fails { Issue } {
     let p=s.timeline.clips[i].project
     let e=p.edit
     match c {
+        .EdgeDrag {edge,..} => {
+            let field=if edge.left { "start" } else { "end" }
+            "{\"op\":\"trim\",\"index\":${edge.index},\"$field\":${edge.source}}"
+        }
         .Slide {part,..} => slide_op(s,part)?
         .Erase => erase_op(s)?
         .Keep => {
@@ -456,6 +514,9 @@ priv fn operation(s: Studio,c: Control) -> str fails { Issue } {
             }
             "{\"op\":\"shot\",\"index\":$i,\"changes\":{\"revision\":${p.revision},\"follow\":{\"at\":$f,$field}}}"
         }
+        .Preset {format,size,fps,quality} => "{\"op\":\"output\",\"format\":$format,\"size\":$size,\"fps\":$fps,\"quality\":$quality}"
+        .Fps {value} => "{\"op\":\"output\",\"fps\":$value}"
+        .Quality {id} => "{\"op\":\"output\",\"quality\":$id}"
         .Ratio {id} => "{\"op\":\"output\",\"format\":$id}"
         .Key => {
             let key=for k in e.keys { if k.frame==f { break k } } else { Key { frame:f,view:e.at(f) } }
@@ -513,7 +574,11 @@ priv fn studio_action(mut s: Studio,root: str,c: Control)
         let index=clip_target(s)
         if t.clips.is_empty() {0} else {t.plan()?[std.num.min(index,t.clips.len()-1)].start}
     }
-    else if c is .Insert {at,..} { t.plan()?[at].start }
+    else if c is .AddRange {at,..} { t.plan()?[at].start }
+    else if c is .EdgeDrag {edge,..} {
+        let span=t.plan()?[edge.index]
+        if edge.left {span.start} else {span.end-span.overlap-1}
+    }
     else if c is .Duplicate {
         let i=clip_target(s)
         t.plan()?[i+1].start
@@ -522,7 +587,13 @@ priv fn studio_action(mut s: Studio,root: str,c: Control)
         let dest=if right { i+1 } else { i-1 }
         t.plan()?[dest].start
     } else { s.frame }
+    let previous=visible(s)
     refresh(mut s,move t)?
+    if c is .AddRange {
+        s.pane=0
+        if previous.count>0 && total(s.spans)>previous.count*2 { s.ruler=previous }
+    }
+    if c is .Ratio || c is .Preset { s.pane=5 }
     if c is .Keep { s.ruler=Ruler {} }
     if c is .RememberSeam { s.notice="Saved yaw and pitch for this camera" }
     if c is .ClearTrims { s.notice="Cleared project seam defaults" }
@@ -530,7 +601,7 @@ priv fn studio_action(mut s: Studio,root: str,c: Control)
     if s.spans.is_empty() { s.pane=1 }
     if !s.spans.is_empty() {
         seek(mut s,frame)
-        if c is .MoveClip || c is .Shift || c is .Keep || c is .Duplicate || c is .Split { pick_clip(mut s,frame) }
+        if c is .EdgeDrag || c is .AddRange || c is .MoveClip || c is .Shift || c is .Keep || c is .Duplicate || c is .Split { pick_clip(mut s,frame) }
         if c is .Slide {part,..} && part.kind is .Key {
             let shot=s.timeline.clips[part.index]
             let source=shot.sample(part.at-s.spans[part.index].start,s.timeline.rate)
@@ -569,6 +640,18 @@ priv fn studio_loop(args:Vec<str>,requests:std.sync.Channel<DecoderWork>,respons
     let spans=t.plan()?
     let frame=if args.len()>2 && !args[2].starts_with("--") { integer(args[2])? } else { 0 }
     let offset:u64=if args.len()>2 && !args[2].starts_with("--") { 3 } else { 2 }
+    let delivery=args.len()>offset && args[offset]=="--delivery"
+    if delivery { if spans.is_empty() {fail .Frame};offset+=1 }
+    let preview:Option<u64> = .None
+    if args.len()>offset+1 && args[offset]=="--source" {
+        preview=.Some(integer(args[offset+1])?)
+        offset+=2
+    }
+    let skim:Option<u64> = .None
+    if args.len()>offset+1 && args[offset]=="--skim" {
+        skim=.Some(integer(args[offset+1])?)
+        offset+=2
+    }
     let grading=args.len()>offset && (args[offset]=="--color" || args[offset]=="--rgb")
     let rgb=grading && args[offset]=="--rgb"
     if grading { if spans.is_empty() { fail .Frame };offset+=1 }
@@ -620,6 +703,9 @@ priv fn studio_loop(args:Vec<str>,requests:std.sync.Channel<DecoderWork>,respons
     let recorder=Recorder {active:!launch && !headless}
     if launch && !projects_only { recorder.active=resume_project(mut s) }
     else if !launch && args.len()==2 { recall_place(mut s) }
+    if delivery {s.pane=5}
+    if preview is .Some(media) {s.pending=.Some(.Insert {media,at:s.spans.len()})}
+    if skim is .Some(f) && f<total(s.spans) {s.skim=.Some(f)}
     if rgb { s.chart=1 }
     s.sections=follow_spans(s.timeline,s.spans)
     let sh=ui.Window.open(1344.0,848.0,"Bosmo",ui.tokens.Theme.Dark,ui.SurfaceMode.Standard {})
@@ -630,6 +716,7 @@ priv fn studio_loop(args:Vec<str>,requests:std.sync.Channel<DecoderWork>,respons
     let w=ui.Scene.open<Control>(512,1344.0,848.0)
     let ev: buf<ui.engine.HostEvent>=std.buf.filled<ui.engine.HostEvent>(64,ui.engine.HostEvent { kind:0u32,mods:0u32,a:0,b:0,t_ns:0u64 })
     let text=ui.OutlineText { advance:8.5 }
+    let back:Option<Studio> = .None
     let m=monitor(s.timeline)?
     defer close_monitor(move m)
     let ahead=Ahead {}
@@ -677,11 +764,16 @@ priv fn studio_loop(args:Vec<str>,requests:std.sync.Channel<DecoderWork>,respons
     let b=Loader { data:std.bytes.Bytes.with_capacity(THUMB_W*THUMB_H*4) }
     defer stop_loader(move a)
     defer stop_loader(move b)
+    let strip=Loader {data:std.bytes.Bytes.with_capacity(THUMB_W*THUMB_H*4)}
+    let hover=Loader {data:std.bytes.Bytes.with_capacity(THUMB_W*THUMB_H*4)}
+    defer stop_loader(move strip)
+    defer stop_loader(move hover)
+    let film=Film {}
     let origin=std.perf.now_ns()
     let first=s.frame
     let dirty=measure==0
     while true {
-        if s.analysis.is_some() && s.pending.is_none() && s.tweak.is_none() && s.grip.is_none() && s.ghost.is_none() && s.preview.is_none() {
+        if s.analysis.is_some() && s.pending.is_none() && s.tweak.is_none() && s.grip.is_none() && s.ghost.is_none() && s.edge.is_none() && s.preview.is_none() {
             if poll_job(mut tracking) is .Some(ok) {
                 if s.analysis.take() is .Some(task) {
                     if ok {
@@ -719,6 +811,44 @@ priv fn studio_loop(args:Vec<str>,requests:std.sync.Channel<DecoderWork>,respons
             s.pending=.Some(.Key)
         }
         if s.pending.take() is .Some(c) {
+            if c is .Insert {media,at} {
+                let next=source_view(s,media,at) catch {
+                    std.sys.IoError {..} => {s.notice="Recording unavailable";w.invalidate();continue}
+                    std.json.Bad {..} => {s.notice="Invalid recording";w.invalidate();continue}
+                    e => { std.sys.Stdio.eprintln("Source: $e");s.notice="Could not open recording";w.invalidate();continue }
+                }
+                if !headless { save_place(mut recorder,s,true) }
+                s.playing=false
+                reset_gesture(mut s)
+                back=.Some(std.mem.replace(mut s,move next))
+                close_monitor(std.mem.replace(mut m,monitor(s.timeline)?))
+                finish_listen(std.mem.replace(mut audio,Listen {}))
+                if !headless && s.timeline.clips[0].has_audio {
+                    audio.player=try audio_player(s.timeline.clips[0].project.source)
+                    s.has_audio=audio.player.is_some()
+                }
+                dirty=true
+                continue
+            }
+            if c is .SourceDone {add} {
+                let .Some(range)=s.source else { continue }
+                let .Some(previous)=back.take() else { continue }
+                previous.exporting=s.exporting
+                previous.stopping=s.stopping
+                previous.progress=s.progress
+                previous.movie=s.movie
+                previous.jump=true
+                previous.remix=true
+                previous.mixing=false
+                s=move previous
+                finish_listen(std.mem.replace(mut audio,Listen {warm:true}))
+                close_monitor(std.mem.replace(mut m,monitor(s.timeline)?))
+                if add {
+                    s.pending=.Some(.AddRange {media:range.media,at:range.at,start:range.start,end:range.end})
+                }
+                dirty=true
+                continue
+            }
             if c is .StopExport {
                 if s.exporting.is_some() && !s.stopping {
                     write_new("$log_file.cancel","cancel") catch {
@@ -903,7 +1033,7 @@ priv fn studio_loop(args:Vec<str>,requests:std.sync.Channel<DecoderWork>,respons
             let only_sound=sound && !s.jump && !s.repaint && s.preview.is_none() && s.tweak.is_none()
             let prior=s.timeline.revision
             let reuse=c is .Key || c is .Mark || c is .Level || c is .Follow || color || c is .CommitLens || c is .Lens ||
-                c is .Cue || sound || c is .Resolution || c is .Blur ||
+                c is .Cue || sound || c is .Resolution || c is .Quality || c is .Fps || c is .Blur ||
                 c is .Slide || c is .DeleteKey || (c is .Erase && picked_key(s)) || c is .Fx || c is .RememberSeam || c is .ClearTrims || c is .ClearHeading
             studio_action(mut s,root,c) catch {
                 Issue.Revision => {
@@ -950,9 +1080,10 @@ priv fn studio_loop(args:Vec<str>,requests:std.sync.Channel<DecoderWork>,respons
         if s.playing {
             let elapsed=std.perf.now_ns()-origin
             let pos=first+(elapsed.to_f64()*s.timeline.rate.value()/1000000000.0).to_u64()
-            let f=std.num.min(total(s.spans)-1,pos)
+            let stop=if s.source is .Some(r) {r.end} else { total(s.spans) }
+            let f=std.num.min(stop-1,pos)
             if f!=s.frame { playback_cursor(mut s,f);dirty=true }
-            if pos>=total(s.spans) { s.playing=false;dirty=true }
+            if pos>=stop { s.playing=false;dirty=true }
         }
         if dirty {
             m.copy=copy
@@ -1005,14 +1136,18 @@ priv fn studio_loop(args:Vec<str>,requests:std.sync.Channel<DecoderWork>,respons
             if s.covers!=before { w.invalidate() }
             if headless && loading { continue }
         }
+        let pending=film_step(mut film,mut strip,mut hover,mut s,mut sh,headless)
+        if film.changed { w.invalidate() }
+        if headless && pending { continue }
+        loading=loading || pending
         let kind=w.step_host_with(s,mut sh,studio_draw)
         if !(kind is ui.engine.FrameKind.Idle) { let _=sh.present(mut w,kind,w.wants_frame()) }
         if headless { break }
-        save_place(mut recorder,s,false)
+        if s.source.is_none() { save_place(mut recorder,s,false) }
         let open={
             let into: [ui.engine.HostEvent]=std.buf.slice_mut<ui.engine.HostEvent>(mut ev,0,64)
             sh.poll_inputs_with(if s.playing { 4 } else if loading { 10 } else { 60 },mut into,mut w,mut s,text,studio_draw,studio_on)
         }
-        if !open { save_place(mut recorder,s,true);break }
+        if !open { if s.source.is_none() { save_place(mut recorder,s,true) };break }
     }
 }

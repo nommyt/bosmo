@@ -29,6 +29,7 @@ priv fn close_monitor(move m: Monitor) needs { Metal,Av } {
     let Monitor { device,canvas,left,right,.. }=move m
     retire(move left)
     retire(move right)
+    if canvas.panorama is .Some(panorama) {release_resource(panorama)}
     release_title(canvas.title)
     release_meter(canvas.meter)
     release_resource(canvas.layer)

@@ -25,7 +25,7 @@ pub extern service Writer {
     @target(os: "macos") fn allocate(allocator: Option<Handle>, pool: Handle, mut pixel: u64) -> i32 = "CVPixelBufferPoolCreatePixelBuffer"
     @target(os: "macos") fn delay(micros: u32) -> i32 = "usleep"
 
-    @target(os: "linux") fn open(path:std.ffi.CStr,w:u64,h:u64,num:u64,den:u64) -> Option<Handle> = "bosmo_writer"
+    @target(os: "linux") fn open(path:std.ffi.CStr,w:u64,h:u64,num:u64,den:u64,quality:u64) -> Option<Handle> = "bosmo_writer"
     @target(os: "linux") fn surface(writer:Handle) -> Handle = "bosmo_surface"
     @target(os: "linux") fn append(writer:Handle,index:u64) -> bool = "bosmo_append"
     @target(os: "linux") fn flush(writer:Handle,count:u64) -> bool = "bosmo_flush"
@@ -42,14 +42,14 @@ priv fn stamp(i: u64, r: Rate) -> Stamp {
     Stamp { value: i.to_i64() * r.den.to_i64(), scale: r.num.to_i32(), flags: 1, epoch: 0 }
 }
 
-priv fn setup(writer: Handle, w: u64, h: u64, rate: Rate) -> (Handle, Handle)
+priv fn setup(writer: Handle, w: u64, h: u64, rate: Rate,quality:u64) -> (Handle, Handle)
     needs { Writer, Av, Metal } fails { Issue } {
     let settings = Av.dict(Av.dict_type())
     Av.set(settings, ns(c"hvc1"), ns(c"AVVideoCodecKey"))
     set_int(settings, c"AVVideoWidthKey", w.to_u32())
     set_int(settings, c"AVVideoHeightKey", h.to_u32())
     let compression = Av.dict(Av.dict_type())
-    let bitrate = w.to_f64() * h.to_f64() * rate.num.to_f64() / rate.den.to_f64() * 0.33
+    let bitrate = w.to_f64() * h.to_f64() * rate.num.to_f64() / rate.den.to_f64() * (if quality==0 {0.16} else if quality==2 {0.5} else {0.33})
     set_int(compression, c"AverageBitRate", std.num.clamp(bitrate, 6000000.0, 240000000.0).to_u32())
     set_int(compression, c"ExpectedFrameRate", std.f32.round(rate.fps()).to_u32())
     Av.set(compression, ns(c"HEVC_Main10_AutoLevel"), ns(c"ProfileLevel"))
@@ -144,12 +144,12 @@ pub fn movie_render(project: Project, clip: Clip, start: u64, count: u64, file: 
 @derive(Copy)
 priv struct MovieSink { writer: Handle,input: Handle,adapter: Handle }
 
-priv fn start_writer(file: str,w: u64,h: u64,rate: Rate) -> MovieSink
+priv fn start_writer(file: str,w: u64,h: u64,rate: Rate,quality:u64=1) -> MovieSink
     needs { Av,Writer,Metal } fails { Issue } {
     if std.os.target() is .Linux {
         let result=provide { std.mem.Arena } {
             let p=std.ffi.CStr.from_str(file) catch { _ => fail .Output }
-            Writer.open(p,w,h,rate.num.to_u64(),rate.den.to_u64())
+            Writer.open(p,w,h,rate.num.to_u64(),rate.den.to_u64(),quality)
         }
         let .Some(writer)=result else { fail .Codec }
         return MovieSink {writer,input:Writer.surface(writer),adapter:writer}
@@ -159,7 +159,7 @@ priv fn start_writer(file: str,w: u64,h: u64,rate: Rate) -> MovieSink
         Av.url(Av.url_type(), ns(s))
     }
     let .Some(writer) = Writer.create(Writer.cls(),url,ns(c"public.mpeg-4"),.None) else { fail .Output }
-    let (input,adapter) = setup(writer,w,h,rate)?
+    let (input,adapter) = setup(writer,w,h,rate,quality)?
     if !Writer.start(writer) { fail .Output }
     errdefer { if Metal.status(writer) == 1 { Writer.cancel(writer) } }
     Writer.begin(writer, stamp(0,rate))

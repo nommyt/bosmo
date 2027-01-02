@@ -40,10 +40,10 @@ priv fn pick_clip(mut s:Studio,frame:u64) {
 }
 
 priv fn key_hit(s:Studio,scale:f32,x:f32,y:f32) -> Option<Pick> {
-    if y<37.0 || y>57.0 { return .None }
+    if y<34.0 || y>60.0 { return .None }
     let best:Option<Pick> = .None
     let view=visible(s)
-    let distance:f32=8.0
+    let distance:f32=13.0
     for i in 0..s.spans.len() {
         let span=s.spans[i]
         if x+distance<ruler_x(view,span.start,scale) || x-distance>ruler_x(view,span.end,scale) { continue }

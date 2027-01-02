@@ -128,11 +128,12 @@ test "timeline zoom holds the pointer and selects the same key at either scale" 
         w.input_with(mut s,.Wheel {x:670.0,y:776.0,dy:-50.0},studio_draw,studio_on)
         let view=visible(s)
         assert view.count<532 && view.start>0
-        assert ruler_frame(view,0.5)==266
+        assert view.start<=s.frame && s.frame<view.start+view.count
+        let px=30.0+ruler_x(view,266,1280.0/view.count.to_f32())
         assert s.frame==115 && s.timeline.revision==0 && s.preview.is_none()
         let _=w.step_with(s,mut sh,text,studio_draw)
-        w.input_with(mut s,.Down {x:670.0,y:776.0},studio_draw,studio_on)
-        w.input_with(mut s,.Up {x:670.0,y:776.0},studio_draw,studio_on)
+        w.input_with(mut s,.Down {x:px,y:776.0},studio_draw,studio_on)
+        w.input_with(mut s,.Up {x:px,y:776.0},studio_draw,studio_on)
         assert s.picked is .Some(Pick {index:1,source:.Some(284),..})
         assert s.frame==266 && current_view(s).pitch==26.0
         zoom_ruler(mut s,0.0,0.0,1.0)

@@ -106,10 +106,24 @@ def exercise(exe, root, desktop, audio):
     print(report)
     assert report["ok"] and report["decoded"] and report["frames"] == 10
     assert {s["codec_name"] for s in report["streams"]} == {"hevc", "aac"}
+    reel = root / "reel"
+    (reel / ".bosmo").mkdir(parents=True)
+    portrait = dict(timeline, output=dict(format=1, size=0, fps=60, quality=0))
+    (reel / ".bosmo/timeline.json").write_text(json.dumps(portrait))
+    short = reel / "short.mp4"
+    print(run(exe, "timeline", reel, "export", short))
+    verified = json.loads(run(exe, "timeline", reel, "verify", short, "--decode"))
+    print(verified)
+    assert verified["ok"] and verified["decoded"] and verified["frames"] == 20
+    stream = next(s for s in verified["streams"] if s["codec_type"] == "video")
+    assert (stream["width"], stream["height"], stream["avg_frame_rate"]) == (720, 1280, "60/1")
     if desktop:
         editor = root / "studio.png"
         run(exe, "studio", root, "4", "--headless-render", editor, "--frames", "1")
         assert editor.read_bytes().startswith(b"\x89PNG\r\n\x1a\n") and editor.stat().st_size > 10000
+        preview = reel / "preview.png"
+        run(exe, "studio", reel, "4", "--delivery", "--headless-render", preview, "--frames", "1")
+        assert preview.stat().st_size > 10000
     if audio:
         # Give the real libmpv transport room to seek in both directions
         # and replace the ducked mix during muted playback.

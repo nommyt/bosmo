@@ -1,0 +1,78 @@
+namespace bosmo
+
+// Boundaries use exclusive source ends. Keep the drag in the original
+// timeline coordinates until mouse-up, including for a ripple trim.
+@derive(Copy)
+priv struct Edge {
+    index:u64
+    left:bool
+    source:u64
+    at:f32
+}
+
+priv fn magnet(s:Studio,at:f32,scale:f32,ignore:u64) -> f32 {
+    if !s.snapping { return at }
+    let nearest=at
+    let distance=7.0/scale
+    let targets:Vec<u64>=[s.frame,total(s.spans)]
+    for span in s.spans { targets.push(span.start) }
+    for pin in s.pins { targets.push(pin.output) }
+    for target in targets {
+        if target==ignore { continue }
+        let gap=std.f32.abs(at-target.to_f32())
+        if gap<distance { distance=gap;nearest=target.to_f32() }
+    }
+    nearest
+}
+
+priv fn edge_hit(s:Studio,scale:f32,x:f32,y:f32) -> Option<Edge> {
+    if y<28.0 || y>66.0 { return .None }
+    let view=visible(s)
+    for i in 0..s.spans.len() {
+        let span=s.spans[i]
+        let a=ruler_x(view,span.start,scale)
+        let b=ruler_x(view,span.end-span.overlap,scale)
+        if x<a || x>b || b-a<6.0 { continue }
+        let left=x-a<b-x
+        if std.num.min(x-a,b-x)>std.num.min(10.0,(b-a)*0.35) { continue }
+        let e=s.timeline.clips[i].project.edit
+        return .Some(Edge {index:i,left,source:if left { e.start } else { e.end },
+            at:if left {span.start.to_f32()} else {(span.end-span.overlap).to_f32()}})
+    }
+    .None
+}
+
+priv fn trim_draft(s:Studio,original:Edge,dx:f32,scale:f32) -> Edge {
+    if std.f32.abs(dx)<2.0 { return original }
+    let i=original.index
+    let shot=s.timeline.clips[i]
+    let rate=s.timeline.rate
+    let span=s.spans[i]
+    let incoming=if i==0 { 0 } else { s.spans[i-1].overlap }
+    let room=(span.end-span.start-span.overlap-incoming-1).to_f64()
+    let pos=magnet(s,original.at+dx/scale,scale,original.at.to_u64())
+    let delta=std.f64.round((pos-original.at).to_f64())
+    let offset=if original.left { std.num.min(delta,room) } else { std.num.max(delta,-room) }
+    let time=shot.elapsed(original.source.to_f64())+offset*shot.rate.value()/rate.value()
+    let src=std.num.clamp(std.f64.round(shot.position(time)),0.0,shot.project.frames.to_f64()).to_u64()
+    let before=tick(shot,original.source,rate)
+    // Rounding a fast ramp can cross the last valid tick.
+    while src!=original.source {
+        let change=tick(shot,src,rate)-before
+        if (if original.left {change} else {-change})<=room { break }
+        if src<original.source {src+=1} else {src-=1}
+    }
+    Edge {index:i,left:original.left,source:src,at:original.at+(tick(shot,src,rate)-before).to_f32()}
+}
+
+priv fn handle(mut c:ui.canvas.Ctx,x:f32,d:f32,wide:f32,active:bool) {
+    let width=std.num.min(9.0,wide*0.32)
+    let color=if active {0xffb34a} else {0xd1e5ef}
+    stroke(mut c,x,29.0,x,65.0,2.0,color)
+    stroke(mut c,x,30.0,x+d*width,30.0,2.0,color)
+    stroke(mut c,x,64.0,x+d*width,64.0,2.0,color)
+    if wide>=28.0 {
+        stroke(mut c,x+d*3.5,39.0,x+d*3.5,55.0,6.0,0x14212d)
+        stroke(mut c,x+d*3.5,41.0,x+d*3.5,53.0,2.0,color)
+    }
+}

@@ -78,10 +78,10 @@ priv fn inspector(s: Studio,mut v: ui.View<Control>) {
         slider(mut v,2,"Roll",cam.roll,-180.0,180.0)
         slider(mut v,3,"Field of view",cam.fov,5.0,175.0)
         v.row("keyline",ui.Box { align:.Center,justify:.SpaceBetween }) { v =>
-            tool(mut v,"set",if std.os.target() is .Linux { "Set keyframe" } else { "◆   Set keyframe" },132.0,false,.Key)
+            tool(mut v,"auto-key",if s.auto_key {"Auto-key on"} else {"Auto-key off"},106.0,s.auto_key,.AutoKey)
             let count:u64=0
             for k in e.keys { if k.frame>=e.start && k.frame<e.end { count+=1 } }
-            v.text("count",if count==1 {"1 key"} else {"$count keys"},hint)
+            tool(mut v,"set",if count==0 {"Set keyframe"} else {"Set key  ·  $count"},124.0,s.preview.is_some(),.Key)
         }
         v.rect("border",ui.Box { h:.Fixed {pt:1.0},style:panel(mut v,0x363b43,0.0) })
         v.row("stabilizer",ui.Box {align:.Center,justify:.SpaceBetween}) { v =>
@@ -130,7 +130,8 @@ priv fn inspector(s: Studio,mut v: ui.View<Control>) {
 
 priv fn studio_draw(s: Studio,mut v: ui.View<Control>) {
     v.stack("window",ui.Box {w:.Fill,h:.Fill}) { v =>
-        studio_body(s,mut v)
+        if s.source is .Some(r) { source_panel(s,mut v,r) } else { studio_body(s,mut v) }
+        skim_panel(s,mut v)
         if s.popup is .Some(menu) { options(s,mut v,menu) }
     }
 }
@@ -148,7 +149,8 @@ priv fn studio_body(s: Studio,mut v: ui.View<Control>) {
     let movie=if std.os.target() is .Linux { s.movie } else { ui.ImageId.external(ui.ExternalSlot {raw:1u32}) }
     let width=std.num.max(80.0,vp.w-332.0)
     let height=std.num.max(80.0,vp.h-302.0)
-    let scale=std.num.min(width/w.to_f32(),height/h.to_f32())
+    let context=show_context(s) && !s.panorama.is_none()
+    let scale=std.num.min((if context {width*0.46} else {width})/w.to_f32(),height/h.to_f32())
     let size=ui.Size { w:w.to_f32()*scale,h:h.to_f32()*scale }
     v.col("studio",ui.Box { w:.Fill,h:.Fill,gap:12.0,pad:ui.Insets {top:6.0,bottom:16.0,left:16.0,right:16.0},style:panel(mut v,0x101216,0.0) }) { v =>
         if s.picked.is_some() {
@@ -194,7 +196,7 @@ priv fn studio_body(s: Studio,mut v: ui.View<Control>) {
             if s.exporting is .Some(rev) {
                 if vp.w>=1190.0 { v.text("revision","r$rev",subtle) }
                 tool(mut v,"stop-export",if s.stopping {"Stopping…"} else {"${s.progress}%   ·   Cancel"},116.0,false,.StopExport)
-            } else if n>0 { tool(mut v,"export",if std.os.target() is .Linux { "Export" } else { "Export   ↗" },116.0,true,.Export) }
+            } else if n>0 { tool(mut v,"export",if s.pane==5 {"Export MP4"} else {"Export…"},116.0,true,if s.pane==5 {.Export} else {.Pane {id:5}}) }
         }
         if n==0 && s.pane==1 && !s.folder.videos.is_empty() { contact_sheet(s,mut v) }
         else if n==0 {
@@ -220,20 +222,28 @@ priv fn studio_body(s: Studio,mut v: ui.View<Control>) {
                             tool(mut v,"fix","Relink OSV…",128.0,true,.Asset {kind:.Recording})
                         } else if s.selecting { tracking_view(s,mut v,size,movie) }
                         else {
-                            v.stack("picture",ui.Box {w:.Fixed {pt:size.w},h:.Fixed {pt:size.h}}) { v =>
-                                v.image("movie",size,movie)
-                                if s.target is .Some(mark) && s.show_target && s.pane==0 && mark.frame==s.frame {
-                                    v.canvas("target",size) {mut c,_ => draw_target(mut c,size,mark)}
+                            v.row("views",ui.Box {w:.Fill,align:.Center,justify:.Center,gap:18.0}) {v =>
+                                v.stack("picture",ui.Box {w:.Fixed {pt:size.w},h:.Fixed {pt:size.h}}) { v =>
+                                    v.image("movie",size,movie)
+                                    if t.output.format==1 && s.guides && !s.inspection.detail {
+                                        v.canvas("guides",size) {mut c,_ => reel_guides(mut c,size)}
+                                    }
+                                    if s.target is .Some(mark) && s.show_target && s.pane==0 && mark.frame==s.frame {
+                                        v.canvas("target",size) {mut c,_ => draw_target(mut c,size,mark)}
+                                    }
                                 }
+                                v.on_click(.Toggle)
+                                camera_pointer(s,mut v)
+                                if context { panorama_view(s,mut v,std.num.min(width-size.w-36.0,height*1.45)) }
                             }
-                            v.on_click(.Toggle)
-                            camera_pointer(s,mut v)
                         }
                     }
-                    v.row("transport",ui.Box {align:.Center,gap:9.0}) { v =>
+                    v.row("transport",ui.Box {align:.Center,gap:if vp.w<1100.0 {5.0} else {9.0}}) { v =>
                         v.text("now",code_time(s.frame,t.rate),clock)
                         v.text("of","/  ${code_time(n,t.rate)}",subtle)
-                        if s.has_audio && !s.menu {
+                        if s.preview.is_some() && !s.auto_key && !s.menu && !s.selecting && s.range_start.is_none() {
+                            tool(mut v,"draft","Save view as key",126.0,true,.Key)
+                        } else if s.has_audio && !s.menu {
                             let title=if s.muted { "Unmute" } else if s.mixing { "Mixing…" } else { "Mute" }
                             tool(mut v,"mute",title,68.0,false,.Mute)
                         }
@@ -254,11 +264,14 @@ priv fn studio_body(s: Studio,mut v: ui.View<Control>) {
                         v.space()
                         if s.inspection.mode!=0 || s.inspection.detail {
                             if !s.menu { tool(mut v,"restore","${inspection_title(s)}   ×",164.0,true,.Cancel) }
+                        } else if t.output.format==1 && !s.menu {
+                            tool(mut v,"guides","Guides",68.0,s.guides,.Guides)
+                            tool(mut v,"context","360°",54.0,s.surround,.Surround)
                         } else { v.text("resolution","$w × $h   ·   HEVC",subtle) }
                     }
                 }
                 if s.pane==0 { inspector(s,mut v) } else if s.pane==3 { color_panel(s,mut v) }
-                else if s.pane==4 { edit_panel(s,mut v) } else { folder_panel(s,mut v) }
+                else if s.pane==4 { edit_panel(s,mut v) } else if s.pane==5 { delivery_panel(s,mut v) } else { folder_panel(s,mut v) }
             }
             tracks(s,mut v)
         }
@@ -280,7 +293,10 @@ priv fn tracks(s: Studio,mut v: ui.View<Control>) {
         v.row("edit",ui.Box { gap:8.0,align:.Center }) { v =>
             v.text("timeline","Timeline",face(mut v,16.0,0xf5f7fa,ui.FACE_USER))
             let shots=if s.spans.len()==1 { "1 shot" } else { "${s.spans.len()} shots" }
-            if s.ghost is .Some(g) { v.text("move","Move to   ${code_time(g.at,t.rate)}",subtle) }
+            if s.edge is .Some(edge) {
+                v.text("trim","Trim   ${code_time(edge.source,t.clips[edge.index].rate)}",subtle)
+            }
+            else if s.ghost is .Some(g) { v.text("move","Move to   ${code_time(g.at,t.rate)}",subtle) }
             else if s.picked is .Some(p) {
                 let name=if p.source.is_some() {"Keyframe"} else {"Clip ${p.index+1}"}
                 v.text("selected","$name   ·   ${code_time(p.frame,t.rate)}",face(mut v,12.0,0xffc372,ui.FACE_SEMIBOLD))
@@ -292,6 +308,7 @@ priv fn tracks(s: Studio,mut v: ui.View<Control>) {
                 tool(mut v,"in","+",32.0,false,.Magnify {step:-1.0})
             }
             tool(mut v,"fit","Fit",40.0,false,.FitTimeline)
+            tool(mut v,"snap","Snap",54.0,s.snapping,.Snap)
             if s.picked.is_some() {
                 if picked_key(s) {
                     tool(mut v,"prev-key","‹ Key",60.0,false,.KeyStep {forward:false})
@@ -312,7 +329,7 @@ priv fn tracks(s: Studio,mut v: ui.View<Control>) {
             }
             tool(mut v,"split","Split",64.0,false,.Split)
             tool(mut v,"mark","+ Marker",84.0,false,.Mark)
-            if !picked_key(s) {
+            if !picked_key(s) && (v.vp().w>=1160.0 || s.picked.is_none()) {
                 tool(mut v,"left","Move left",82.0,false,.Shift {right:false})
                 tool(mut v,"right","Move right",92.0,false,.Shift {right:true})
             }
@@ -322,6 +339,8 @@ priv fn tracks(s: Studio,mut v: ui.View<Control>) {
                 v.text("tick$i",code_time(view.start+i*view.count/8,t.rate),face(mut v,11.0,0x909baa,ui.FACE_MONO))
             }
         }
+        v.stack("ruler-layers",ui.Box {w:.Fixed {pt:width},h:.Fixed {pt:90.0}}) {v =>
+        film_row(s,mut v,width,30.0,34.0)
         v.canvas("ruler",ui.Size {w:width,h:90.0}) { mut c,_ =>
             c.set_clip(ui.Rect {x:0.0,y:0.0,w:width,h:90.0})
             if view.count<n {
@@ -348,7 +367,7 @@ priv fn tracks(s: Studio,mut v: ui.View<Control>) {
                 let a=ruler_x(view,span.start,scale)
                 let b=ruler_x(view,span.end-span.overlap,scale)
                 let bg=if current==i { 0x42779b } else { 0x2c475b }
-                stroke(mut c,a+1.5,47.0,b-1.5,47.0,36.0,bg)
+                if s.tiles.is_empty() || b-a<22.0 { stroke(mut c,a+1.5,47.0,b-1.5,47.0,36.0,bg) }
                 let silent=!t.output.audio || !t.clips[i].has_audio || !t.clips[i].project.edit.audio || t.clips[i].volume==0.0
                 stroke(mut c,a+1.5,70.0,b-1.5,70.0,7.0,if silent { 0x34383e } else { 0x366b65 })
                 if current==i { stroke(mut c,a+1.5,29.0,b-1.5,29.0,2.0,0xaddbf9) }
@@ -373,10 +392,12 @@ priv fn tracks(s: Studio,mut v: ui.View<Control>) {
                     let x=ruler_x(view,frame,scale)
                     // Lines share the same draw batch as the blue clip strip.
                     // Filled triangles are painted underneath that batch.
-                    stroke(mut c,x-5.0,47.0,x,41.0,2.2,0xeef6ff)
-                    stroke(mut c,x,41.0,x+5.0,47.0,2.2,0xeef6ff)
-                    stroke(mut c,x+5.0,47.0,x,53.0,2.2,0xeef6ff)
-                    stroke(mut c,x,53.0,x-5.0,47.0,2.2,0xeef6ff)
+                    for side in [-1.0f32,1.0f32] {
+                        stroke(mut c,x-7.0,47.0,x,47.0+side*8.0,5.0,0x17202a)
+                        stroke(mut c,x,47.0+side*8.0,x+7.0,47.0,5.0,0x17202a)
+                        stroke(mut c,x-7.0,47.0,x,47.0+side*8.0,2.5,0xeef6ff)
+                        stroke(mut c,x,47.0+side*8.0,x+7.0,47.0,2.5,0xeef6ff)
+                    }
                 }
             }
             let rate=t.rate.value()
@@ -426,6 +447,20 @@ priv fn tracks(s: Studio,mut v: ui.View<Control>) {
                 stroke(mut c,a,29.0,a,65.0,2.5,0xffc46a)
                 stroke(mut c,b,29.0,b,65.0,2.5,0xffc46a)
             }
+            for j in 0..s.spans.len() {
+                let span=s.spans[j]
+                let a=ruler_x(view,span.start,scale)
+                let b=ruler_x(view,span.end-span.overlap,scale)
+                if b-a<6.0 || a>=width || b<=0.0 {continue}
+                let active=s.picked is .Some(pick) && pick.index==j && pick.source.is_none()
+                handle(mut c,a+1.0,1.0,b-a,active)
+                handle(mut c,b-1.0,-1.0,b-a,active)
+            }
+            if s.edge is .Some(edge) {
+                let x=std.num.clamp((edge.at-view.start.to_f32())*scale,1.0,width-1.0)
+                stroke(mut c,x,6.0,x,84.0,3.0,0xffb34a)
+                handle(mut c,x,if edge.left {1.0} else {-1.0},40.0,true)
+            }
             if s.drop_at is .Some(at) {
                 let at_frame=if at<s.spans.len() { s.spans[at].start } else { n }
                 let dx=std.num.clamp(ruler_x(view,at_frame,scale),2.0,width-2.0)
@@ -447,6 +482,7 @@ priv fn tracks(s: Studio,mut v: ui.View<Control>) {
                 }
             }
         }
+        }
         v.on_input { move e =>
             match e.kind {
                 .Wheel {dx,dy,precise} => {
@@ -461,7 +497,10 @@ priv fn tracks(s: Studio,mut v: ui.View<Control>) {
                 .Down {button:.Right,..} => .Send(.Point {x:e.x,y:e.y})
                 .Move | .Up {button:.Right} => if s.pointer.is_some() {
                     .Send(.Motion {x:e.x,y:e.y,width:e.rect.w,left:e.rect.x,top:e.rect.y,finish:e.kind is .Up})
-                } else { .Pass }
+                } else if e.kind is .Move && e.y>=28.0 && e.y<=65.0 {
+                    .Send(.Skim {frame:.Some(ruler_frame(view,e.x/e.rect.w))})
+                } else { .Send(.Skim {frame:.None}) }
+                .Leave => .Send(.Skim {frame:.None})
                 .Cancel => .Send(.Cancel)
                 _ => .Pass
             }

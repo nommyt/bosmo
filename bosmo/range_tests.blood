@@ -304,6 +304,6 @@ test "target brackets do not intercept playback or pan input on a tracked clip" 
             let _=w.step_with(s,mut sh,text,studio_draw)
             time+=50000000
         }
-        assert s.playing && s.pending.take() is .Some(.Key)
+        assert s.playing && s.pending.is_none() && s.preview.is_some()
     }
 }

@@ -1,0 +1,166 @@
+namespace bosmo
+
+// Sample each visible shot in output time, then seek the corresponding
+// source frame. Use the paired LRF when available. Work and texture slots
+// are bounded independently of recording length and timeline duration.
+priv const FILM_LIMIT:u64=32
+@derive(Copy)
+priv struct Tile { start:u64,end:u64,frame:u64,image:ui.ImageId=ui.ImageId.none() }
+
+priv struct Film {
+    start:u64=0
+    count:u64=0
+    revision:u64=0
+    root:str=""
+    source:bool=false
+    keys:Vec<str>=[]
+    next:u64=0
+    slots:Vec<ui.ImageId>=Vec.filled<ui.ImageId>(FILM_LIMIT,ui.ImageId.none())
+    hover:ui.ImageId=ui.ImageId.none()
+    changed:bool=false
+    retry_at:u64=0
+}
+
+priv fn film_tiles(s:Studio,view:Ruler) -> Vec<Tile> {
+    let list=Vec.new<Tile>()
+    for span in s.spans {
+        let a=std.num.max(view.start,span.start)
+        let b=std.num.min(view.start+view.count,span.end-span.overlap)
+        if b<=a || (b-a)*55<view.count { continue }
+        let count=std.num.min(b-a,std.num.max(1,((b-a)*20+view.count/2)/view.count))
+        for j in 0..count {
+            if list.len()==FILM_LIMIT { return list }
+            let start=a+(b-a)*j/count
+            let end=a+(b-a)*(j+1)/count
+            list.push(Tile {start,end,frame:(start+end)/2})
+        }
+    }
+    list
+}
+
+// A grade, keyframe or export change can bump the revision without
+// changing a single proxy sample. Keep the images and pending decodes.
+priv fn film_keys(s:Studio,tiles:[Tile]) -> Vec<str> {
+    let keys=Vec.new<str>()
+    for tile in tiles {
+        let i=shot_at(s.spans,tile.frame)
+        let shot=s.timeline.clips[i]
+        let f=shot.sample(tile.frame-s.spans[i].start,s.timeline.rate)
+        keys.push("${tile.start}-${tile.end}:${shot.rate.num}/${shot.rate.den}:$f:${shot.project.source}")
+    }
+    keys
+}
+
+priv fn start_tile(mut l:Loader,s:Studio,frame:u64) needs {std.sys.Process,std.sys.Fs}
+    fails {Issue,std.sys.IoError} {
+    let i=shot_at(s.spans,frame)
+    let shot=s.timeline.clips[i]
+    let f=shot.sample(frame-s.spans[i].start,s.timeline.rate)
+    let file=Medium {name:"",path:shot.project.source.clone(),osv:true,available:true,linked:false}
+    let child=start_cover(file,seconds(shot.rate,f)?)?
+    l.media=frame
+    l.started=std.perf.now_ns()
+    l.data.clear()
+    stop_cover(std.mem.replace(mut l.child,.Some(move child)))
+}
+
+priv fn film_step(mut film:Film,mut strip:Loader,mut hover:Loader,mut s:Studio,mut sh:ui.Window,headless:bool)
+    -> bool needs {std.sys.Fs,std.sys.Process,ui.WindowHost,std.sys.Stdio} {
+    let view=visible(s)
+    let now=std.perf.now_ns()
+    let wait:u64=if headless {8000000} else {0}
+    film.changed=false
+    let moved=film.count!=view.count || film.start!=view.start || film.root!=s.folder.root ||
+        film.source!=s.source.is_some() || s.tiles.len()!=film.keys.len()
+    if moved || film.revision!=s.timeline.revision {
+        let tiles=film_tiles(s,view)
+        let keys=film_keys(s,tiles)
+        film.revision=s.timeline.revision
+        stop_cover(hover.child.take())
+        s.skim_ready=.None
+        if moved || keys!=film.keys {
+            stop_cover(strip.child.take())
+            film.start=view.start
+            film.count=view.count
+            film.root=s.folder.root.clone()
+            film.source=s.source.is_some()
+            film.next=0
+            film.retry_at=now+70000000
+            film.keys=move keys
+            s.tiles=move tiles
+            film.changed=true
+        }
+    }
+    if view.count==0 {return false}
+    let busy=false
+    if s.skim is .Some(f) && f>=view.start && f<view.start+view.count && s.skim_ready!=s.skim {
+        busy=true
+        if hover.child.is_some() && hover.media!=f { stop_cover(hover.child.take()) }
+        if hover.child.is_none() && (headless || now>=s.skim_since+45000000) {
+            start_tile(mut hover,s,f) catch { std.sys.IoError {..} => {s.skim=.None;return true}, e => { std.sys.Stdio.eprintln("Skim: $e");s.skim=.None;return true } }
+        }
+        if hover.child.is_some() {
+            if collect_frame(mut hover,wait) {
+                let id=sh.replace_image(film.hover,hover.data.view_of(),THUMB_W,THUMB_H)
+                if !id.is_none() { film.hover=id;s.skim_image=id;s.skim_ready=.Some(f) }
+                else { s.skim=.None }
+                film.changed=true
+            } else if hover.child.is_none() { s.skim=.None }
+        }
+    } else if hover.child.is_some() { stop_cover(hover.child.take()) }
+    if strip.child.is_some() && collect_frame(mut strip,wait) {
+        let j=film.next-1
+        let id=sh.replace_image(film.slots[j],strip.data.view_of(),THUMB_W,THUMB_H)
+        if !id.is_none() {
+            film.slots[j]=id
+            s.tiles[j].image=id
+            film.changed=true
+        }
+    }
+    if film.next<s.tiles.len() && strip.child.is_none() && (!s.playing || headless) {
+        if !headless && now<film.retry_at {return true}
+        let f=s.tiles[film.next].frame
+        film.next+=1
+        start_tile(mut strip,s,f) catch { std.sys.IoError {..} => return true, e => {std.sys.Stdio.eprintln("Filmstrip: $e");return true} }
+    }
+    busy || strip.child.is_some()
+}
+
+priv fn film_row(s:Studio,mut v:ui.View<Control>,width:f32,top:f32,height:f32) {
+    if s.tiles.is_empty() {return}
+    let view=visible(s)
+    let scale=width/view.count.to_f32()
+    v.row("film",ui.Box {w:.Fixed {pt:width},h:.Fixed {pt:top+height},pad:ui.Insets {top}}) {v =>
+        let x:f32=0.0
+        for j in 0..s.tiles.len() {
+            let tile=s.tiles[j]
+            let a=ruler_x(view,tile.start,scale)
+            let b=ruler_x(view,tile.end,scale)
+            if a>x { v.spacer("gap$j",.Fixed {pt:a-x},.Fixed {pt:height}) }
+            if tile.image.is_none() {
+                v.rect("pending$j",ui.Box {w:.Fixed {pt:b-a},h:.Fixed {pt:height},style:panel(mut v,0x2c475b,0.0)})
+            } else { v.image("tile$j",ui.Size {w:b-a,h:height},tile.image) }
+            x=b
+        }
+    }
+}
+
+priv fn skim_panel(s:Studio,mut v:ui.View<Control>) {
+    let .Some(f)=s.skim else {return}
+    let view=visible(s)
+    if f<view.start || f>=view.start+view.count || s.edge.is_some() || s.ghost.is_some() {return}
+    let vp=v.vp()
+    let x=std.num.clamp(32.0+ruler_x(view,f,(vp.w-64.0)/view.count.to_f32())-102.0,20.0,vp.w-224.0)
+    let y=vp.h-315.0
+    let image=if s.skim_ready==s.skim {s.skim_image} else {
+        for tile in s.tiles {if tile.start<=f && f<tile.end {break tile.image}} else {ui.ImageId.none()}
+    }
+    if image.is_none() {return}
+    v.col("skim-position",ui.Box {pad:ui.Insets {left:x,top:y},w:.Fill,h:.Fill}) {v =>
+        v.col("skim",ui.Box {w:.Fixed {pt:204.0},h:.Fixed {pt:141.0},pad:ui.Insets.all(6.0),
+            gap:4.0,align:.Center,style:panel(mut v,0x252b34,7.0)}) {v =>
+            v.image("frame",ui.Size {w:192.0,h:108.0},image)
+            v.text("time",code_time(f,s.timeline.rate),face(mut v,12.0,0xffc474,ui.FACE_TABULAR_MONO))
+        }
+    }
+}

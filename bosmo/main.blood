@@ -59,6 +59,7 @@ priv fn run(args: Vec<str>) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process
         (command=="mix-stdin" && args.len()==2) ||
         (command=="monitor-stdin" && (args.len()==2 || args.len()==3)) {
         let t=std.json.decode<Timeline>(batch_input("-")?) catch { _ => fail .Project }
+        if command=="render-stdin" { delivery_clock(mut t)? }
         let spans=t.plan()?
         if spans.is_empty() { fail .Frame }
         if command!="render-stdin" {
@@ -304,7 +305,7 @@ pub fn main() -> u8 {
             }
         }
         if args.len()==1 && args[0]=="--version" {
-            std.sys.Stdio.eprintln("Bosmo 0.2.10")
+            std.sys.Stdio.eprintln("Bosmo 0.2.11")
             return 0
         }
         if args.is_empty() || args[0] == "--help" {
@@ -342,7 +343,7 @@ pub fn main() -> u8 {
             bosmo compare ROSMO_BIN BOSMO_BIN INPUT.rosmo
             bosmo cadence RENDER.mp4
             bosmo studio --projects
-            bosmo studio [DIR [FRAME] [--cut|--sound|--titles|--fx|--color|--rgb|--seam-map|--fixed-view|--gyro-bypass|--before-match] [--before-color] [--detail X_PERCENT Y_PERCENT] [--measure COUNT|--realtime COUNT] [--headless-render VIEW.png]]
+            bosmo studio [DIR [FRAME] [--source INDEX|--delivery] [--skim FRAME] [--cut|--sound|--titles|--fx|--color|--rgb|--seam-map|--fixed-view|--gyro-bypass|--before-match] [--before-color] [--detail X_PERCENT Y_PERCENT] [--measure COUNT|--realtime COUNT] [--headless-render VIEW.png]]
             bosmo scopes PROJECT.bosmo SOURCE_FRAME [X Y WIDTH HEIGHT]
             bosmo timeline DIR scopes OUTPUT_FRAME [X Y WIDTH HEIGHT]
             bosmo project create NAME [PARENT]

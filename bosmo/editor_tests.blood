@@ -1,0 +1,154 @@
+namespace bosmo
+
+test "source marks include the displayed Out frame without changing the edit" {
+    provide {ui.WindowHost} {
+        let s=demo_studio()?
+        s.source=.Some(SourceRange {media:0,at:2,end:532})
+        let w=ui.Scene.open<Control>(512,1344.0,848.0)
+        w.prefer(.Instant)
+        let sh=ui.Window.headless(.Dark)
+        let text=ui.OutlineText {}
+        let _=w.step_with(s,mut sh,text,studio_draw)
+        w.input_with(mut s,.Key {key:.Char {ch:105u32},mods:ui.Mods {}},studio_draw,studio_on)
+        seek(mut s,155)
+        w.input_with(mut s,.Key {key:.Char {ch:111u32},mods:ui.Mods {}},studio_draw,studio_on)
+        assert s.source is .Some(SourceRange {start:115,end:156,..})
+        w.input_with(mut s,.Key {key:.Space,mods:ui.Mods {}},studio_draw,studio_on)
+        assert s.playing && s.frame==115
+        w.input_with(mut s,.Key {key:.Right,mods:ui.Mods {}},studio_draw,studio_on)
+        assert !s.playing && s.frame==116
+        assert source_input(mut s,.SourceReset)
+        assert s.source is .Some(SourceRange {start:0,end:532,..})
+        w.input_with(mut s,.Key {key:.Escape,mods:ui.Mods {}},studio_draw,studio_on)
+        assert s.pending is .Some(.SourceDone {add:false}) && s.timeline.revision==0
+    }
+}
+
+test "real recording opens read only and adding a range and trimming are independent undo steps" {
+    provide {std.sys.Host} {
+        let empty=Studio {name:"Test",spans:[],timeline:Timeline {},pins:[],frame:0}
+        let invalid:Option<Studio> = try source_view(empty,0,0)
+        assert invalid.is_none()
+        if std.sys.Env.var("BOSMO_TEST_TIMELINE") is .Some(base) {
+            let t=open_sequence("$base/.bosmo/timeline.json")?
+            let tmp=std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let dir=tmp.path()
+            let file=Medium {path:t.clips[0].project.source.clone(),name:"Test.OSV",osv:true,available:true,linked:true}
+            let s=Studio {folder:Folder {root:dir.clone(),videos:[file]},name:"Test",spans:[],timeline:Timeline {},pins:[],frame:0}
+            let preview=source_view(s,0,0)?
+            assert preview.source is .Some(SourceRange {start:0,..})
+            assert total(preview.spans)==t.clips[0].project.frames
+            assert !std.sys.Fs.exists("$dir/.bosmo/timeline.json")?
+            studio_action(mut s,dir,.AddRange {media:0,at:0,start:10,end:49})?
+            assert total(s.spans)==39 && s.timeline.revision==1
+            studio_action(mut s,dir,.EdgeDrag {edge:Edge {index:0,left:false,source:42,at:32.0},finish:true})?
+            assert total(s.spans)==32 && s.frame==31
+            studio_action(mut s,dir,.Undo)?
+            assert total(s.spans)==39
+            studio_action(mut s,dir,.AddRange {media:0,at:1,start:0,end:500})?
+            assert visible(s).count==39 && s.frame==39
+        }
+    }
+}
+
+test "filmstrip hover leaves playback alone and trim drag saves only on release" {
+    provide {ui.WindowHost,std.sys.Host} {
+        let s=demo_studio()?
+        s.tiles=film_tiles(s,visible(s))
+        assert !s.tiles.is_empty() && s.tiles.len()<=FILM_LIMIT
+        let keys=film_keys(s,s.tiles)
+        s.timeline.output.format=2
+        assert keys==film_keys(s,s.tiles)
+        let w=ui.Scene.open<Control>(512,1344.0,848.0)
+        w.prefer(.Instant)
+        let sh=ui.Window.headless(.Dark)
+        let text=ui.OutlineText {}
+        let _=w.step_with(s,mut sh,text,studio_draw)
+        w.input_with(mut s,.Move {x:400.0,y:776.0},studio_draw,studio_on)
+        assert s.skim.is_some() && s.frame==115 && s.pending.is_none()
+        w.input_with(mut s,.Down {x:35.0,y:776.0},studio_draw,studio_on)
+        w.input_with(mut s,.Move {x:83.0,y:776.0},studio_draw,studio_on)
+        assert s.edge is .Some(Edge {left:true,source:30,..}) && s.pending.is_none()
+        assert s.timeline.clips[0].project.edit.start==10 && s.skim.is_none()
+        w.input_with(mut s,.Up {x:83.0,y:776.0},studio_draw,studio_on)
+        let .Some(commit)=s.pending.take() else {fail Issue.Frame}
+        assert commit is .EdgeDrag {finish:true,..} && s.edge.is_none()
+        try_button(mut s,commit)?
+        assert s.timeline.clips[0].project.edit.start==30 && total(s.spans)==512
+        assert keys!=film_keys(s,s.tiles)
+    }
+}
+
+test "trim and snap honor source limits, dissolves, speed and nearby key targets" {
+    let s=demo_studio()?
+    let .Some(right)=edge_hit(s,2.0,220.0,45.0) else {fail Issue.Frame}
+    assert !right.left && right.index==0
+    assert trim_draft(s,right,-800.0,2.0).source==19
+    assert trim_draft(s,right,1200.0,2.0).source==620
+    assert trim_draft(s,right,4.0,2.0).source==133
+    s.snapping=false
+    assert trim_draft(s,right,4.0,2.0).source==132
+    s.timeline.clips[0].project.edit.keys=[Key {frame:60,view:Camera {}},Key {frame:63,view:Camera {}}]
+    assert key_hit(s,2.0,89.0,35.0) is .Some(Pick {source:.Some(60),..})
+    assert key_hit(s,2.0,104.0,45.0) is .Some(Pick {source:.Some(63),..})
+    s.timeline.clips[0].speed=2.0
+    s.spans=s.timeline.plan()?
+    let .Some(left)=edge_hit(s,2.0,5.0,45.0) else {fail Issue.Frame}
+    assert trim_draft(s,left,20.0,2.0).source==30
+    assert trim_draft(s,left,-80.0,2.0).source==0
+    s.frame=2
+    for i in 0..4 {
+        zoom_ruler(mut s,1.0,-1.0,0.0)
+        let view=visible(s)
+        assert view.start<=s.frame && view.start+view.count>s.frame
+    }
+}
+
+test "camera scouting starts with Auto-key off and manual key uses the draft" {
+    provide {ui.WindowHost,std.sys.Host} {
+        let s=demo_studio()?
+        assert !s.auto_key
+        let w=ui.Scene.open<Control>(512,1344.0,848.0)
+        w.prefer(.Instant)
+        let sh=ui.Window.headless(.Dark)
+        let text=ui.OutlineText {}
+        let _=w.step_with(s,mut sh,text,studio_draw)
+        w.input_with(mut s,.Wheel {x:300.0,y:265.0,dy:-50.0},studio_draw,studio_on)
+        assert s.preview.is_some() && s.zoom_deadline==0
+        let when:u64=5000000
+        for k in [ui.engine.EV_DOWN,ui.engine.EV_MOVE,ui.engine.EV_UP] {
+            let ev=ui.engine.HostEvent {kind:k,mods:1u32<<ui.engine.BUTTON_SHIFT,
+                a:if k==ui.engine.EV_DOWN {4800} else {6400},b:4240,t_ns:when}
+            assert sh.route_event_with(ev,mut w,mut s,studio_draw,studio_on)
+            let _=w.step_with(s,mut sh,text,studio_draw)
+            when+=20000000
+        }
+        let yaw=current_view(s).yaw
+        assert yaw < -10.0 && s.pending.is_none() && s.timeline.revision==0
+        try_button(mut s,.Key)?
+        assert s.timeline.clips[1].project.edit.keys[0].view.yaw==yaw
+    }
+}
+
+test "portrait presets scale the export clock and preserve the editing clock" {
+    provide {std.sys.Host} {
+        let s=demo_studio()?
+        s.timeline.captions=[Caption {start:12,end:60,text:"Intro"}]
+        assert !show_context(s)
+        try_button(mut s,.Preset {format:1,size:1,fps:60,quality:2})?
+        assert show_context(s) && s.guides && s.timeline.output.quality==.Some(2u64)
+        s.surround=false
+        assert !show_context(s)
+        let t=s.timeline.clone()
+        delivery_clock(mut t)?
+        assert t.rate.num==60 && t.rate.den==1 && t.output.fps.is_none()
+        assert t.captions[0].start==24 && t.captions[0].end==120
+        assert t.clips[0].join.frames==16 && t.clips[1].project.edit.start==130
+        assert s.timeline.rate.num==30000 && s.timeline.clips[0].join.frames==8
+        try_button(mut s,.Fps {value:0})?
+        try_button(mut s,.Quality {id:1})?
+        assert s.timeline.output.fps.is_none() && s.timeline.output.quality.is_none()
+        assert !valid_fps(1000)
+    }
+}
