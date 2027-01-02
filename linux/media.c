@@ -269,8 +269,9 @@ static void close_writer(void *ptr) {
     free(w);
 }
 
-static bool encoder(Writer *w, int width, int height, AVRational rate, bool nvenc, uint64_t quality) {
-    const AVCodec *codec = avcodec_find_encoder_by_name(nvenc ? "hevc_nvenc" : "libx265");
+static bool encoder(Writer *w, int width, int height, AVRational rate, bool nvenc, uint64_t quality, bool h264) {
+    const AVCodec *codec = avcodec_find_encoder_by_name(h264 ? (nvenc ? "h264_nvenc" : "libx264")
+                                                             : (nvenc ? "hevc_nvenc" : "libx265"));
     avcodec_free_context(&w->codec);
     if (!codec || !(w->codec = avcodec_alloc_context3(codec)))
         return false;
@@ -279,22 +280,24 @@ static bool encoder(Writer *w, int width, int height, AVRational rate, bool nven
     c->height = height;
     c->framerate = rate;
     c->time_base = av_inv_q(rate);
-    c->pix_fmt = nvenc ? AV_PIX_FMT_P010LE : AV_PIX_FMT_YUV420P10LE;
+    c->pix_fmt = h264 ? (nvenc ? AV_PIX_FMT_NV12 : AV_PIX_FMT_YUV420P)
+                      : (nvenc ? AV_PIX_FMT_P010LE : AV_PIX_FMT_YUV420P10LE);
     c->color_range = AVCOL_RANGE_MPEG;
     c->color_primaries = AVCOL_PRI_BT709;
     c->color_trc = AVCOL_TRC_BT709;
     c->colorspace = AVCOL_SPC_BT709;
     c->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
     c->gop_size = lrint(2 * av_q2d(rate));
-    c->codec_tag = MKTAG('h', 'v', 'c', '1');
-    av_opt_set(c->priv_data, "profile", "main10", 0);
+    c->codec_tag = h264 ? MKTAG('a', 'v', 'c', '1') : MKTAG('h', 'v', 'c', '1');
+    av_opt_set(c->priv_data, "profile", h264 ? "high" : "main10", 0);
     av_opt_set(c->priv_data, "preset", nvenc ? "p5" : "fast", 0);
     if (nvenc) {
         double bits = quality == 0 ? 0.16 : quality == 2 ? 0.50 : 0.33;
         c->bit_rate = av_clip64(width * height * av_q2d(rate) * bits, 6000000, 240000000);
     } else {
         av_opt_set(c->priv_data, "crf", quality == 0 ? "23" : quality == 2 ? "14" : "17", 0);
-        av_opt_set(c->priv_data, "x265-params", "log-level=error", 0);
+        if (!h264)
+            av_opt_set(c->priv_data, "x265-params", "log-level=error", 0);
     }
     if (avcodec_open2(c, codec, NULL) < 0)
         return false;
@@ -304,7 +307,7 @@ static bool encoder(Writer *w, int width, int height, AVRational rate, bool nven
 }
 
 Writer *bosmo_writer(const char *path, uint64_t width, uint64_t height, uint64_t num, uint64_t den,
-                     uint64_t quality) {
+                     uint64_t quality, bool h264) {
     pthread_once(&logs, init_logging);
     if (!num || !den || num > INT_MAX || den > INT_MAX || !width || !height || width > 8192 ||
         height > 8192 || ((width | height) & 1))
@@ -315,8 +318,8 @@ Writer *bosmo_writer(const char *path, uint64_t width, uint64_t height, uint64_t
     w->base.destroy = close_writer;
     AVRational rate = {num, den};
     bool nvenc = bosmo_nvidia();
-    if (!encoder(w, width, height, rate, nvenc, quality) &&
-        !(nvenc && bosmo_auto() && encoder(w, width, height, rate, false, quality)))
+    if (!encoder(w, width, height, rate, nvenc, quality, h264) &&
+        !(nvenc && bosmo_auto() && encoder(w, width, height, rate, false, quality, h264)))
         goto fail;
     if (avformat_alloc_output_context2(&w->file, NULL, "mp4", path) < 0)
         goto fail;

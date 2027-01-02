@@ -20,7 +20,18 @@ priv fn cut_tools(s:Studio,mut v:ui.View<Control>,hint:ui.StyleId) {
     let out=s.timeline.output
     let edit=Edit { start:0,end:1,size:out.size,format:out.format }
     let (w,h)=edit.dimensions(false)
-    v.text("delivery","EXPORT    $w × $h    ·    HEVC",hint)
+    let rate=export_rate(s.timeline)
+    let frames=shot.duration(rate)
+    let e=shot.project.edit
+    v.text("slip","SLIP    ·    $frames FRAMES AT ${short_fps(rate)} FPS",hint)
+    v.text("bounds","${code_time(e.start,shot.rate)}   –   ${code_time(e.end-1,shot.rate)}",hint)
+    v.row("slips",ui.Box {gap:6.0}) {v =>
+        for delta in [-10i64,-1i64,1i64,10i64] {
+            tool(mut v,"shift$delta",if delta>0 {"+$delta"} else {"$delta"},54.0,false,.Slip {delta})
+        }
+    }
+    tool(mut v,"keys",if s.move_keys {"Move camera keys with slip"} else {"Keep keys on source frames"},234.0,s.move_keys,.MoveKeys)
+    v.text("delivery","EXPORT    $w × $h",hint)
     v.row("size",ui.Box {gap:6.0}) { v =>
         let ids:Vec<u64>=[0,1,3,2]
         for id in ids {
@@ -76,12 +87,35 @@ priv fn cut_tools(s:Studio,mut v:ui.View<Control>,hint:ui.StyleId) {
 }
 
 priv fn sound_tools(s:Studio,mut v:ui.View<Control>,hint:ui.StyleId) {
-    let (i,_)=cursor(s)
+    let (i,local)=cursor(s)
     let gain=s.timeline.clips[i].volume
     let audible=s.timeline.output.audio
     tool(mut v,"sound",if audible { "Export with audio" } else { "Silent export" },234.0,audible,.MixOutput)
     if s.timeline.clips[i].has_audio {
         step_row(mut v,"gain","Camera    ${gain.to_u64()}%",.Gain {value:gain-5.0},.Gain {value:gain+5.0})
+        let shot=s.timeline.clips[i]
+        let mic=shot.mic ?? Mic {}
+        let source=camera_track(shot)
+        v.canvas("camera-wave",ui.Size {w:234.0,h:24.0}) {mut c,_ =>
+            stroke(mut c,0.0,12.0,234.0,12.0,22.0,0x12171f)
+            if wave_matches(s.camera_wave,source) {
+                let art=RulerArt {}
+                wave_lines(mut art,s.camera_wave,0.0,234.0,12.0,234.0,2.34/source.duration.to_f32(),
+                    if gain==0.0 {0x8290a2} else {0x79f2cd})
+                paint_ruler_page(art,mut c,0)
+                let x=234.0*(local-shot.project.edit.start).to_f32()/(shot.project.edit.end-shot.project.edit.start).to_f32()
+                stroke(mut c,x,1.0,x,23.0,1.5,0xffb34a)
+            }
+        }
+        let wind=mic
+        wind.wind=!mic.wind
+        let edges=mic
+        let fade=if mic.in_ms==0 && mic.out_ms==0 {10} else {0}
+        edges.in_ms=fade;edges.out_ms=fade
+        v.row("mic",ui.Box {gap:6.0}) {v =>
+            tool(mut v,"wind","Wind filter",114.0,mic.wind,.MicEdit {settings:wind})
+            tool(mut v,"fades","10 ms fades",114.0,fade==0,.MicEdit {settings:edges})
+        }
     } else { v.text("noMic","No camera audio",hint) }
     let tracks=s.timeline.music
     let n=tracks.len()
@@ -98,6 +132,12 @@ priv fn sound_tools(s:Studio,mut v:ui.View<Control>,hint:ui.StyleId) {
         tool(mut v,"next","›",36.0,false,.Lane {id:(j+1)%n})
     }
     v.text("song",brief(name,27),face(mut v,14.0,0xe5eaf1,ui.FACE_SEMIBOLD))
+    v.row("monitor",ui.Box {gap:6.0}) {v =>
+        tool(mut v,"mute",if m.muted {"Unmute"} else {"Mute"},64.0,m.muted,.Music {action:.Mute})
+        tool(mut v,"solo","Solo",58.0,m.solo ?? false,.Music {action:.Solo})
+        tool(mut v,"wind","Wind filter",100.0,m.wind ?? false,.Music {action:.Wind})
+    }
+    beat_tools(s,mut v)
     v.row("role",ui.Box {gap:6.0}) { v =>
         tool(mut v,"bed","Music",74.0,bed(m),.Music {action:.Bed})
         tool(mut v,"voice","Voice",74.0,m.role=="voice",.Music {action:.Voice})
@@ -117,7 +157,6 @@ priv fn sound_tools(s:Studio,mut v:ui.View<Control>,hint:ui.StyleId) {
         tool(mut v,"right","Trim end",114.0,false,.Music {action:.TrimEnd})
     }
     v.row("mix",ui.Box {gap:6.0}) { v =>
-        tool(mut v,"mute",if m.muted {"Unmute"} else {"Mute"},114.0,m.muted,.Music {action:.Mute})
         tool(mut v,"remove","Remove",114.0,false,.Music {action:.Remove})
     }
 }

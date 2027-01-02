@@ -107,7 +107,8 @@ test "before match shows uncorrected pixels and leaves the current preview and o
         if std.sys.Env.var("BOSMO_TEST_TIMELINE") is .Some(root) {
             let t=open_sequence("$root/.bosmo/timeline.json")?
             let n=total(t.plan()?)
-            let f=std.num.min(495,n-1)
+            // Both reference renders below explicitly open shot zero.
+            let f=std.num.min(495,t.clips[0].duration(t.rate)-1)
             let shot=t.clips[0].project.edit.clone()
             shot.flow=true
             shot.level=4

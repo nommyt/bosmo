@@ -1,0 +1,87 @@
+namespace bosmo
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SelectRange {
+    pub source:str
+    pub start:u64
+    pub end:u64
+    pub name:str=""
+}
+
+@derive(std.Json,Copy)
+@std.Json(deny_unknown_fields)
+pub struct BeatGrid {
+    pub bpm:f64
+    pub offset:f64=0.0
+}
+
+@derive(std.Json,Copy)
+@std.Json(deny_unknown_fields)
+pub struct Mic {
+    pub wind:bool=false
+    pub in_ms:u64=0
+    pub out_ms:u64=0
+}
+
+priv fn moved_boundary(f:u64,delta:i64,limit:u64) -> u64 fails {Issue} {
+    if delta< -2000000 || delta>2000000 { fail .Frame }
+    let next=f.to_i64()+delta
+    if next<0 || next>limit.to_i64() { fail .Frame }
+    next.to_u64()
+}
+
+// Preserve the rounding phase as well as the source length. In particular,
+// 60 source frames at 29.97 must not gain a frame when exported at 30.
+priv fn slip_shot(mut s:Shot,delta:i64,keys:bool) fails {Issue} {
+    let n=s.project.frames
+    let e=s.project.edit.clone()
+    e.start=moved_boundary(e.start,delta,n)?
+    e.end=moved_boundary(e.end,delta,n)?
+    if keys {
+        for i in 0..e.keys.len() {
+            e.keys[i].frame=moved_boundary(e.keys[i].frame,delta,n-1)?
+        }
+    }
+    let curve=s.curve.clone()
+    for i in 0..curve.len() {
+        curve[i].frame=moved_boundary(curve[i].frame,delta,n)?
+    }
+    if curve.is_empty() {
+        let phase=(s.phase ?? 0)+delta
+        s.phase=if phase==0 {.None} else {.Some(phase)}
+    }
+    s.curve=move curve
+    s.project.edit=move e
+}
+
+priv fn select_op(mut t:Timeline,root:str,op:std.json.Cursor,kind:str)
+    needs {std.sys.Fs} fails {Issue,std.sys.IoError,std.json.Bad} {
+    if kind=="save_range" {
+        fields(op,"source start end name")?
+        let path=source_file(root,op.field("source")?.as_str()?)?
+        let a=op.field("start")?.as_u64()?
+        let b=op.field("end")?.as_u64()?
+        if a>=b || b>open_osv(path)?.video.frames || t.ranges.len()>=512 { fail .Frame }
+        t.ranges.push(SelectRange {source:path,start:a,end:b,name:op.opt_str("name")? ?? ""})
+        return
+    }
+    let j=op.field("range")?.as_u64()?
+    if j>=t.ranges.len() { fail .Frame }
+    if kind=="remove_range" {
+        fields(op,"range")?
+        let _=t.ranges.remove(j) catch { _ => fail .Frame }
+    } else if kind=="move_range" {
+        fields(op,"range to")?
+        let to=op.field("to")?.as_u64()?
+        if to>=t.ranges.len() { fail .Frame }
+        let r=t.ranges.remove(j) catch { _ => fail .Frame }
+        t.ranges.insert(to,move r) catch { _ => fail .Frame }
+    } else {
+        fields(op,"range index")?
+        let r=t.ranges[j]
+        let data="{\"source\":${std.json.encode(r.source)},\"start\":${r.start},\"end\":${r.end}}"
+        let shot=new_shot(root,std.json.Cursor.new(data),t.lens_trims)?
+        t.add(op.u64_or("index",t.clips.len())?,move shot)?
+    }
+}

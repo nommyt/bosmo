@@ -58,6 +58,7 @@ priv fn ruler_art(s:Studio,width:f32) -> RulerArt {
     let scale=width/view.count.to_f32()
     let t=s.timeline
     let c=RulerArt {}
+    let solo=soloing(t)
     let diamonds=Vec.new<f32>()
     if view.count<n {
         let a=width*view.start.to_f32()/n.to_f32()
@@ -84,7 +85,7 @@ priv fn ruler_art(s:Studio,width:f32) -> RulerArt {
         let b=ruler_x(view,span.end-span.overlap,scale)
         let bg=if current==i { 0x42779b } else { 0x2c475b }
         if s.tiles.is_empty() || b-a<22.0 { ruler_line(mut c,a+1.5,47.0,b-1.5,47.0,36.0,bg) }
-        let silent=!t.output.audio || !t.clips[i].has_audio || !t.clips[i].project.edit.audio || t.clips[i].volume==0.0
+        let silent=solo || !t.output.audio || !t.clips[i].has_audio || !t.clips[i].project.edit.audio || t.clips[i].volume==0.0
         ruler_line(mut c,a+1.5,70.0,b-1.5,70.0,7.0,if silent { 0x34383e } else { 0x366b65 })
         if current==i { ruler_line(mut c,a+1.5,29.0,b-1.5,29.0,2.0,0xaddbf9) }
         if t.output.format!=3 {
@@ -116,27 +117,33 @@ priv fn ruler_art(s:Studio,width:f32) -> RulerArt {
     }
     let rate=t.rate.value()
     let selected=std.num.min(s.lane,t.music.len())
-    for turn in 0..t.music.len() {
-        let j=(selected+turn+1)%t.music.len()
+    for j in first_lane(s)..last_lane(s) {
+        let y=lane_y(s,j)
         let m=t.music[j]
         let a=(m.start*rate-view.start.to_f64()).to_f32()*scale
         let b=if m.duration>0.0 {((m.start+m.duration)*rate-view.start.to_f64()).to_f32()*scale}
             else {ruler_x(view,n,scale)}
         if a>=width || b<=0.0 { continue }
-        let color=if m.muted || !t.output.audio || m.volume==0.0 { 0x414956 } else if j==selected { 0x54c9af } else { 0x338476 }
-        ruler_line(mut c,a,82.0,b,82.0,10.0,color)
-        if j==selected && bed(m) && !m.muted && m.volume>0.0 && s.pane==4 && s.section==1 && !s.reduction.is_empty() {
+        let muted=silenced(m,solo) || !t.output.audio
+        let color=if muted { 0x333a44 } else if j==selected { 0x22655d } else { 0x233e58 }
+        ruler_line(mut c,a,y,b,y,18.0,color)
+        let ink=if muted {0x717887} else if j==selected {0x79f2cd} else {0x80bcf0}
+        if j<s.waves.len() && wave_matches(s.waves[j],m) {
+            wave_lines(mut c,s.waves[j],a,b,y,width,scale*rate.to_f32()/100.0,ink)
+        }
+        if j==selected {ruler_line(mut c,a,y-9.0,b,y-9.0,1.0,ink)}
+        if j==selected && bed(m) && !muted && s.pane==4 && s.section==1 && !s.reduction.is_empty() {
             draw_duck_curve(mut c,s,width,a,b)
         }
-        if m.fade_in>0.0 { ruler_line(mut c,a,86.0,std.num.min(b,a+(m.fade_in*rate).to_f32()*scale),78.0,1.0,0xc0efe7) }
+        if m.fade_in>0.0 { ruler_line(mut c,a,y+8.0,std.num.min(b,a+(m.fade_in*rate).to_f32()*scale),y-8.0,1.0,0xc0efe7) }
         if m.fade_out>0.0 {
             let start=b-(m.fade_out*rate).to_f32()*scale
-            if start<b { ruler_line(mut c,start,78.0,b,86.0,1.0,0xc0efe7) }
+            if start<b { ruler_line(mut c,start,y-8.0,b,y+8.0,1.0,0xc0efe7) }
         }
     }
     if s.ghost is .Some(g) {
         let x=ruler_x(view,g.at,scale)
-        let y:f32=match g.kind { .Key=>47.0,.Sound=>82.0,.Title=>19.0 }
+        let y:f32=match g.kind { .Key=>47.0,.Sound=>lane_y(s,g.index),.Title=>19.0 }
         ruler_line(mut c,x,y,std.num.min(width,x+std.num.max(3.0,g.length.to_f32()*scale)),y,8.0,0xffc35f)
     }
     for span in s.sections {
@@ -144,6 +151,11 @@ priv fn ruler_art(s:Studio,width:f32) -> RulerArt {
         let x=ruler_x(view,span.start,scale)
         let right=std.num.max(x+1.0,ruler_x(view,span.end,scale))
         ruler_line(mut c,x,61.0,right,61.0,4.0,if span.gap { 0xfab970 } else { 0x68e2c5 })
+    }
+    for f in beat_points(s,scale) {
+        let x=ruler_x(view,f,scale)
+        ruler_line(mut c,x,11.0,x,26.0,1.5,0xb19bfa)
+        ruler_line(mut c,x,68.0,x,76.0,1.5,0xb19bfa)
     }
     for pin in s.pins {
         if pin.output<view.start || pin.output>=end { continue }
@@ -190,7 +202,7 @@ priv fn ruler_art(s:Studio,width:f32) -> RulerArt {
         let dx=std.num.clamp(ruler_x(view,at_frame,scale),2.0,width-2.0)
         ruler_line(mut c,dx,0.0,dx,89.0,4.0,0x6bfed0)
     }
-    ruler_line(mut c,x,1.0,x,87.0,2.0,0xffb34a)
+    ruler_line(mut c,x,1.0,x,87.0+wave_height(s),2.0,0xffb34a)
     ruler_line(mut c,x-4.0,2.0,x+4.0,2.0,4.0,0xffb34a)
     if s.picked is .Some(p) && p.source.is_some() {
         let k=ruler_x(view,p.frame,scale)

@@ -1,0 +1,136 @@
+namespace bosmo
+
+test "slip maintains source sampling and delivery duration across fractional frame boundaries" {
+    let shot=demo_shot()
+    shot.project.frames=17000
+    shot.project.edit.start=3504
+    shot.project.edit.end=3564
+    shot.project.edit.keys=[Key {frame:3504,view:Camera {yaw:45.0}},Key {frame:3563,view:Camera {}}]
+    let rate=Rate {num:30,den:1}
+    let raw=shot.clone()
+    raw.project.edit.start-=35
+    raw.project.edit.end-=35
+    assert raw.duration(rate)==61 && shot.duration(rate)==60
+    for mode in 0..3 {
+        let before=shot.clone()
+        if mode==1 {before.speed=1.5}
+        if mode==2 {before.curve=ramp("highlight",3504,3564)?}
+        let after=before.clone()
+        slip_shot(mut after,-35,true)?
+        assert after.project.edit.keys[0].frame==3469 && after.project.edit.keys[1].frame==3528
+        for clock in [rate,shot.rate,Rate {num:60,den:1}] {
+            assert before.duration(clock)==after.duration(clock)
+            for f in 0..before.duration(clock) {assert before.sample(f,clock)==after.sample(f,clock)+35}
+        }
+        slip_shot(mut after,35,true)?
+        assert std.json.encode(before)==std.json.encode(after)
+    }
+    let invalid:Option<()> = try slip_shot(mut shot,-3505,true)
+    assert invalid.is_none() && shot.project.edit.start==3504
+    slip_shot(mut shot,1,false)?
+    assert shot.project.edit.start==3505 && shot.project.edit.keys[0].frame==3504
+}
+
+test "clocked onset analysis rejects silence, aligns to a late first beat and snaps to delivery frames" {
+    let pcm=Vec.filled<u8>(4000*10,128)
+    let silent=Wave {}
+    read_wave(mut silent,pcm)
+    assert silent.tempo.is_none()
+    for i in 0..20 {
+        for j in 0..40 {pcm[400+i*2000+j]=if j%2==0 {225} else {33}}
+    }
+    let w=Wave {}
+    read_wave(mut w,pcm)
+    let .Some(g)=w.tempo else {fail Issue.Timing}
+    assert g.bpm==120.0 && g.offset==0.1 && w.peaks[10]==97
+    let off_grid=Vec.filled<f64>(9000,0.0)
+    for i in 0..192 {off_grid[std.f64.round(i.to_f64()*6000.0/128.0).to_u64()]=5.0}
+    let .Some(fine)=beat_estimate(off_grid) else {fail Issue.Timing}
+    assert fine.bpm==128.0
+    let t=Timeline {output:Output {fps:.Some(30)},grid:.Some(BeatGrid {bpm:120.0})}
+    for i in 0..12 {
+        let shot=demo_shot()
+        shot.project.edit.end=70
+        t.add(i,move shot)?
+    }
+    t.output.fps=.Some(30)
+    let s=Studio {name:"Test",spans:t.plan()?,timeline:t,pins:[],frame:0}
+    let ticks=beat_points(s,2.0)
+    assert ticks.len()==48 && ticks[47]==705
+    assert magnet(s,704.0,2.0,0)==705.0
+    s.snapping=false
+    assert magnet(s,704.0,2.0,0)==704.0
+}
+
+test "per lane hit testing, mute, solo, camera wind and independent fades survive edit and undo" {
+    provide {std.sys.Host} {
+        let s=demo_studio()?
+        s.timeline.music=[Song {path:"song.wav",duration:2.0},Song {path:"ride.wav",duration:2.0,role:"keep"}]
+        assert ruler_drag(s,4.0,20.0,lane_y(s,1),0.0,0.0,true) is .Lane {id:1}
+        s.frame=15
+        s.lane=1
+        let before=s.timeline.clone()
+        try_button(mut s,.MicEdit {settings:Mic {wind:true,in_ms:10,out_ms:10}})?
+        let mix=plan_mix(s.timeline,s.spans,"mix.m4a")?
+        assert mix.graph.contains("highpass=f=130") && mix.graph.contains("afade=t=in:ss=0:ns=480")
+        try_button(mut s,.Music {action:.Solo})?
+        try_button(mut s,.Music {action:.Wind})?
+        let split=s.timeline.clone()
+        split.split(0,35)?
+        assert split.clips[0].mic is .Some(Mic {in_ms:10,out_ms:0,wind:true})
+        assert split.clips[1].mic is .Some(Mic {in_ms:0,out_ms:10,wind:true})
+        let solo=plan_mix(s.timeline,s.spans,"mix.m4a")?
+        assert solo.tracks==1 && solo.args.contains("ride.wav") && solo.graph.contains("highpass=f=130")
+        try_button(mut s,.Music {action:.Mute})?
+        assert !soloing(s.timeline) && s.timeline.music[1].muted && !s.timeline.music[0].muted
+        let delta=inverse(before,s.timeline)
+        restore(mut s.timeline,delta)?
+        s.timeline.revision=0
+        assert std.json.encode(s.timeline)==std.json.encode(before)
+    }
+}
+
+test "reel preset, poster and music selection affect only the exported snapshot" {
+    provide {std.sys.Host} {
+        let s=demo_studio()?
+        s.timeline.music=[Song {path:"bed.wav",duration:3.0},Song {path:"ride.wav",duration:3.0,role:"keep"}]
+        try_button(mut s,.Preset {format:1,size:1,fps:30,quality:1})?
+        try_button(mut s,.CoverFrame {})?
+        try_button(mut s,.NoMusic)?
+        let t=s.timeline.clone()
+        delivery_clock(mut t)?
+        assert (t.output.h264 ?? false) && t.output.cover==.Some(115u64)
+        assert t.music[0].muted && !t.music[1].muted && !s.timeline.music[0].muted
+        try_button(mut s,.CoverFrame {clear:true})?
+        try_button(mut s,.Codec {h264:false})?
+        assert s.timeline.output.h264.is_none() && s.timeline.output.cover.is_none()
+    }
+}
+
+test "source range selection reopens, reorders and adds all in a single undoable action" {
+    provide {std.sys.Host} {
+        let draft=Timeline {ranges:[SelectRange {source:"first",start:10,end:30},SelectRange {source:"second",start:30,end:40}]}
+        assert source_ranges(draft,"second")==[1u64] && source_ranges(draft,"missing").is_empty()
+        if std.sys.Env.var("BOSMO_TEST_TIMELINE") is .Some(base) {
+            let t=open_sequence("$base/.bosmo/timeline.json")?
+            let temp=std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let root=temp.path()
+            let item=Medium {path:t.clips[0].project.source.clone(),name:"Test.OSV",osv:true,available:true,linked:true}
+            let s=Studio {name:"Test",folder:Folder {root:root.clone(),videos:[item]},timeline:Timeline {},spans:[],pins:[],frame:0}
+            let p=source_view(s,0,0)?
+            for i in 0..2 {
+                p.source=.Some(SourceRange {media:0,at:0,start:i*2,end:i*2+2})
+                save_selection(mut p,mut s,root,.SaveRange {},"Take $i")?
+            }
+            save_selection(mut p,mut s,root,.RangeOrder {index:1,to:.Some(0)},"")?
+            let reopened=source_view(s,0,0)?
+            assert source_input(mut reopened,.RangePick {index:0})
+            assert reopened.frame==2 && reopened.timeline.ranges[0].name=="Take 1"
+            studio_action(mut s,root,.AddSaved {media:0,at:0})?
+            assert s.timeline.clips.len()==2 && s.timeline.clips[0].project.edit.start==2
+            studio_action(mut s,root,.Undo)?
+            assert s.timeline.clips.is_empty() && s.timeline.ranges.len()==2
+        }
+    }
+}

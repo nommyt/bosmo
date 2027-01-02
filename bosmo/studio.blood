@@ -1,7 +1,7 @@
 namespace bosmo
 
 @derive(Copy)
-priv enum MusicAction { Volume, Place, Mute, FadeIn, FadeOut, Split, Remove, TrimEnd, TrimStart, Bed, Voice, Keep }
+priv enum MusicAction { Solo, Wind, Volume, Place, Mute, FadeIn, FadeOut, Split, Remove, TrimEnd, TrimStart, Bed, Voice, Keep }
 
 @derive(Copy)
 priv enum CueAction { Visibility, Look, Size, Position, TrimStart, TrimEnd, Split, Remove, ApplyStyle }
@@ -26,6 +26,11 @@ priv enum Control {
     Fps {value:u64}
     Quality {id:u64}
     Preset {format:u64,size:u64,fps:u64,quality:u64}
+    Codec {h264:bool}
+    CoverFrame {clear:bool=false}
+    NoMusic
+    MicEdit {settings:Mic}
+    SetGrid {bpm:f64,offset:f64=0.0}
     MixOutput
     Duck { config:Ducking }
     Gain { value:f64 }
@@ -41,6 +46,12 @@ priv enum Control {
     SourceMark {left:bool}
     SourceDone {add:bool}
     SourceReset
+    SaveRange {named:bool=false}
+    RangePick {index:u64}
+    RangeOrder {index:u64,to:Option<u64> = .None}
+    AddSaved {media:u64,at:u64}
+    Slip {delta:i64}
+    MoveKeys
     Guides
     Surround
     AutoKey
@@ -126,6 +137,7 @@ priv struct Studio {
     section:u64=0
     lane:u64=0
     offline:bool=false
+    move_keys:bool=true
     source:Option<SourceRange> = .None
     panorama:ui.ImageId=ui.ImageId.none()
     guides:bool=true
@@ -160,6 +172,8 @@ priv struct Studio {
     remix: bool=true
     live_mix: bool=false
     mixing: bool=false
+    camera_wave:Wave=Wave {}
+    waves:Vec<Wave> = []
     reduction: Vec<u8>=[]
     suggested: Option<i64> = .None
     has_audio: bool=false
@@ -248,6 +262,7 @@ priv fn studio_on(mut s: Studio,move msg: Control,move commands: ui.Cmds<Control
         if !s.auto_key && s.pending is .Some(.Key) { s.pending=.None }
         return commands
     }
+    if msg is .MoveKeys { s.move_keys=!s.move_keys;return commands }
     if msg is .Snap { s.snapping=!s.snapping;return commands }
     if msg is .Popup { menu } {
         s.popup=.Some(menu)
@@ -259,7 +274,7 @@ priv fn studio_on(mut s: Studio,move msg: Control,move commands: ui.Cmds<Control
     if msg is .Exit { commands.quit();return commands }
     if msg is .StopExport { s.pending=.Some(msg);return commands }
     if msg is .Section {id} { s.section=id;return commands }
-    if msg is .Lane {id} { s.lane=id;return commands }
+    if msg is .Lane {id} { if id<s.timeline.music.len() {s.lane=id;s.pane=4;s.section=1};return commands }
     if msg is .JumpCue {forward} {
         let target:Option<u64> = .None
         for cue in s.timeline.captions {
@@ -459,6 +474,14 @@ priv fn studio_on(mut s: Studio,move msg: Control,move commands: ui.Cmds<Control
 }
 
 priv fn operation(s: Studio,c: Control) -> str fails { Issue } {
+    if c is .AddSaved {media,at} {
+        if media>=s.folder.videos.len() || at>s.spans.len() { fail .Frame }
+        let ids=source_ranges(s.timeline,s.folder.videos[media].path)
+        if ids.is_empty() { fail .Frame }
+        let ops=Vec.new<str>()
+        for k in 0..ids.len() { ops.push("{\"op\":\"insert_range\",\"range\":${ids[k]},\"index\":${at+k}}") }
+        return std.text.join(ops,",")
+    }
     if c is .AddRange {media,at,start,end} {
         if media>=s.folder.videos.len() || at>s.spans.len() { fail .Frame }
         let file=s.folder.videos[media]
@@ -480,6 +503,7 @@ priv fn operation(s: Studio,c: Control) -> str fails { Issue } {
             let field=if edge.left { "start" } else { "end" }
             "{\"op\":\"trim\",\"index\":${edge.index},\"$field\":${edge.source}}"
         }
+        .Slip {delta} => "{\"op\":\"slip\",\"index\":$i,\"frames\":$delta,\"keys\":${s.move_keys}}"
         .Slide {part,..} => slide_op(s,part)?
         .Erase => erase_op(s)?
         .Keep => {
@@ -514,7 +538,12 @@ priv fn operation(s: Studio,c: Control) -> str fails { Issue } {
             }
             "{\"op\":\"shot\",\"index\":$i,\"changes\":{\"revision\":${p.revision},\"follow\":{\"at\":$f,$field}}}"
         }
-        .Preset {format,size,fps,quality} => "{\"op\":\"output\",\"format\":$format,\"size\":$size,\"fps\":$fps,\"quality\":$quality}"
+        .MicEdit {settings} => "{\"op\":\"mic\",\"index\":$i,\"wind\":${settings.wind},\"in_ms\":${settings.in_ms},\"out_ms\":${settings.out_ms}}"
+        .SetGrid {bpm,offset} => "{\"op\":\"beats\",\"bpm\":$bpm,\"offset\":$offset}"
+        .Codec {h264} => "{\"op\":\"output\",\"h264\":$h264}"
+        .CoverFrame {clear} => if clear {"{\"op\":\"output\",\"clear_cover\":true}"} else {"{\"op\":\"output\",\"cover\":${s.frame}}"}
+        .NoMusic => "{\"op\":\"output\",\"omit_music\":${!(s.timeline.output.omit_music ?? false)}}"
+        .Preset {format,size,fps,quality} => "{\"op\":\"output\",\"format\":$format,\"size\":$size,\"fps\":$fps,\"quality\":$quality,\"h264\":${format==1}}"
         .Fps {value} => "{\"op\":\"output\",\"fps\":$value}"
         .Quality {id} => "{\"op\":\"output\",\"quality\":$id}"
         .Ratio {id} => "{\"op\":\"output\",\"format\":$id}"
@@ -574,6 +603,7 @@ priv fn studio_action(mut s: Studio,root: str,c: Control)
         let index=clip_target(s)
         if t.clips.is_empty() {0} else {t.plan()?[std.num.min(index,t.clips.len()-1)].start}
     }
+    else if c is .AddSaved {at,..} { t.plan()?[at].start }
     else if c is .AddRange {at,..} { t.plan()?[at].start }
     else if c is .EdgeDrag {edge,..} {
         let span=t.plan()?[edge.index]
@@ -589,7 +619,7 @@ priv fn studio_action(mut s: Studio,root: str,c: Control)
     } else { s.frame }
     let previous=visible(s)
     refresh(mut s,move t)?
-    if c is .AddRange {
+    if c is .AddRange || c is .AddSaved {
         s.pane=0
         if previous.count>0 && total(s.spans)>previous.count*2 { s.ruler=previous }
     }
@@ -601,7 +631,7 @@ priv fn studio_action(mut s: Studio,root: str,c: Control)
     if s.spans.is_empty() { s.pane=1 }
     if !s.spans.is_empty() {
         seek(mut s,frame)
-        if c is .EdgeDrag || c is .AddRange || c is .MoveClip || c is .Shift || c is .Keep || c is .Duplicate || c is .Split { pick_clip(mut s,frame) }
+        if c is .EdgeDrag || c is .AddRange || c is .AddSaved || c is .MoveClip || c is .Shift || c is .Keep || c is .Duplicate || c is .Split { pick_clip(mut s,frame) }
         if c is .Slide {part,..} && part.kind is .Key {
             let shot=s.timeline.clips[part.index]
             let source=shot.sample(part.at-s.spans[part.index].start,s.timeline.rate)
@@ -768,6 +798,8 @@ priv fn studio_loop(args:Vec<str>,requests:std.sync.Channel<DecoderWork>,respons
     let hover=Loader {data:std.bytes.Bytes.with_capacity(THUMB_W*THUMB_H*4)}
     defer stop_loader(move strip)
     defer stop_loader(move hover)
+    let waveform=Loader {data:std.bytes.Bytes.with_capacity(96000)}
+    defer stop_loader(move waveform)
     let film=Film {}
     let origin=std.perf.now_ns()
     let first=s.frame
@@ -820,6 +852,11 @@ priv fn studio_loop(args:Vec<str>,requests:std.sync.Channel<DecoderWork>,respons
                 if !headless { save_place(mut recorder,s,true) }
                 s.playing=false
                 reset_gesture(mut s)
+                if waveform.child.is_some() {
+                    stop_cover(waveform.child.take())
+                    if waveform.media<s.waves.len() {s.waves[waveform.media]=Wave {}}
+                    else {s.camera_wave=Wave {}}
+                }
                 back=.Some(std.mem.replace(mut s,move next))
                 close_monitor(std.mem.replace(mut m,monitor(s.timeline)?))
                 finish_listen(std.mem.replace(mut audio,Listen {}))
@@ -830,7 +867,22 @@ priv fn studio_loop(args:Vec<str>,requests:std.sync.Channel<DecoderWork>,respons
                 dirty=true
                 continue
             }
-            if c is .SourceDone {add} {
+            if c is .SaveRange || c is .RangeOrder {
+                let .Some(previous)=back.take() else {continue}
+                let name=if c is .SaveRange {named:true} { title_dialog("",true) ?? "" } else { "" }
+                if !(c is .SaveRange {named:true}) || !name.is_empty() {
+                    save_selection(mut s,mut previous,root,c,name) catch {
+                        Issue.Revision => {s.notice="Project changed · reopen"}
+                        std.sys.IoError {path,..} => {std.sys.Stdio.eprintln("Range: $path");s.notice="Could not write range"}
+                        std.json.Bad {..} => {s.notice="Invalid project data"}
+                        e => {std.sys.Stdio.eprintln("Range: $e");s.notice="Could not save range"}
+                    }
+                }
+                back=.Some(move previous)
+                w.invalidate()
+                continue
+            }
+            if c is .SourceDone || c is .AddSaved {
                 let .Some(range)=s.source else { continue }
                 let .Some(previous)=back.take() else { continue }
                 previous.exporting=s.exporting
@@ -843,7 +895,8 @@ priv fn studio_loop(args:Vec<str>,requests:std.sync.Channel<DecoderWork>,respons
                 s=move previous
                 finish_listen(std.mem.replace(mut audio,Listen {warm:true}))
                 close_monitor(std.mem.replace(mut m,monitor(s.timeline)?))
-                if add {
+                if c is .AddSaved { s.pending=.Some(c) }
+                else if c is .SourceDone {add:true} {
                     s.pending=.Some(.AddRange {media:range.media,at:range.at,start:range.start,end:range.end})
                 }
                 dirty=true
@@ -1009,6 +1062,11 @@ priv fn studio_loop(args:Vec<str>,requests:std.sync.Channel<DecoderWork>,respons
             let root=s.folder.root.clone()
             if c is .Export {
                 if job.is_none() {
+                    if s.timeline.output.cover is .Some(f) && f>=total(s.spans) {
+                        s.notice="Choose a cover inside the edit"
+                        w.invalidate()
+                        continue
+                    }
                     let rev=s.timeline.revision
                     saving=export_name(root,rev) catch {
                         std.sys.IoError {path,..} => { std.sys.Stdio.eprintln("Export folder $path");s.notice="Check output folder";w.invalidate();continue }
@@ -1029,11 +1087,11 @@ priv fn studio_loop(args:Vec<str>,requests:std.sync.Channel<DecoderWork>,respons
                 continue
             }
             let color=c is .CommitColor || c is .Profile || c is .Transfer || c is .Neutral
-            let sound=c is .Gain || c is .Music || c is .Duck || c is .MixOutput
+            let sound=c is .MicEdit || c is .Gain || c is .Music || c is .Duck || c is .MixOutput
             let only_sound=sound && !s.jump && !s.repaint && s.preview.is_none() && s.tweak.is_none()
             let prior=s.timeline.revision
             let reuse=c is .Key || c is .Mark || c is .Level || c is .Follow || color || c is .CommitLens || c is .Lens ||
-                c is .Cue || sound || c is .Resolution || c is .Quality || c is .Fps || c is .Blur ||
+                c is .Cue || sound || c is .Resolution || c is .SetGrid || c is .Codec || c is .CoverFrame || c is .NoMusic || c is .Quality || c is .Fps || c is .Blur ||
                 c is .Slide || c is .DeleteKey || (c is .Erase && picked_key(s)) || c is .Fx || c is .RememberSeam || c is .ClearTrims || c is .ClearHeading
             studio_action(mut s,root,c) catch {
                 Issue.Revision => {
@@ -1044,6 +1102,7 @@ priv fn studio_loop(args:Vec<str>,requests:std.sync.Channel<DecoderWork>,respons
                 }
                 std.sys.IoError { path,.. } => { std.sys.Stdio.eprintln("Edit failed at $path");reset_gesture(mut s);s.notice="Could not save changes" }
                 std.json.Bad { .. } => { reset_gesture(mut s);s.notice="Invalid edit document" }
+                Issue.Frame => { reset_gesture(mut s);s.notice=if c is .Slip {"Slip would exceed recording or key bounds"} else {"Frame outside range"} }
                 Issue.Timing => { reset_gesture(mut s);s.notice="Check duration and overlap" }
                 e => { std.sys.Stdio.eprintln("Edit: $e");reset_gesture(mut s);s.notice="Edit could not be applied" }
             }
@@ -1055,7 +1114,7 @@ priv fn studio_loop(args:Vec<str>,requests:std.sync.Channel<DecoderWork>,respons
                 if c is .Cue { release_title(m.canvas.title.take()) }
                 if sound && prior!=s.timeline.revision {
                     s.remix=true
-                    s.live_mix=c is .Duck || (c is .Gain {value} && value>0.0) ||
+                    s.live_mix=c is .Duck || c is .MicEdit || c is .Music {action:.Wind,..} || (c is .Gain {value} && value>0.0) ||
                         (c is .Music {action:.Volume,value} && value>0.0) ||
                         c is .Music {action:.FadeIn,..} || c is .Music {action:.FadeOut,..}
                 }
@@ -1135,6 +1194,11 @@ priv fn studio_loop(args:Vec<str>,requests:std.sync.Channel<DecoderWork>,respons
             loading=pending_a || pending_b
             if s.covers!=before { w.invalidate() }
             if headless && loading { continue }
+        }
+        if wave_step(mut s,mut waveform,headless) {
+            w.invalidate()
+            loading=true
+            if headless {continue}
         }
         let pending=film_step(mut film,mut strip,mut hover,mut s,mut sh,headless)
         if film.changed { w.invalidate() }

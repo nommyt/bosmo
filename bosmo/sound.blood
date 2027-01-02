@@ -13,7 +13,19 @@ priv fn time_string(t: f64) -> str {
     "${us/1000000}.${text[1..7]}"
 }
 
+priv fn soloing(t:Timeline) -> bool {
+    for m in t.music { if (m.solo ?? false) && !m.muted {return true} }
+    false
+}
+
+priv fn silenced(m:Song,solo:bool) -> bool {
+    m.muted || m.volume==0.0 || (solo && !(m.solo ?? false))
+}
+
 priv fn continues(a: Shot,b: Shot) -> bool {
+    let left=a.mic ?? Mic {}
+    let right=b.mic ?? Mic {}
+    if left.wind!=right.wind || left.out_ms>0 || right.in_ms>0 {return false}
     if a.project.source!=b.project.source || a.project.edit.end!=b.project.edit.start ||
        a.join.frames!=0 || a.volume!=b.volume || a.speed!=b.speed || a.rate!=b.rate ||
        a.curve.len()!=b.curve.len() || a.has_audio!=b.has_audio ||
@@ -84,6 +96,7 @@ priv struct Voice {
     volume: f64
     fade_in: u64
     fade_out: u64
+    wind:bool=false
     pcm: bool = false
 }
 
@@ -101,6 +114,7 @@ priv fn add_voice(mut a: AudioPlan, v: Voice) {
     let n = a.tracks
     let index=n-1
     a.graph.push("[$index:a:0]aresample=48000,aformat=channel_layouts=stereo,asetpts=PTS-STARTPTS")
+    if v.wind {a.graph.push(",highpass=f=130:p=2")}
     let speed = v.speed
     while speed!=1.0 {
         let step = std.num.clamp(speed,0.5,2.0)
@@ -125,8 +139,9 @@ priv fn plan_mix(t: Timeline, spans: [Span], file: str,cache_dir:str="") -> Audi
     let d=t.output.ducking ?? Ducking {}
     let cache=ramp_cache(cache_dir) ?? RampCache {}
     if t.output.audio {
+        let solo=soloing(t)
         let i: u64 = 0
-        while i<t.clips.len() {
+        while !solo && i<t.clips.len() {
             let first = i
             let s = t.clips[i]
             let from = at_sample(t.rate,spans[first].start)
@@ -135,7 +150,11 @@ priv fn plan_mix(t: Timeline, spans: [Span], file: str,cache_dir:str="") -> Audi
             let to = at_sample(t.rate,spans[i].end)
             let fade_out = to-at_sample(t.rate,spans[i].end-spans[i].overlap)
             if s.has_audio && s.project.edit.audio && s.volume>0.0 {
-                let voice = Voice { path:s.project.source.clone(),offset:s.project.edit.start.to_f64()/s.rate.value(),
+                let mic=s.mic ?? Mic {}
+                let last=t.clips[i].mic ?? Mic {}
+                fade_in=std.num.max(fade_in,std.num.min((to-from)/2,mic.in_ms*48))
+                fade_out=std.num.max(fade_out,std.num.min((to-from)/2,last.out_ms*48))
+                let voice = Voice { wind:mic.wind,path:s.project.source.clone(),offset:s.project.edit.start.to_f64()/s.rate.value(),
                     speed:s.speed,start:from,length:to-from,volume:s.volume,fade_in,fade_out }
                 if !s.curve.is_empty() {
                     voice.pcm = true
@@ -150,11 +169,11 @@ priv fn plan_mix(t: Timeline, spans: [Span], file: str,cache_dir:str="") -> Audi
         }
         for m in t.music {
             let start = sample_count(m.start)
-            if m.muted || m.volume==0.0 || start>=length { continue }
+            if silenced(m,solo) || start>=length { continue }
             // Round both boundaries, so adjacent pieces never disagree by a sample.
             let count = if m.duration>0.0 { std.num.min(sample_count(m.start+m.duration),length)-start } else { length-start }
             if count==0 { continue }
-            add_voice(mut a,Voice { path:m.path.clone(),offset:m.offset,start,length:count,volume:m.volume,
+            add_voice(mut a,Voice { wind:m.wind ?? false,path:m.path.clone(),offset:m.offset,start,length:count,volume:m.volume,
                 fade_in:sample_count(m.fade_in),fade_out:sample_count(m.fade_out) })
             if auto {
                 if bed(m) { route_bus(mut a.bed,a.tracks) }
@@ -200,7 +219,7 @@ priv fn audio_worker(move cmd:std.sys.Command) -> std.sys.IoChild
     std.sys.spawn_io(cmd,opts)?
 }
 
-priv fn join_movie(video:str,audio:str,move worker:Option<std.sys.IoChild>,file:str)
+priv fn join_movie(video:str,audio:str,move worker:Option<std.sys.IoChild>,file:str,out:Output=Output {})
     needs { std.sys.Fs,std.sys.Process } fails { Issue,std.sys.IoError } {
     let sound=worker.is_some()
     match move worker {
@@ -214,7 +233,14 @@ priv fn join_movie(video:str,audio:str,move worker:Option<std.sys.IoChild>,file:
     if sound {
         for arg in ["-i",audio.clone(),"-map","0:v:0","-map","1:a:0"] { cmd.args.push(arg.clone()) }
     }
-    for arg in ["-c","copy","-tag:v","hvc1","-movflags","+faststart",file.clone()] { cmd.args.push(arg.clone()) }
+    let avc=out.h264 ?? false
+    if avc && std.os.target() is .MacOs {
+        let q=out.quality ?? 1
+        let crf=if q==0 {"23"} else if q==2 {"14"} else {"17"}
+        for arg in ["-c:a","copy","-c:v","libx264","-pix_fmt","yuv420p","-crf",crf,"-colorspace","bt709",
+            "-color_trc","bt709","-color_primaries","bt709"] { cmd.args.push(arg.clone()) }
+    } else { cmd.args.push("-c");cmd.args.push("copy") }
+    for arg in ["-tag:v",if avc {"avc1"} else {"hvc1"},"-movflags","+faststart",file.clone()] { cmd.args.push(arg.clone()) }
     cmd.stderr=.Inherit
     let _ = std.sys.Process.run(cmd) catch { _ => fail .Output }
 }

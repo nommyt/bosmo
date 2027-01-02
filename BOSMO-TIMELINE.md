@@ -80,9 +80,13 @@ Indices and frames start at zero. All ranges exclude the end. Trims, speed knots
 | `import_srt`, `caption_style`, `caption_visibility` | Import `path` with optional `replace` and `style`. A style sets `look` to box, outline, yellow, title or mono, `size` to 3–12% of the shorter edge and `y` to 5–95% of the height. Set `visible` to toggle burn-in. Panorama preserves cues for SRT output only. |
 | `volume`, `music`, `add_audio` | Set camera volume with `index` and `volume` in percent. `music` replaces the first layer. `add_audio` appends. Give `path` with optional `start`, `offset`, `duration`, `volume`, `fade_in`, `fade_out` or `muted`. |
 | `audio`, `split_audio`, `remove_audio`, `clear_music` | Edit a `lane` with a nested `settings` object, split it at `frame` outside the fades or remove it. Clearing music removes the first lane. |
-| `output` | Choose `format` 0 landscape, 1 portrait, 2 square or 3 panorama, `size` 0 to 3 and `audio` on or off. Set `fps` to 0 (timeline), 24, 25, 30, 50 or 60. HEVC `quality` is 0 Compact, 1 Standard (default) or 2 High. |
+| `save_range`, `move_range`, `remove_range`, `insert_range` | Save a `source` with inclusive `start`, exclusive `end` and optional `name`. Use the zero-based `range` in the project’s `ranges` array to move to `to`, remove or insert at clip `index`. Insertion keeps the saved range. |
+| `slip` | Shift the source by signed `frames` at clip `index`. Speed knots and camera keys move with the range. Pass `keys: false` to keep keys on the source. The saved phase preserves frame rounding at export. |
+| `mic` | Set `wind` and independent `in_ms` and `out_ms` fades (0–1000) for clip `index`. Transition fades take precedence when longer. For imported audio pass `solo` or `wind` in the `audio` operation’s settings. |
+| `detect_beats`, `beats` | Detect the pulse on a music `lane` or set a grid with `bpm` (40–240) and `offset` in seconds. Zero BPM clears the grid. |
+| `output` | Choose `format` 0 landscape, 1 portrait, 2 square or 3 panorama, `size` 0 to 3 and `audio` on or off. Set `fps` to 0 (timeline), 24, 25, 30, 50 or 60. Encoder `quality` is 0 Compact, 1 Standard (default) or 2 High. |
 
-For a portrait Reel, apply `{"op":"output","format":1,"size":1,"fps":30,"quality":1}`. Unspecified settings retain their values. Older timelines default to their own frame rate and Standard quality. Resolution indices 0, 1, 3 and 2 select 720, 1080, 1440 and 2160 respectively for the short edge of a 16:9 or 9:16 frame.
+For a portrait Reel, apply `{"op":"output","format":1,"size":1,"fps":30,"quality":1,"h264":true}`. Use `cover` for a timeline frame to save as a sibling JPEG, `clear_cover:true` to remove that setting, or `omit_music:true` to export without music-role tracks. The destination and any requested JPEG must both be new. Unspecified settings retain their values. Older timelines default to their own frame rate and Standard quality. Resolution indices 0, 1, 3 and 2 select 720, 1080, 1440 and 2160 respectively for the short edge of a 16:9 or 9:16 frame.
 
 `export`, `render-stdin` and `verify` convert a snapshot to the selected delivery clock. Transition lengths and caption boundaries round to output frames. Source trims, speed knots and keys stay in source frames, and music stays in seconds. Very short cuts or cues that collapse at a lower frame rate can fail validation. Use the timeline rate or lengthen the affected range. Editing, preview and mapping keep the original timeline clock.
 
@@ -151,7 +155,7 @@ touch "$p/Review.jsonl.cancel"
 
 Omit `--background` for a foreground job with the same log. Read complete JSON lines. Each has a revision, state and percentage. States are `starting`, `rendering`, `finalizing`, `complete`, `failed` and `canceled`. A cancel request is cooperative. The renderer checks periodically during picture encoding and again before publishing. An already published movie stays in place. Check the terminal state, process status and destination before proceeding.
 
-Verification compares coded size, 10-bit HEVC format, color matrix, rate, frame count, duration and audio against the current timeline. Add `--decode` to decode the video and audio with FFmpeg. Mismatches return JSON with `ok` false, a list of issues and exit status 4. A matching stream layout cannot identify an edit by itself. Keep the export revision with the movie and inspect content separately.
+Verification compares coded size, the selected 10-bit HEVC or 8-bit H.264 format, color matrix, rate, frame count, duration and audio against the current timeline. Add `--decode` to decode the video and audio with FFmpeg. Mismatches return JSON with `ok` false, a list of issues and exit status 4. A matching stream layout cannot identify an edit by itself. Keep the export revision with the movie and inspect content separately.
 
 ## Audition or export the mix
 

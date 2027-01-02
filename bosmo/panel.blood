@@ -148,7 +148,7 @@ priv fn studio_body(s: Studio,mut v: ui.View<Control>) {
     let clock=face(mut v,13.0,0xffbd65,ui.FACE_TABULAR_MONO)
     let movie=if std.os.target() is .Linux { s.movie } else { ui.ImageId.external(ui.ExternalSlot {raw:1u32}) }
     let width=std.num.max(80.0,vp.w-332.0)
-    let height=std.num.max(80.0,vp.h-302.0)
+    let height=std.num.max(80.0,vp.h-302.0-wave_height(s))
     let context=show_context(s) && !s.panorama.is_none()
     let scale=std.num.min((if context {width*0.46} else {width})/w.to_f32(),height/h.to_f32())
     let size=ui.Size { w:w.to_f32()*scale,h:h.to_f32()*scale }
@@ -285,7 +285,7 @@ priv fn tracks(s: Studio,mut v: ui.View<Control>) {
     let scale=width/view.count.to_f32()
     let subtle=face(mut v,12.0,0x9fa9b8,ui.FACE_MEDIUM)
     let t=s.timeline
-    v.col("track",ui.Box { h:.Fixed {pt:178.0},pad:ui.Insets.all(14.0),
+    v.col("track",ui.Box { h:.Fixed {pt:178.0+wave_height(s)},pad:ui.Insets.all(14.0),
         style:panel(mut v,0x191c21,8.0),gap:9.0 }) { v =>
         v.row("edit",ui.Box { gap:8.0,align:.Center }) { v =>
             v.text("timeline","Timeline",face(mut v,16.0,0xf5f7fa,ui.FACE_USER))
@@ -336,11 +336,11 @@ priv fn tracks(s: Studio,mut v: ui.View<Control>) {
                 v.text("tick$i",code_time(view.start+i*view.count/8,t.rate),face(mut v,11.0,0x909baa,ui.FACE_MONO))
             }
         }
-        v.stack("ruler-layers",ui.Box {w:.Fixed {pt:width},h:.Fixed {pt:90.0}}) {v =>
+        v.stack("ruler-layers",ui.Box {w:.Fixed {pt:width},h:.Fixed {pt:90.0+wave_height(s)}}) {v =>
             film_row(s,mut v,width,30.0,34.0)
             let art=ruler_art(s,width)
             for page in 0..ruler_pages(art) {
-                v.canvas("ruler$page",ui.Size {w:width,h:90.0}) { mut c,_ =>
+                v.canvas("ruler$page",ui.Size {w:width,h:90.0+wave_height(s)}) { mut c,_ =>
                     paint_ruler_page(art,mut c,page)
                 }
             }

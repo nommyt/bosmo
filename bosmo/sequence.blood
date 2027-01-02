@@ -14,6 +14,10 @@ pub struct Shot {
     pub curve: Vec<Knot> = []
     pub volume: f64 = 100.0
     pub join: Join = Join {}
+    @std.Json(omit_empty: true)
+    pub phase:Option<i64> = .None
+    @std.Json(omit_empty: true)
+    pub mic:Option<Mic> = .None
 }
 
 @derive(std.Json)
@@ -30,6 +34,10 @@ pub struct Song {
     // Old timelines omit role. These tracks are music by default.
     @std.Json(omit_empty: true)
     pub role: str = ""
+    @std.Json(omit_empty: true)
+    pub solo:Option<bool> = .None
+    @std.Json(omit_empty: true)
+    pub wind:Option<bool> = .None
 }
 
 @derive(std.Json)
@@ -44,6 +52,12 @@ pub struct Output {
     pub quality:Option<u64> = .None
     @std.Json(omit_empty: true)
     pub ducking: Option<Ducking> = .None
+    @std.Json(omit_empty: true)
+    pub h264:Option<bool> = .None
+    @std.Json(omit_empty: true)
+    pub cover:Option<u64> = .None
+    @std.Json(omit_empty: true)
+    pub omit_music:Option<bool> = .None
 }
 
 @derive(std.Json)
@@ -58,6 +72,10 @@ pub struct Timeline {
     pub captions: Vec<Caption> = []
     pub marks: Vec<Marker> = []
     pub hide_captions: bool = false
+    @std.Json(omit_empty: true)
+    pub ranges:Vec<SelectRange> = []
+    @std.Json(omit_empty: true)
+    pub grid:Option<BeatGrid> = .None
     @std.Json(omit_empty: true)
     pub lens_trims:Vec<LensTrim> = []
 }
@@ -95,6 +113,11 @@ pub fn Timeline.plan(t: Timeline) -> Vec<Span> fails { Issue } {
     if !valid_fps(t.output.fps ?? 0) || (t.output.quality ?? 1)>2 { fail .Unsupported }
     if t.output.ducking is .Some(d) { validate_duck(d)? }
     validate_trims(t.lens_trims)?
+    if t.ranges.len()>512 { fail .Project }
+    for r in t.ranges {
+        if r.source.is_empty() || r.name.len()>128 || r.start>=r.end || r.end>2000000 { fail .Frame }
+    }
+    if t.grid is .Some(g) && (!(g.bpm>=40.0 && g.bpm<=240.0) || !(g.offset>=0.0 && g.offset<=8640000.0)) { fail .Timing }
     validate_captions(t.captions)?
     validate_marks(t.marks,std.u64.MAX)?
     if t.version != 1 || t.output.format > 3 || t.output.size > 3 || t.clips.len()>512 ||
@@ -144,6 +167,14 @@ pub fn Timeline.split(mut t: Timeline, i: u64, frame: u64) fails { Issue } {
     if i >= t.clips.len() { fail .Frame }
     let next = t.clips[i].clone()
     if frame <= next.project.edit.start || frame >= next.project.edit.end { fail .Frame }
+    if next.mic is .Some(m) {
+        let left=m
+        left.out_ms=0
+        t.clips[i].mic=.Some(left)
+        let right=m
+        right.in_ms=0
+        next.mic=.Some(right)
+    }
     next.project.edit.start = frame
     t.clips[i].project.edit.end = frame
     t.clips[i].join = Join {}

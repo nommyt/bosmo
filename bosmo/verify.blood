@@ -46,7 +46,9 @@ priv fn check_streams(t:Timeline,n:u64,streams:[MediaStream]) -> Vec<str> {
         let seconds=std.num.parse_f64(stream.duration) ?? -1.0
         if stream.codec_type=="video" {
             videos+=1
-            if stream.codec_name!="hevc" || stream.pix_fmt!="yuv420p10le" { issues.push("Expected 10-bit HEVC 4:2:0") }
+            if t.output.h264 ?? false {
+                if stream.codec_name!="h264" || stream.pix_fmt!="yuv420p" {issues.push("Expected 8-bit H.264 4:2:0")}
+            } else if stream.codec_name!="hevc" || stream.pix_fmt!="yuv420p10le" { issues.push("Expected 10-bit HEVC 4:2:0") }
             if stream.color_space!="bt709" { issues.push("Expected BT.709 matrix") }
             if stream.width!=w || stream.height!=h { issues.push("Expected $w × $h video") }
             if (std.num.parse_u64(stream.nb_frames) ?? 0)!=n { issues.push("Expected $n frames") }

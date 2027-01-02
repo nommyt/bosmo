@@ -35,21 +35,21 @@ priv fn ruler_drag(s:Studio,scale:f32,x:f32,y:f32,dx:f32,ratio:f32,finish:bool) 
             let next=if j+1<t.captions.len() { std.num.min(n,t.captions[j+1].start) } else { n }
             let length=cue.end-cue.start
             if cue.end<=next && std.f32.abs(dx)>=3.0 {
-                let frame=slide_frame(cue.start,delta,prev,next-length)
+                let frame=slide_frame(cue.start,magnet(s,cue.start.to_f32()+delta,scale,cue.start)-cue.start.to_f32(),prev,next-length)
                 return .Slide {part:Part {kind:.Title,index:j,origin:cue.start,at:frame,length},finish}
             }
         }
     }
-    if y>=76.0 && y<=90.0 && !t.music.is_empty() {
+    if y>=75.0 && !t.music.is_empty() {
         let fps=t.rate.value()
-        for turn in 0..t.music.len() {
-            let j=(s.lane+t.music.len()-turn)%t.music.len()
+        for j in first_lane(s)..last_lane(s) {
+            if std.f32.abs(y-lane_y(s,j))>10.0 {continue}
             let m=t.music[j]
             let second=(view.start.to_f64()+x.to_f64()/scale.to_f64())/fps
-            if second<m.start || second>=m.start+m.duration { continue }
-            if std.f32.abs(dx)<3.0 { break }
+            if second<m.start || (m.duration>0.0 && second>=m.start+m.duration) {continue}
+            if std.f32.abs(dx)<3.0 {return .Lane {id:j}}
             let origin=std.num.min(n-1,std.f64.round(m.start*fps).to_u64())
-            let frame=slide_frame(origin,delta,0,n-1)
+            let frame=slide_frame(origin,magnet(s,origin.to_f32()+delta,scale,origin)-origin.to_f32(),0,n-1)
             let length=std.f64.round(m.duration*fps).to_u64()
             return .Slide {part:Part {kind:.Sound,index:j,origin,at:frame,length},finish}
         }
@@ -64,7 +64,13 @@ priv fn ruler_drag(s:Studio,scale:f32,x:f32,y:f32,dx:f32,ratio:f32,finish:bool) 
         let frame=ruler_frame(view,ratio)
         return .PickClip {frame}
     }
-    .Seek {frame:ruler_frame(view,ratio)}
+    let frame=ruler_frame(view,ratio)
+    if t.grid.is_some() && s.snapping {
+        for beat in beat_points(s,scale) {
+            if std.f32.abs(beat.to_f32()-frame.to_f32())*scale<5.0 {return .Seek {frame:beat}}
+        }
+    }
+    .Seek {frame}
 }
 
 priv fn slide_op(s:Studio,p:Part) -> str fails { Issue } {

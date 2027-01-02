@@ -8,7 +8,8 @@ priv fn draw_duck_curve(mut c:RulerArt,s:Studio,width:f32,a:f32,b:f32) {
     if steps==0 { return }
     let view=visible(s)
     let total_frames=total(s.spans)
-    let last:f32=78.5
+    let top=lane_y(s,s.lane)-7.0
+    let last:f32=top
     for i in 0..steps {
         let from=width*i.to_f32()/steps.to_f32()
         if from>=b { break }
@@ -16,7 +17,7 @@ priv fn draw_duck_curve(mut c:RulerArt,s:Studio,width:f32,a:f32,b:f32) {
         let frame=view.start.to_f64()+view.count.to_f64()*i.to_f64()/steps.to_f64()
         let sample=std.num.min(n-1,(frame*n.to_f64()/total_frames.to_f64()).to_u64())
         let db=s.reduction[sample].to_f32()/10.0
-        let y=78.5+7.0*db/d.depth_db.to_f32()
+        let y=top+14.0*db/d.depth_db.to_f32()
         if to>a { ruler_line(mut c,std.num.max(a,from),last,std.num.min(b,to),y,1.5,0x144037) }
         last=y
     }

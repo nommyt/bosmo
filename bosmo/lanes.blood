@@ -26,6 +26,8 @@ priv fn update_voice(mut m: Song,c: std.json.Cursor)
     m.volume = c.f64_or("volume",m.volume)?
     m.fade_in = c.f64_or("fade_in",m.fade_in)?
     m.fade_out = c.f64_or("fade_out",m.fade_out)?
+    if c.opt_field("solo")? is .Some(value) { m.solo=if value.as_bool()? {.Some(true)} else {.None} }
+    if c.opt_field("wind")? is .Some(value) { m.wind=if value.as_bool()? {.Some(true)} else {.None} }
     m.muted = c.bool_or("muted",m.muted)?
     if c.opt_field("role")? is .Some(role) { m.role=role.as_str()?.clone() }
     if m.duration==0.0 || c.opt_field("offset")?.is_some() || c.opt_field("duration")?.is_some() {

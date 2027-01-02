@@ -22,6 +22,10 @@ priv struct Restore {
     output: Output
     rate: Rate
     @std.Json(omit_empty: true)
+    ranges:Vec<SelectRange> = []
+    @std.Json(omit_empty: true)
+    grid:Option<BeatGrid> = .None
+    @std.Json(omit_empty: true)
     lens_trims:Vec<LensTrim> = []
 }
 
@@ -46,7 +50,7 @@ priv fn inverse(old: Timeline,current: Timeline) -> Restore {
     Restore { clips,shots:old.clips.slice(clips.first,end),lanes,songs:old.music.slice(lanes.first,last),
         cues,titles:old.captions.slice(cues.first,stop),hide_captions:old.hide_captions
         pins,marks:old.marks.slice(pins.first,at)
-        output:old.output.clone(),rate:old.rate,lens_trims:old.lens_trims.clone() }
+        ranges:old.ranges.clone(),grid:old.grid,output:old.output.clone(),rate:old.rate,lens_trims:old.lens_trims.clone() }
 }
 
 priv fn splice<T: std.Clone>(mut items: Vec<T>,r: Region,values: Vec<T>) fails { Issue } {
@@ -67,6 +71,8 @@ priv fn restore(mut current: Timeline,d: Restore) fails { Issue } {
     splice(mut current.captions,d.cues,d.titles)?
     splice(mut current.marks,d.pins,d.marks)?
     current.hide_captions=d.hide_captions
+    current.ranges=d.ranges.clone()
+    current.grid=d.grid
     current.rate=d.rate
     current.output=d.output.clone()
     current.lens_trims=d.lens_trims.clone()

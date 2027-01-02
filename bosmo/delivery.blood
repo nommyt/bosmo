@@ -25,7 +25,7 @@ pub extern service Writer {
     @target(os: "macos") fn allocate(allocator: Option<Handle>, pool: Handle, mut pixel: u64) -> i32 = "CVPixelBufferPoolCreatePixelBuffer"
     @target(os: "macos") fn delay(micros: u32) -> i32 = "usleep"
 
-    @target(os: "linux") fn open(path:std.ffi.CStr,w:u64,h:u64,num:u64,den:u64,quality:u64) -> Option<Handle> = "bosmo_writer"
+    @target(os: "linux") fn open(path:std.ffi.CStr,w:u64,h:u64,num:u64,den:u64,quality:u64,h264:bool) -> Option<Handle> = "bosmo_writer"
     @target(os: "linux") fn surface(writer:Handle) -> Handle = "bosmo_surface"
     @target(os: "linux") fn append(writer:Handle,index:u64) -> bool = "bosmo_append"
     @target(os: "linux") fn flush(writer:Handle,count:u64) -> bool = "bosmo_flush"
@@ -144,12 +144,12 @@ pub fn movie_render(project: Project, clip: Clip, start: u64, count: u64, file: 
 @derive(Copy)
 priv struct MovieSink { writer: Handle,input: Handle,adapter: Handle }
 
-priv fn start_writer(file: str,w: u64,h: u64,rate: Rate,quality:u64=1) -> MovieSink
+priv fn start_writer(file: str,w: u64,h: u64,rate: Rate,quality:u64=1,h264:bool=false) -> MovieSink
     needs { Av,Writer,Metal } fails { Issue } {
     if std.os.target() is .Linux {
         let result=provide { std.mem.Arena } {
             let p=std.ffi.CStr.from_str(file) catch { _ => fail .Output }
-            Writer.open(p,w,h,rate.num.to_u64(),rate.den.to_u64(),quality)
+            Writer.open(p,w,h,rate.num.to_u64(),rate.den.to_u64(),quality,h264)
         }
         let .Some(writer)=result else { fail .Codec }
         return MovieSink {writer,input:Writer.surface(writer),adapter:writer}

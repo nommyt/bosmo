@@ -17,6 +17,7 @@ priv fn magnet(s:Studio,at:f32,scale:f32,ignore:u64) -> f32 {
     let targets:Vec<u64>=[s.frame,total(s.spans)]
     for span in s.spans { targets.push(span.start) }
     for pin in s.pins { targets.push(pin.output) }
+    for beat in beat_points(s,scale) {targets.push(beat)}
     for target in targets {
         if target==ignore { continue }
         let gap=std.f32.abs(at-target.to_f32())

@@ -2,9 +2,10 @@ namespace bosmo
 
 priv fn audible(t: Timeline,n: u64) -> bool {
     if !t.output.audio || n==0 { return false }
-    for s in t.clips { if s.has_audio && s.project.edit.audio && s.volume>0.0 { return true } }
+    let solo=soloing(t)
+    for s in t.clips { if !solo && s.has_audio && s.project.edit.audio && s.volume>0.0 { return true } }
     for m in t.music {
-        if !m.muted && m.volume>0.0 && sample_count(m.start)<at_sample(t.rate,n) { return true }
+        if !silenced(m,solo) && sample_count(m.start)<at_sample(t.rate,n) { return true }
     }
     false
 }

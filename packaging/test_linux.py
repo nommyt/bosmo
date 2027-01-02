@@ -117,6 +117,34 @@ def exercise(exe, root, desktop, audio):
     assert verified["ok"] and verified["decoded"] and verified["frames"] == 20
     stream = next(s for s in verified["streams"] if s["codec_type"] == "video")
     assert (stream["width"], stream["height"], stream["avg_frame_rate"]) == (720, 1280, "60/1")
+    # The Reel path uses a different encoder and extracts a JPEG from the
+    # delivered frame, even when the project clock differs from the movie.
+    edits = {"revision": 0, "ops": [
+        dict(op="save_range", source=str(source), start=1, end=4, name="Take one"),
+        dict(op="save_range", source=str(source), start=6, end=10, name="Take two"),
+        dict(op="slip", index=1, frames=2),
+        dict(op="mic", index=0, wind=True, in_ms=10, out_ms=10),
+        dict(op="output", h264=True, cover=4),
+    ]}
+    patch = root / "changes.json"
+    patch.write_text(json.dumps(edits))
+    run(exe, "timeline", reel, "edit", patch)
+    share = reel / "share.mp4"
+    run(exe, "timeline", reel, "export", share)
+    report = json.loads(run(exe, "timeline", reel, "verify", share, "--decode"))
+    assert report["ok"] and report["decoded"] and report["frames"] == 20
+    assert {s["codec_name"] for s in report["streams"]} == {"h264", "aac"}
+    cover = share.with_suffix(".jpg")
+    assert cover.read_bytes().startswith(b"\xff\xd8")
+    probe = run("ffprobe", "-v", "error", "-show_entries", "stream=width,height",
+                "-of", "csv=p=0", cover).strip()
+    assert probe == "720,1280"
+    sentinel = reel / "occupied.jpg"
+    sentinel.write_bytes(b"existing image")
+    refused = subprocess.run([exe, "timeline", reel, "export", sentinel.with_suffix(".mp4")],
+                             capture_output=True)
+    assert refused.returncode and sentinel.read_bytes() == b"existing image"
+    assert not sentinel.with_suffix(".mp4").exists()
     if desktop:
         editor = root / "studio.png"
         run(exe, "studio", root, "4", "--headless-render", editor, "--frames", "1")

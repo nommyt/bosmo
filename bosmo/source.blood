@@ -1,7 +1,7 @@
 namespace bosmo
 
 // The Source viewer owns a temporary single-shot timeline. It never writes
-// the project, its position, or a history entry until Add range is pressed.
+// preview position to disk. Saved ranges belong to the parent timeline.
 @derive(Copy)
 priv struct SourceRange { media:u64,at:u64,start:u64=0,end:u64 }
 
@@ -14,7 +14,7 @@ priv fn source_view(s:Studio,media:u64,at:u64) -> Studio needs {std.sys.Fs}
     let shot=new_shot(s.folder.root,std.json.Cursor.new(data),s.timeline.lens_trims)?
     let frames=shot.project.frames
     let rate=shot.rate
-    let t=Timeline {rate,clips:[move shot],output:Output {format:s.timeline.output.format}}
+    let t=Timeline {rate,ranges:s.timeline.ranges.clone(),clips:[move shot],output:Output {format:s.timeline.output.format}}
     let spans=t.plan()?
     Studio {name:file.name.clone(),folder:s.folder.clone(),timeline:move t,spans,pins:[],frame:0,
         source:.Some(SourceRange {media,at,end:frames}),movie:s.movie,muted:s.muted,remix:false,
@@ -25,7 +25,17 @@ priv fn source_input(mut s:Studio,msg:Control) -> bool {
     let .Some(r)=s.source else { return false }
     let n=total(s.spans)
     match msg {
-        .SourceDone {..} => s.pending=.Some(msg)
+        .SaveRange {..} | .RangeOrder {..} | .AddSaved {..} | .SourceDone {..} => {s.playing=false;s.pending=.Some(msg)}
+        .RangePick {index} => {
+            if index<s.timeline.ranges.len() {
+                let item=s.timeline.ranges[index]
+                if item.source==s.timeline.clips[0].project.source && item.end<=n {
+                    r.start=item.start;r.end=item.end
+                    s.playing=false
+                    seek(mut s,r.start)
+                }
+            }
+        }
         .Cancel => s.pending=.Some(.SourceDone {add:false})
         .SourceReset => { r.start=0;r.end=n }
         .SourceMark {left} => {
@@ -59,7 +69,7 @@ priv fn source_panel(s:Studio,mut v:ui.View<Control>,r:SourceRange) {
     let height=vp.h-260.0
     let e=Edit {start:0,end:1,format:s.timeline.output.format}
     let (w,h)=e.dimensions(true)
-    let fit=std.num.min(width/w.to_f32(),height/h.to_f32())
+    let fit=std.num.min((width-276.0)/w.to_f32(),height/h.to_f32())
     let size=ui.Size {w:w.to_f32()*fit,h:h.to_f32()*fit}
     let view=visible(s)
     let scale=width/view.count.to_f32()
@@ -82,13 +92,16 @@ priv fn source_panel(s:Studio,mut v:ui.View<Control>,r:SourceRange) {
             v.text("dest","Insert at shot ${r.at+1}",muted)
             tool(mut v,"add","Add range",110.0,true,.SourceDone {add:true})
         }
-        v.col("preview",ui.Box {h:.Fill,align:.Center,justify:.Center,style:panel(mut v,0x08090b,7.0)}) {v =>
-            if s.offline { v.text("offline","Preview unavailable",muted) }
-            else {
-                v.image("picture",size,movie)
-                v.on_click(.Toggle)
-                camera_pointer(s,mut v)
+        v.row("workspace",ui.Box {h:.Fill,gap:12.0}) {v =>
+            v.col("preview",ui.Box {w:.Fill,h:.Fill,align:.Center,justify:.Center,style:panel(mut v,0x08090b,7.0)}) {v =>
+                if s.offline { v.text("offline","Preview unavailable",muted) }
+                else {
+                    v.image("picture",size,movie)
+                    v.on_click(.Toggle)
+                    camera_pointer(s,mut v)
+                }
             }
+            selection_panel(s,mut v,r,muted)
         }
         v.row("transport",ui.Box {align:.Center,gap:9.0}) {v =>
             v.text("position",code_time(s.frame,rate),clock)
@@ -148,5 +161,70 @@ priv fn source_panel(s:Studio,mut v:ui.View<Control>,r:SourceRange) {
             v.space()
             v.text("duration","Selected   ${code_time(r.end-r.start,rate)}   ·   ${r.end-r.start} frames",clock)
         }
+    }
+}
+
+priv fn source_ranges(t:Timeline,path:str) -> Vec<u64> {
+    let ids=Vec.new<u64>()
+    for i in 0..t.ranges.len() { if t.ranges[i].source==path {ids.push(i)} }
+    ids
+}
+
+priv fn save_selection(mut s:Studio,mut parent:Studio,root:str,c:Control,name:str)
+    needs {std.sys.Fs,std.sys.Process,std.sys.Stdio} fails {Issue,std.sys.IoError,std.json.Bad} {
+    let .Some(r)=s.source else {fail .Frame}
+    let path=std.json.encode(s.timeline.clips[0].project.source)
+    let op=if c is .RangeOrder {index,to} {
+        if to is .Some(j) {"{\"op\":\"move_range\",\"range\":$index,\"to\":$j}"}
+        else {"{\"op\":\"remove_range\",\"range\":$index}"}
+    } else {
+        "{\"op\":\"save_range\",\"source\":$path,\"start\":${r.start},\"end\":${r.end},\"name\":${std.json.encode(name)}}"
+    }
+    let rev=parent.timeline.revision
+    let t=save_sequence(root,"studio","{\"revision\":$rev,\"ops\":[$op]}")?
+    s.timeline.ranges=t.ranges.clone()
+    parent.timeline=move t
+    s.notice=if c is .SaveRange {"Saved"} else {""}
+}
+
+priv fn selection_panel(s:Studio,mut v:ui.View<Control>,r:SourceRange,hint:ui.StyleId) {
+    let ids=source_ranges(s.timeline,s.timeline.clips[0].project.source)
+    let n=ids.len()
+    v.col("selects",ui.Box {w:.Fixed {pt:264.0},h:.Fill,pad:ui.Insets.all(10.0),gap:8.0,style:panel(mut v,0x1b2028,7.0)}) {v =>
+        v.row("save",ui.Box {gap:6.0}) {v =>
+            tool(mut v,"save","+ Save range",126.0,true,.SaveRange {})
+            tool(mut v,"name","Name & save",110.0,false,.SaveRange {named:true})
+        }
+        v.text("count",if s.notice.is_empty() {"SAVED   ·   $n"} else {s.notice},hint)
+        v.scroll("ranges",ui.Box {h:.Fill,gap:6.0}) {v =>
+            for k in 0..n {
+                let index=ids[k]
+                let item=s.timeline.ranges[index]
+                let name=if item.name.is_empty() {"Range ${k+1}"} else {brief(item.name,16)}
+                v.col("range$index",ui.Box {gap:2.0}) {v =>
+                    v.row("actions",ui.Box {gap:5.0}) {v =>
+                        tool(mut v,"go",name,152.0,item.start==r.start && item.end==r.end,.RangePick {index})
+                        if k>0 {tool(mut v,"up","↑",34.0,false,.RangeOrder {index,to:.Some(ids[k-1])})}
+                        tool(mut v,"delete","×",34.0,false,.RangeOrder {index})
+                    }
+                    v.text("time","${code_time(item.start,s.timeline.rate)}   –   ${code_time(item.end-1,s.timeline.rate)}",hint)
+                }
+            }
+            if n==0 {v.text("empty","Set In and Out, then save.",hint)}
+            v.text("jump","JUMP TO   ·   VISIBLE RANGE",hint)
+            for row in 0..((s.tiles.len()+1)/2) {
+                v.row("thumb$row",ui.Box {gap:8.0}) {v =>
+                    for j in row*2..std.num.min(row*2+2,s.tiles.len()) {
+                        let tile=s.tiles[j]
+                        v.col("sample$j",ui.Box {w:.Fixed {pt:110.0},gap:2.0,align:.Center}) {v =>
+                            if !tile.image.is_none() {v.image("frame",ui.Size {w:110.0,h:62.0},tile.image)}
+                            v.text("clock",code_time(tile.frame,s.timeline.rate),hint)
+                        }
+                        v.on_click(.Seek {frame:tile.frame})
+                    }
+                }
+            }
+        }
+        if n>0 {tool(mut v,"all","Insert $n saved ranges",240.0,true,.AddSaved {media:r.media,at:r.at})}
     }
 }

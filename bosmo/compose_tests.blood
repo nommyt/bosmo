@@ -83,7 +83,7 @@ test "music drag only moves the selected lane, split and remove keep a valid sel
         let s=demo_studio()?
         s.timeline.music=[Song {path:"1.wav",duration:6.0},Song {path:"2.wav",duration:4.5,offset:0.5}]
         s.lane=1
-        let drag=ruler_drag(s,2.0,60.0,82.0,60.0,0.0,true)
+        let drag=ruler_drag(s,2.0,60.0,lane_y(s,1),60.0,0.0,true)
         try_button(mut s,drag)?
         assert s.timeline.music[0].start==0.0 && s.timeline.music[1].start==30.0/s.timeline.rate.value()
         assert s.timeline.music[1].duration==4.5 && s.timeline.music[1].offset==0.5
@@ -171,9 +171,12 @@ test "the desktop tabs dispatch real cut, sound and title controls" {
         let sh=ui.Window.headless(.Dark)
         let text=ui.OutlineText {}
         let _=w.step_with(s,mut sh,text,studio_draw)
-        w.input_with(mut s,.Down {x:1215.0,y:265.0},studio_draw,studio_on)
-        w.input_with(mut s,.Up {x:1215.0,y:265.0},studio_draw,studio_on)
+        w.input_with(mut s,.Down {x:1215.0,y:374.0},studio_draw,studio_on)
+        w.input_with(mut s,.Up {x:1215.0,y:374.0},studio_draw,studio_on)
         assert s.pending.take() is .Some(.Speed {..})
+        w.input_with(mut s,.Down {x:1215.0,y:218.0},studio_draw,studio_on)
+        w.input_with(mut s,.Up {x:1215.0,y:218.0},studio_draw,studio_on)
+        assert s.pending.take() is .Some(.Slip {delta:1})
         w.input_with(mut s,.Down {x:1155.0,y:134.0},studio_draw,studio_on)
         w.input_with(mut s,.Up {x:1155.0,y:134.0},studio_draw,studio_on)
         assert s.section==1

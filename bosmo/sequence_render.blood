@@ -94,7 +94,7 @@ priv fn render_ordered(t: Timeline,spans: [Span],first: u64,count: u64,mode: Mod
         Handle { raw }
     }
     defer { if std.os.target() is .MacOs { release_sample(cache) } }
-    let writer: Option<MovieSink> = if preview { .None } else { .Some(start_writer(file,w,h,t.rate,t.output.quality ?? 1)?) }
+    let writer: Option<MovieSink> = if preview { .None } else { .Some(start_writer(file,w,h,t.rate,t.output.quality ?? 1,t.output.h264 ?? false)?) }
     defer { if writer is .Some(sink) { close_writer(sink) } }
     let pixels = Vec.filled<u8>(if preview {w*h*4} else {0},0)
     let a: Option<Stream> = .None
@@ -159,6 +159,9 @@ priv fn sequence_output(t: Timeline,spans: [Span],frame: u64,mode: Mode,output: 
     let temp = std.r#test.TempDir.new_in(dir,"bosmo-sequence")?
     defer std.r#test.TempDir.close_quiet(move temp)
     let file = temp.join(if mode is .Still { "frame.png" } else { "render.mp4" })?
+    let cover:Option<u64> = if mode is .Export {t.output.cover} else {.None}
+    let jpg=std.path.with_extension(output,"jpg") ?? ""
+    if cover.is_some() && (jpg.is_empty() || std.sys.Fs.exists(jpg)?) {fail .Output}
     let stats = if mode is .Still { sequence_picture(t,spans,frame,1,mode,file)? }
     else {
         let movie = temp.join("video.mp4")?
@@ -174,10 +177,25 @@ priv fn sequence_output(t: Timeline,spans: [Span],frame: u64,mode: Mode,output: 
         let result = render_sequence(t,spans,0,total(spans),mode,movie,channel,stop)?
         if canceled(stop) { fail .Canceled }
         if !progress_line(channel,t.revision,"finalizing",99) { fail .Output }
-        join_movie(movie,audio,worker.take(),file)?
+        join_movie(movie,audio,worker.take(),file,t.output)?
         result
     }
     if canceled(stop) { fail .Canceled }
+    if mode is .Export && ((t.output.h264 ?? false) || cover.is_some()) {
+        let check=verify_export(t,total(spans),file,true) catch {std.json.Bad {..} => fail .Output,_ => ?}
+        if !check.ok {fail .Output}
+    }
+    if canceled(stop) { fail .Canceled }
+    if cover is .Some(f) {
+        let image=temp.join("cover.jpg")?
+        let cmd=media_tool("ffmpeg")
+        cmd.args=["-nostdin","-v","error","-n","-i",file.clone(),"-vf","select=eq(n\\,$f)",
+            "-frames:v","1","-q:v","2","-update","1",image.clone()]
+        let _=std.sys.Process.run(cmd) catch { _ => fail .Output }
+        if canceled(stop) {fail .Canceled}
+        std.sys.Fs.link_os(std.path.OsPath.from_str(image),std.path.OsPath.from_str(jpg))?
+    }
+    errdefer { if cover.is_some() {std.sys.Fs.remove(jpg) ?? ()} }
     std.sys.Fs.link_os(std.path.OsPath.from_str(file),std.path.OsPath.from_str(output))?
     let _=progress_line(channel,t.revision,"complete",100)
     stats

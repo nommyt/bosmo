@@ -1,18 +1,23 @@
 # Bosmo
 
-Bosmo is an in-progress, local Blood port of Rosmo 0.27, based on `f88bc1f`. Use it to turn DJI Osmo 360 recordings into stabilized, graded HEVC movies or [edit a multi-shot sequence](BOSMO-TIMELINE.md) with speed ramps, music, captions, markers and transitions. The Blood package builds independently of Cargo. The original Rust implementation lives separately. You can use both editors on separate project files.
+Bosmo is an in-progress, local Blood port of Rosmo 0.27, based on `f88bc1f`. Use it to turn DJI Osmo 360 recordings into stabilized, graded H.264 or HEVC movies or [edit a multi-shot sequence](BOSMO-TIMELINE.md) with speed ramps, music, captions, markers and transitions. The Blood package builds independently of Cargo. The original Rust implementation lives separately. You can use both editors on separate project files.
 
-## Cutting a Reel in Bosmo 0.2.12
+## Cutting a Reel in Bosmo 0.2.13
 
-Version 0.2.12 keeps the playhead, trim handles, music and keyframes visible on busy timelines by drawing the timeline in smaller batches.
+The desktop editor and [timeline operations](BOSMO-TIMELINE.md) share the same edits and undo history. Older versions can reject projects saved with new settings. Keep a copy if you need to use an older build.
 
 1. In **Media**, click a recording to preview it for the end of the timeline. To insert at a particular cut, drag the recording there. Both open **Source** without changing the edit.
-2. Scrub the source filmstrip, step with the arrow keys and mark the first and last frames with **I** and **O**. Both frames are included. Click either timecode to revisit that boundary. **Space** plays or pauses the range. **Reset** selects the full recording. **Back** or Escape discards the selection. **Add range** inserts the selection as one undoable edit. Camera moves in Source are for inspection only.
+2. Scrub the source filmstrip, step with the arrow keys and mark the first and last frames with **I** and **O**. Both frames are included. Click either timecode to revisit that boundary. **Space** plays or pauses the range. **Reset** selects the full recording. **Back** or Escape discards the unsaved selection. Use **Save range** or **Name & save** to keep several selects from this recording. Click a timestamped thumbnail to jump there. Click a saved range to recall it, use ↑ to move it up or × to remove it. Insert all saved ranges in the displayed order as one undoable edit. **Add range** inserts the selection as one undoable edit. Camera moves in Source are for inspection only.
 3. Hover over the timeline to preview another moment without moving the playhead. Filmstrips and hover images use a fixed view of the second lens, preferring the paired LRF proxy when available. Use the main viewer to judge the actual stitch, camera, color and titles.
 4. Drag a clip’s left or right bracket to trim or extend it. The amber line and source time follow the drag. Release to save one change and shift subsequent shots. **Snap** attracts brackets and keyframes to nearby cuts, markers and the playhead. Turn it off for finer adjustments. Scroll to zoom while keeping the playhead visible. Shift-scroll pans freely. **Fit** restores the full timeline.
 5. Right-drag in the main viewer to look around. **Auto-key** starts off. **Save view as key** commits the draft camera angle. Escape or a seek discards it. Enable **Auto-key** in Camera to record changes on release.
 6. Choose **9:16**. **Guides** shows a gold rectangle based on [Meta’s Reels safe zone](https://business-auth.facebook.com/business/ads-guide/update/video/instagram-reels/traffic?locale=en_GB) and a dashed line at the start of the lower third. Leave 6% on either side, 14% at the top and 35% at the bottom for controls. Actual overlays vary. **360°** shows the surrounding scene with an approximate outline of your crop. Both overlays stay out of exports.
-7. In **Export**, select **Reel 1080p** for 1080 × 1920 at 30 fps and Standard quality, or **4K landscape** for 3840 × 2160 at the timeline rate and High quality. Adjust any setting, including audio, then choose **Export MP4**. Changing the export frame rate leaves the edit clock alone.
+7. In **Edit → Cut**, slip by ±1 or ±10 source frames. The displayed number of delivery frames stays fixed, even when converting 29.97 fps to 30 fps. Disable **Move camera keys with slip** to anchor keyframes to their original source positions. The whole move is refused if an edge, moving key or speed knot would pass the file bounds. Source tracking, effects and markers stay with the recording.
+8. In **Edit → Sound**, the camera waveform follows the current shot. **Wind filter** applies a 130 Hz high-pass filter. **10 ms fades** softens the ends of that shot without moving the picture cuts. Imported tracks have individual waveform rows, levels, mute, solo, wind filtering and fades. Click a row to select it or drag to reposition it. The inspector arrows reach additional groups of three. Solo is a saved mix setting and affects export.
+9. Select the music track and apply **Detect … BPM** to display violet beat ticks. Adjust tempo with − and + or use **Align beat to playhead**. **Snap** attracts trims, keys, titles and audio moves to the grid. **Clear** removes the grid. Detection estimates a steady pulse from up to 90 seconds of the selected audio. It can choose a half or double tempo or miss a weak beat. Reapply after moving or trimming music. Waveforms show the first 20 minutes of each selection.
+10. In **Export**, select **Reel 1080p** for 1080 × 1920 H.264 at 30 fps and Standard quality, or **4K landscape** for 3840 × 2160 HEVC at the timeline rate and High quality. Use **Use current frame** to add a JPEG of the delivered frame, including titles. **Exclude music tracks** keeps camera, voice and bypass audio while omitting music from this export. Choose **Export MP4**. Bosmo fully decodes H.264 and cover exports before publishing either file. Changing the export frame rate leaves the edit clock alone.
+
+Linux encodes H.264 directly with h264_nvenc on NVIDIA or libx264 on CPU. The macOS writer renders HEVC, then uses FFmpeg with libx264 during finalization for H.264 delivery. Install FFmpeg with the codecs you intend to use.
 
 For a direct launch, use `bosmo studio DIR --source INDEX` with a zero-based Media index, `bosmo studio DIR --delivery` for the export panel or `bosmo studio DIR FRAME --skim OTHER_FRAME` to preview a second timeline position.
 
@@ -62,9 +67,9 @@ The smoke test generates a short dual-lens fixture, renders a still, tests seams
 | BOSMO_BACKEND | Video processing |
 | --- | --- |
 | `auto` (default) | Try NVIDIA, other EGL hardware, then software. Retry unsupported NVIDIA decoding or encoder initialization with software codecs. |
-| `nvidia` | Require NVIDIA OpenGL, CUDA/NVDEC for playback and HEVC NVENC for delivery. The driver and FFmpeg must support the recording and output format. |
+| `nvidia` | Require NVIDIA OpenGL, CUDA/NVDEC for playback and H.264 or HEVC NVENC for delivery. The driver and FFmpeg must support the recording and output format. |
 | `gpu` | Prefer another hardware adapter such as an AMD iGPU. Use FFmpeg CPU codecs on non-NVIDIA devices. |
-| `cpu` | Mesa llvmpipe compute, FFmpeg software decode and libx265. |
+| `cpu` | Mesa llvmpipe compute, FFmpeg software decode and libx264 or libx265. |
 
 The [Linux renderer](linux/render.c) needs EGL device enumeration and OpenGL 4.3 compute shaders. `--backend` compiles the shaders and prints the preferred codecs. Confirm codec use with `BOSMO_VERBOSE=1` on a real export. The [video backend](linux/media.c) transfers the decoded lens planes through host memory to OpenGL and reads rendered P010 back for encoding. The report's `direct` flag identifies the built-in writer. These transfers still use memory bandwidth. NVIDIA acceleration does not require the CUDA development toolkit.
 

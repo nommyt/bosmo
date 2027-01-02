@@ -68,7 +68,7 @@ pub fn Shot.position(s: Shot, time: f64) -> f64 {
 
 priv fn tick(s: Shot, frame: u64, rate: Rate) -> f64 {
     if s.curve.is_empty() {
-        return std.f64.round(frame.to_f64()*rate.value()/(s.rate.value()*s.speed))
+        return std.f64.round((frame.to_f64()-(s.phase ?? 0).to_f64())*rate.value()/(s.rate.value()*s.speed))
     }
     std.f64.floor(s.elapsed(frame.to_f64())*rate.value()/s.rate.value()+0.5)
 }
@@ -84,12 +84,14 @@ pub fn Shot.sample(s: Shot, local: u64, rate: Rate) -> u64 {
     let src = if !s.curve.is_empty() {
         std.f64.floor(s.position((t+0.5)*s.rate.value()/rate.value())-0.0000001)
     } else if s.speed == 1.0 {
-        std.f64.round(t*s.rate.value()/rate.value())
-    } else { std.f64.floor((t+0.5)*(s.rate.value()*s.speed/rate.value())) }
+        std.f64.round(t*s.rate.value()/rate.value())+(s.phase ?? 0).to_f64()
+    } else { std.f64.floor((t+0.5)*(s.rate.value()*s.speed/rate.value()))+(s.phase ?? 0).to_f64() }
     std.num.clamp(src,e.start.to_f64(),(e.end-1).to_f64()).to_u64()
 }
 
 pub fn Shot.timing(s: Shot) fails { Issue } {
+    if s.phase is .Some(p) && (p< -4000000 || p>4000000) { fail .Timing }
+    if s.mic is .Some(m) && (m.in_ms>1000 || m.out_ms>1000) { fail .Timing }
     if !(s.rate.den > 0 && s.rate.num <= 2147483647 && s.rate.value() >= 1.0 && s.rate.value() <= 240.0 &&
         s.speed >= 0.25 && s.speed <= 8.0 && s.volume >= 0.0 && s.volume <= 200.0) { fail .Timing }
     if !s.curve.is_empty() && (s.speed != 1.0 || s.curve.len() < 2 || s.curve.len() > 32) { fail .Timing }

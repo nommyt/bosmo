@@ -21,6 +21,8 @@ priv fn music_edit(s:Studio,action:MusicAction,value:f64) -> str fails { Issue }
         .Keep => "\"role\":\"keep\""
         .Volume => "\"volume\":${std.num.clamp(value,0.0,200.0)}"
         .Place => "\"start\":$at"
+        .Solo => "\"solo\":${!(m.solo ?? false)}"
+        .Wind => "\"wind\":${!(m.wind ?? false)}"
         .Mute => "\"muted\":${!m.muted}"
         .FadeIn => "\"fade_in\":${std.num.clamp(value,0.0,std.num.max(0.0,m.duration-m.fade_out))}"
         .FadeOut => "\"fade_out\":${std.num.clamp(value,0.0,std.num.max(0.0,m.duration-m.fade_in))}"

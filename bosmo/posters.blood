@@ -94,22 +94,23 @@ priv fn cover_step(mut l: Loader,mut s: Studio,mut sh: ui.Window,wait: u64) -> b
     s.next_cover<end || l.child.is_some()
 }
 
-priv fn collect_frame(mut l:Loader,wait:u64) -> bool needs {std.sys.Process} {
+priv fn collect_frame(mut l:Loader,wait:u64,audio:bool=false) -> bool needs {std.sys.Process} {
     let .Some(c)=l.child.take() else { return false }
     let complete=false
-    let bad=std.perf.now_ns()-l.started>5000000000
+    let limit:u64=if audio {WAVE_LIMIT} else {THUMB_W*THUMB_H*4}
+    let bad=std.perf.now_ns()-l.started>(if audio {30000000000} else {5000000000})
     while !bad && !complete {
         let n=c.read_stdout_within(mut l.data,wait) catch {
             std.sys.IoError {kind:.TimedOut,..} => break
             std.sys.IoError { .. } => { bad=true;break }
         }
         complete=n==0
-        bad=l.data.len()>THUMB_W*THUMB_H*4
+        bad=l.data.len()>limit
     }
     if bad { c.abort();return false }
     if complete {
         return (c.close_exit() ?? std.sys.Exit.Code(1))==std.sys.Exit.Code(0) &&
-            l.data.len()==THUMB_W*THUMB_H*4
+            (if audio { l.data.len()>=40 } else { l.data.len()==limit })
     }
     stop_cover(std.mem.replace(mut l.child,.Some(move c)))
     false

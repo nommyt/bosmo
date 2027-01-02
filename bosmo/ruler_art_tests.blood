@@ -17,20 +17,20 @@ test "twelve short shots retain the last trim handles, music and playhead beyond
     let art=ruler_art(s,1200.0)
     assert ruler_pages(art)>1 && art.flags.len()==12
     let last=art.lines[art.lines.len()-2]
-    assert last.color==0xffb34a && last.t==87.0 && last.x>1100.0
+    assert last.color==0xffb34a && last.t==87.0+wave_height(s) && last.x>1100.0
     let rail=false
     let drawn_over_rail=false
     let music=false
     for l in art.lines {
         if l.x==1199.0 && l.y==29.0 && l.t==65.0 { rail=true }
         if rail && l.x>1190.0 && l.color==0xeef6ff { drawn_over_rail=true }
-        if l.y==82.0 && l.color==0x54c9af { music=true }
+        if l.y==lane_y(s,0) && l.color==0x22655d { music=true }
     }
     assert rail && music && drawn_over_rail
     let count:u64=0
     let flags:u64=0
     for page in 0..ruler_pages(art) {
-        let c=ui.canvas.Ctx.new(ui.Rect.new(0.0,0.0,1200.0,90.0),0)
+        let c=ui.canvas.Ctx.new(ui.Rect.new(0.0,0.0,1200.0,90.0+wave_height(s)),0)
         paint_ruler_page(art,mut c,page)
         assert c.dropped()==0
         count+=c.len()
@@ -45,7 +45,7 @@ test "a full marker batch does not hide the next flag or repeat earlier strokes"
     s.pins=markers(s.timeline,s.spans)
     let art=ruler_art(s,1200.0)
     assert ruler_pages(art)==2 && art.lines.len()<ui.canvas.CTX_STROKES
-    let c=ui.canvas.Ctx.new(ui.Rect.new(0.0,0.0,1200.0,90.0),0)
+    let c=ui.canvas.Ctx.new(ui.Rect.new(0.0,0.0,1200.0,90.0+wave_height(s)),0)
     paint_ruler_page(art,mut c,1)
     assert c.len()==0 && c.tri_len()==1 && c.dropped()==0
 }

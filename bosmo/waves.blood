@@ -1,0 +1,255 @@
+namespace bosmo
+
+// Keep 100 peaks per second. A single asynchronous decoder services the
+// visible lanes and bounds temporary PCM to 20 minutes of mono at 4 kHz.
+priv const WAVE_LIMIT:u64=4800000
+priv struct Wave {
+    path:str=""
+    offset:f64=0.0
+    duration:f64=0.0
+    wind:bool=false
+    peaks:Vec<u8>=[]
+    tempo:Option<BeatGrid> = .None
+}
+
+priv fn wave_matches(w:Wave,m:Song) -> bool {
+    w.path==m.path && w.offset==m.offset && w.duration==m.duration && w.wind==(m.wind ?? false)
+}
+
+priv fn start_wave(m:Song) -> std.sys.IoChild needs {std.sys.Process,std.sys.Fs} fails {std.sys.IoError} {
+    let cmd=media_tool("ffmpeg")
+    let length=if m.duration>0.0 {std.num.min(1200.0,m.duration)} else {1200.0}
+    cmd.args=["-nostdin","-v","error","-ss",time_string(m.offset),"-i",m.path.clone(),"-t",time_string(length),
+        "-map","0:a:0","-af",if m.wind ?? false {"highpass=f=130:p=2"} else {"anull"},
+        "-ac","1","-ar","4000","-f","u8","pipe:1"]
+    let opts=std.sys.SpawnOptions.piped()
+    opts.stdin=.Null
+    opts.stderr=.Null
+    std.sys.spawn_io(cmd,opts)?
+}
+
+// Correlate high-frequency attacks one and two beats apart. Sustained
+// volume carries little information about the beat.
+priv fn beat_estimate(flux:[f64]) -> Option<BeatGrid> {
+    let n=flux.len()
+    if n<300 {return .None}
+    let mean=0.0
+    for x in flux {mean+=x}
+    mean/=n.to_f64()
+    let power=0.0
+    for x in flux {power+=(x-mean)*(x-mean)}
+    if power<1.0 {return .None}
+    let best=power*0.12
+    let period:u64=0
+    for lag in 30..87 {
+        let score=0.0
+        for i in lag..n {
+            let attack=flux[i]-mean
+            score+=attack*(flux[i-lag]-mean)
+            if i>=2*lag {score+=0.5*attack*(flux[i-2*lag]-mean)}
+        }
+        if score>best {period=lag;best=score}
+    }
+    if period==0 {return .None}
+    // A whole-bin period would drift by almost a quarter of a second
+    // over 90 seconds of 128 BPM. Refine near the correlation peak.
+    let low=std.f64.floor(60000.0/(period+1).to_f64()).to_u64()
+    let high=std.f64.round(60000.0/(period-1).to_f64()).to_u64()
+    let grid=BeatGrid {bpm:0.0}
+    let maximum=0.0
+    for tenth in low..(high+1) {
+        let spacing=60000.0/tenth.to_f64()
+        let totals=Vec.filled<f64>(period+3,0.0)
+        for i in 0..n {
+            let bin=i.to_f64()-std.f64.floor(i.to_f64()/spacing)*spacing
+            let bucket=std.f64.round(bin).to_u64()
+            let k=if bucket.to_f64()>=spacing {0} else {bucket}
+            totals[k]+=flux[i]
+        }
+        for k in 0..totals.len() {
+            let score=totals[k]*(if tenth%10==0 {1.02} else {1.0})
+            if score>maximum {
+                maximum=score
+                grid=BeatGrid {bpm:tenth.to_f64()/10.0,offset:k.to_f64()/100.0}
+            }
+        }
+    }
+    .Some(grid)
+}
+
+priv fn read_wave(mut w:Wave,pcm:[u8]) {
+    let flux=Vec.new<f64>()
+    let prev=0.0
+    for i in 0..(pcm.len()/40) {
+        let peak:u64=0
+        let energy=0.0
+        let start=i*40
+        for k in start..(start+40) {
+            let x=pcm[k].to_f64()
+            peak=std.num.max(peak,std.f64.abs(x-128.0).to_u64())
+            if k>start {energy+=std.f64.abs(x-pcm[k-1].to_f64())}
+        }
+        if i<9000 {flux.push(std.num.max(0.0,energy-prev));prev=energy}
+        w.peaks.push(peak.to_u8())
+    }
+    w.tempo=beat_estimate(flux)
+}
+
+priv fn detect_beats(m:Song) -> BeatGrid needs {std.sys.Fs,std.sys.Process} fails {Issue,std.sys.IoError} {
+    let l=Loader {data:std.bytes.Bytes.with_capacity(96000),child:.Some(start_wave(m)?),started:std.perf.now_ns()}
+    defer stop_loader(move l)
+    while l.child.is_some() {
+        if collect_frame(mut l,50000000,true) {
+            let w=Wave {}
+            read_wave(mut w,l.data.view_of())
+            let .Some(g)=w.tempo else {fail .Timing}
+            g.offset+=m.start
+            return g
+        }
+    }
+    fail .Sample
+}
+
+priv fn first_lane(s:Studio) -> u64 { if s.lane>=s.timeline.music.len() {0} else {(s.lane/3)*3} }
+priv fn last_lane(s:Studio) -> u64 { std.num.min(s.timeline.music.len(),first_lane(s)+3) }
+priv fn wave_height(s:Studio) -> f32 {
+    let count=last_lane(s)-first_lane(s)
+    if count==0 {0.0} else {count.to_f32()*22.0-12.0}
+}
+priv fn lane_y(s:Studio,j:u64) -> f32 { 86.0+(j-first_lane(s)).to_f32()*22.0 }
+
+priv fn camera_track(shot:Shot) -> Song {
+    let e=shot.project.edit
+    Song {path:shot.project.source.clone(),offset:e.start.to_f64()/shot.rate.value(),
+        duration:(e.end-e.start).to_f64()/shot.rate.value(),wind:.Some((shot.mic ?? Mic {}).wind)}
+}
+
+priv fn wave_request(mut l:Loader,mut w:Wave,m:Song,j:u64) needs {std.sys.Process,std.sys.Fs} {
+    w=Wave {path:m.path.clone(),offset:m.offset,duration:m.duration,wind:m.wind ?? false}
+    l.media=j
+    l.started=std.perf.now_ns()
+    l.data.clear()
+    let child=start_wave(m) catch {std.sys.IoError {..} => return}
+    stop_cover(std.mem.replace(mut l.child,.Some(move child)))
+}
+
+priv fn wave_step(mut s:Studio,mut l:Loader,headless:bool) -> bool needs {std.sys.Fs,std.sys.Process} {
+    let n=s.timeline.music.len()
+    let camera=s.pane==4 && s.section==1 && !s.spans.is_empty() && s.source.is_none()
+    if l.child.is_some() && l.media==32 {
+        if camera && wave_matches(s.camera_wave,camera_track(s.timeline.clips[shot_at(s.spans,s.frame)])) {
+            if collect_frame(mut l,if headless {8000000} else {0},true) {read_wave(mut s.camera_wave,l.data.view_of())}
+            return true
+        }
+        stop_cover(l.child.take())
+        s.camera_wave=Wave {}
+    }
+    if l.child.is_some() {
+        let j=l.media
+        if j>=n || j>=s.waves.len() || !wave_matches(s.waves[j],s.timeline.music[j]) {
+            stop_cover(l.child.take())
+        } else {
+            if collect_frame(mut l,if headless {8000000} else {0},true) { read_wave(mut s.waves[j],l.data.view_of()) }
+            return true
+        }
+    }
+    if s.playing || s.source.is_some() {return false}
+    if s.waves.len()<n {
+        s.waves.reserve(n-s.waves.len())
+        while s.waves.len()<n {s.waves.push(Wave {})}
+    }
+    for j in first_lane(s)..last_lane(s) {
+        let m=s.timeline.music[j]
+        if wave_matches(s.waves[j],m) { continue }
+        wave_request(mut l,mut s.waves[j],m,j)
+        return true
+    }
+    if camera {
+        let shot=s.timeline.clips[shot_at(s.spans,s.frame)]
+        if shot.has_audio {
+            let mic=camera_track(shot)
+            if !wave_matches(s.camera_wave,mic) {
+                wave_request(mut l,mut s.camera_wave,mic,32)
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn wave_lines(mut c:RulerArt,w:Wave,a:f32,b:f32,y:f32,width:f32,scale:f32,color:u32) {
+    let n=w.peaks.len()
+    if n==0 || scale<=0.0 {return}
+    let stop=std.num.min(width,std.num.min(b,a+n.to_f32()*scale))
+    let x=std.num.max(0.0,a)
+    while x<stop {
+        let start=std.num.min(n-1,((x-a)/scale).to_u64())
+        let end=std.num.min(n,std.num.max(start+1,((x+2.0-a)/scale).to_u64()))
+        let peak:u8=0
+        for k in start..end {peak=std.num.max(peak,w.peaks[k])}
+        let size=std.num.max(0.5,std.f32.sqrt(peak.to_f32()/128.0)*8.0)
+        ruler_line(mut c,x,y-size,x,y+size,1.5,color)
+        x+=2.0
+    }
+}
+
+priv fn beat_tools(s:Studio,mut v:ui.View<Control>) {
+    let j=s.lane
+    let m=s.timeline.music[j]
+    let g=s.timeline.grid ?? BeatGrid {bpm:120.0}
+    let bpm=std.f64.round(g.bpm*10.0).to_u64()
+    let active=s.timeline.grid.is_some()
+    v.row("beats",ui.Box {gap:6.0}) {v =>
+        if j<s.waves.len() && wave_matches(s.waves[j],m) && s.waves[j].tempo is .Some(found) {
+            tool(mut v,"auto","Detect ${std.f64.round(found.bpm).to_u64()} BPM",144.0,false,
+                .SetGrid {bpm:found.bpm,offset:m.start+found.offset})
+        } else {tool(mut v,"manual","Set 120 BPM",144.0,false,.SetGrid {bpm:120.0})}
+        if active { tool(mut v,"off","Clear",84.0,false,.SetGrid {bpm:0.0}) }
+    }
+    step_row(mut v,"tempo",if active {"${bpm/10}.${bpm%10} BPM"} else {"Tempo · 120 BPM"},
+        .SetGrid {bpm:std.num.max(40.0,g.bpm-1.0),offset:g.offset},
+        .SetGrid {bpm:std.num.min(240.0,g.bpm+1.0),offset:g.offset})
+    tool(mut v,"align","Align beat to playhead",234.0,false,.SetGrid {bpm:g.bpm,offset:s.frame.to_f64()/s.timeline.rate.value()})
+}
+
+// Map beats from the rendered clock one shot at a time. Applying a single
+// global frame-rate multiplier accumulates rounding errors at short cuts.
+priv fn beat_points(s:Studio,scale:f32) -> Vec<u64> {
+    let points=Vec.new<u64>()
+    if scale<=0.0 {return points}
+    let t=s.timeline
+    let .Some(g)=t.grid else {return points}
+    let rate=export_rate(t)
+    let ratio=rate.value()/t.rate.value()
+    let step=60.0*rate.value()/g.bpm
+    let first=g.offset*rate.value()
+    let view=visible(s)
+    let end=view.start+view.count
+    let interval=step
+    while interval*scale.to_f64()/ratio<10.0 {interval*=2.0}
+    let start=0.0
+    for i in 0..s.spans.len() {
+        let span=s.spans[i]
+        if span.start>=end {break}
+        let count=t.clips[i].duration(rate).to_f64()
+        let overlap=if span.overlap>0 {std.num.max(1.0,std.f64.round(span.overlap.to_f64()*ratio))} else {0.0}
+        let next=start+count-overlap
+        if next<=start {return []}
+        let stop=span.end-span.overlap
+        if stop>view.start {
+            let left=start+(std.num.max(view.start,span.start)-span.start).to_f64()*ratio
+            let right=std.num.min(next,start+(end-span.start).to_f64()*ratio+1.0)
+            let beat=first+std.f64.floor((left-first)/interval)*interval
+            while beat<right {
+                let tick=std.f64.round(beat)
+                if tick>=start && tick<next {
+                    let f=span.start+std.f64.round((tick-start)/ratio).to_u64()
+                    if f>=view.start && f<end && f<stop {points.push(f)}
+                }
+                beat+=interval
+            }
+        }
+        start=next
+    }
+    points
+}

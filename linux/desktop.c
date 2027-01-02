@@ -104,9 +104,9 @@ void bosmo_volume(Audio *a, float gain) {
 int64_t bosmo_dialog(uint64_t kind, const char *value, char *out, size_t capacity) {
     char *args[12] = {"zenity", "--title=Bosmo"};
     char *initial = NULL;
-    if (kind == 3) {
+    if (kind == 3 || kind == 4) {
         args[2] = "--entry";
-        args[3] = "--text=Caption text";
+        args[3] = kind == 4 ? "--text=Range name" : "--text=Caption text";
         if (asprintf(&initial, "--entry-text=%s", value) < 0)
             return -1;
         args[4] = initial;

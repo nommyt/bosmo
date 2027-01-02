@@ -60,17 +60,23 @@ priv fn knots(data: std.json.Cursor) -> Vec<Knot> fails { std.json.Bad,Issue } {
 }
 
 priv fn output_settings(op: std.json.Cursor, old: Output) -> Output fails { std.json.Bad,Issue } {
-    fields(op,"format size audio quality fps hevc hardware")?
+    fields(op,"format size audio quality fps hevc hardware h264 cover clear_cover omit_music")?
     let quality=op.u64_or("quality",old.quality ?? 1)?
     let fps=op.u64_or("fps",old.fps ?? 0)?
     if !op.bool_or("hevc",true)? || !op.bool_or("hardware",true)? || quality>2 || !valid_fps(fps) { fail .Unsupported }
-    Output { format:op.u64_or("format",old.format)?,size:op.u64_or("size",old.size)?,audio:op.bool_or("audio",old.audio)?,
+    let cover=old.cover
+    if op.bool_or("clear_cover",false)? { cover=.None }
+    if op.opt_field("cover")? is .Some(f) { cover=.Some(f.as_u64()?) }
+    let h264=op.bool_or("h264",old.h264 ?? false)?
+    let omit=op.bool_or("omit_music",old.omit_music ?? false)?
+    Output { cover,h264:if h264 {.Some(true)} else {.None},omit_music:if omit {.Some(true)} else {.None},
+        format:op.u64_or("format",old.format)?,size:op.u64_or("size",old.size)?,audio:op.bool_or("audio",old.audio)?,
         fps:if fps==0 {.None} else {.Some(fps)},quality:if quality==1 {.None} else {.Some(quality)},ducking:old.ducking }
 }
 
 priv fn music_data(root: str,op: std.json.Cursor) -> Song
     needs { std.sys.Fs,std.sys.Process } fails { std.sys.IoError,std.json.Bad,Issue } {
-    fields(op,"path lane start offset duration volume fade_in fade_out muted role")?
+    fields(op,"path lane start offset duration volume fade_in fade_out muted role solo wind")?
     let m = Song { path:source_file(root,op.field("path")?.as_str()?)? }
     update_voice(mut m,op)?
     m
@@ -79,6 +85,23 @@ priv fn music_data(root: str,op: std.json.Cursor) -> Song
 priv fn apply_one(mut t: Timeline, root: str, op: std.json.Cursor)
     needs { std.sys.Fs,std.sys.Process } fails { std.sys.IoError,std.json.Bad,Issue } {
     let kind = op.field("op")?.as_str()?
+    if kind=="save_range" || kind=="remove_range" || kind=="move_range" || kind=="insert_range" {
+        select_op(mut t,root,op,kind)?
+        return
+    }
+    if kind=="detect_beats" {
+        fields(op,"lane")?
+        let lane=op.u64_or("lane",0)?
+        if lane>=t.music.len() {fail .Frame}
+        t.grid=.Some(detect_beats(t.music[lane])?)
+        return
+    }
+    if kind=="beats" {
+        fields(op,"bpm offset")?
+        let bpm=op.field("bpm")?.as_f64()?
+        t.grid=if bpm==0.0 { .None } else { .Some(BeatGrid {bpm,offset:op.f64_or("offset",0.0)?}) }
+        return
+    }
     if kind=="mark" {
         fields(op,"index mark")?
         let change=op.field("mark")?.decode<Mark>()?
@@ -110,7 +133,11 @@ priv fn apply_one(mut t: Timeline, root: str, op: std.json.Cursor)
         t.lens_trims=[]
         return
     }
-    if kind == "output" { t.output = output_settings(op,t.output)?; return }
+    if kind == "output" {
+        if op.opt_field("cover")? is .Some(f) && f.as_u64()?>=total(t.plan()?) {fail .Frame}
+        t.output = output_settings(op,t.output)?
+        return
+    }
     if kind=="ducking" {
         fields(op,"settings")?
         t.output.ducking=.Some(duck_edit(t.output.ducking ?? Ducking {},op.field("settings")?)?)
@@ -128,7 +155,7 @@ priv fn apply_one(mut t: Timeline, root: str, op: std.json.Cursor)
         let lane = op.field("lane")?.as_u64()?
         if lane>=t.music.len() { fail .Frame }
         let options = op.field("settings")?
-        fields(options,"start offset duration volume fade_in fade_out muted role")?
+        fields(options,"start offset duration volume fade_in fade_out muted role solo wind")?
         update_voice(mut t.music[lane],options)?
         return
     }
@@ -182,6 +209,17 @@ priv fn apply_one(mut t: Timeline, root: str, op: std.json.Cursor)
             let n = t.clips.len()
             if n>0 { t.clips[n-1].join = Join {} }
         }
+        "slip" => {
+            fields(op,"index frames keys")?
+            let delta=op.field("frames")?.decode<i64>()?
+            slip_shot(mut t.clips[i],delta,op.bool_or("keys",true)?)?
+        }
+        "mic" => {
+            fields(op,"index wind in_ms out_ms")?
+            let old=t.clips[i].mic ?? Mic {}
+            t.clips[i].mic=.Some(Mic {wind:op.bool_or("wind",old.wind)?,
+                in_ms:op.u64_or("in_ms",old.in_ms)?,out_ms:op.u64_or("out_ms",old.out_ms)?})
+        }
         "trim" => {
             fields(op,"index start end")?
             t.clips[i].project.edit.start = op.u64_or("start",t.clips[i].project.edit.start)?
@@ -203,6 +241,7 @@ priv fn apply_one(mut t: Timeline, root: str, op: std.json.Cursor)
                 if op.opt_field("preset")?.is_some() { fail .Timing }
                 knots(p)?
             } else { ramp(op.field("preset")?.as_str()?,e.start,e.end)? }
+            t.clips[i].phase=.None
             t.clips[i].curve = points
             t.clips[i].speed = 1.0
         }
