@@ -158,15 +158,18 @@ def update(check_only):
     if api("")["id"] != REPO_ID:
         raise ValueError("Unexpected GitHub repository")
     # macOS owns /releases/latest. Linux releases use a separate tag per commit.
-    releases = api("/releases?per_page=100")
-    for release in releases:
+    # The release list can put an older Linux build before a newer one.
+    builds = []
+    for release in api("/releases?per_page=100"):
         tag = release["tag_name"]
         if (not release["draft"] and not release["prerelease"] and
+                release.get("published_at") and
                 tag.startswith("linux-") and SHA.fullmatch(tag[6:]) and
                 any(a["name"] == ASSET for a in release["assets"])):
-            break
-    else:
+            builds.append(release)
+    if not builds:
         return "Waiting for the first published Linux build"
+    tag = max(builds, key=lambda r: (r["published_at"], r["id"]))["tag_name"]
     commit = tag[6:]
     current = installed(CURRENT)
     if current:

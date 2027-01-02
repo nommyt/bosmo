@@ -22,7 +22,8 @@ class LinuxUpdates(unittest.TestCase):
             spec.loader.exec_module(u)
         u.STATE.mkdir(parents=True)
         self.mac = dict(tag_name="macos-build", draft=False, prerelease=False, assets=[])
-        self.release = dict(self.mac, tag_name="linux-" + NEW, assets=[dict(name=u.ASSET)])
+        self.release = dict(self.mac, tag_name="linux-" + NEW, assets=[dict(name=u.ASSET)],
+                            published_at="2027-01-02T01:30:51Z", id=3)
         self.run = self.enterContext(patch.object(u, "run"))
         self.api = self.enterContext(patch.object(u, "api"))
         self.busy = self.enterContext(patch.object(u, "busy", return_value=False))
@@ -66,6 +67,22 @@ class LinuxUpdates(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError):
             u.update(False)
         self.assertEqual(u.validate(u.CURRENT), OLD)
+
+    def test_published_linux_releases_can_arrive_out_of_order(self):
+        u = self.u
+        u.activate(self.build(OLD), OLD)
+        old = dict(self.release, tag_name="linux-" + OLD, published_at="2027-01-02T01:03:40Z", id=2)
+        incomplete = dict(old, assets=[], published_at="2027-01-02T01:32:00Z")
+        for builds in ([old, self.release], [self.release, old],
+                       [dict(old, published_at=self.release["published_at"]), self.release]):
+            with self.subTest(builds=builds):
+                self.api.side_effect = [dict(id=u.REPO_ID), [self.mac, *builds, incomplete],
+                                        dict(status="ahead")]
+                self.assertEqual(u.update(True), f"Available Linux build {NEW}")
+                self.api.assert_called_with(f"/compare/{OLD}...{NEW}")
+        u.activate(self.build(NEW), NEW)
+        self.api.side_effect = [dict(id=u.REPO_ID), [self.mac, old, self.release]]
+        self.assertEqual(u.update(True), f"Up to date at {NEW}")
 
     def test_archive_rejects_links_and_traversal(self):
         for name, kind in [("Bosmo/../bad", tarfile.REGTYPE), ("Bosmo/bin", tarfile.SYMTYPE),

@@ -45,7 +45,9 @@ packaging/update-linux.py --install
 
 The [Linux workflow](.github/workflows/linux.yml) tests on Arch and publishes a separate `linux-<commit>` release on main. The updater checks the GitHub repository identity, commit history and build attestation from that workflow before unpacking a download. It launches the staged binary with `--version` before switching the current symlink. Missing libraries or a running installed editor or render leave the current build in place. Local installs trust the files you built.
 
-Automatic checks are optional. Run `packaging/update-linux.py --enable` to install a systemd user timer that checks about every 30 minutes. Run it again to refresh the helper. See `journalctl --user -u bosmo-update.service` for results. Run `packaging/update-linux.py --disable` to stop checks. To return to the previous build, disable checks, quit Bosmo, then run `packaging/update-linux.py --rollback`. Both builds live under `~/.local/share/bosmo/linux`. Projects stay in their own folders.
+Automatic checks are optional. Run `packaging/update-linux.py --enable` to install a systemd user timer that checks about every 30 minutes. If you enabled updates with an older checkout, run this command again from the updated checkout. This refreshes the separate helper so it picks the newest published Linux build even when GitHub lists releases out of order.
+
+See `journalctl --user -u bosmo-update.service` for results. Run `packaging/update-linux.py --disable` to stop checks. To return to the previous build, disable checks, quit Bosmo, then run `packaging/update-linux.py --rollback`. Both builds live under `~/.local/share/bosmo/linux`. Projects stay in their own folders.
 
 ## macOS updates
 
